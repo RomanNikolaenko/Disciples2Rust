@@ -1,0 +1,10 @@
+# Sprites baked by `disciples2_rust --bake-sprites`; see src/game/world/scenery.rs.
+version = 1
+atlas = "jacaranda_autumn.webp"
+size = 1536
+columns = 3
+turns = 6
+half = 18.013369
+center_y = 7.803322
+scale = 0.333086
+stretch = 1.0

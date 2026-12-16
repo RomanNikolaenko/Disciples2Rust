@@ -1,0 +1,22 @@
+boulder_01_*.webp, boulder_01_*.toml — sprites of "Boulder 01" by Rico Cilliers, Poly Haven:
+https://polyhaven.com/a/boulder_01
+
+License: CC0 1.0 Universal (public domain): https://polyhaven.com/license
+
+The model itself (boulder_01_1k.fbx, 124 thousand triangles) is not kept in the project; it was baked
+into one sprite per turn, a look per land, by
+
+  cargo run --release --features bake-tool -- --bake-sprites boulder_01_1k.fbx     assets/models/boulder_01/boulder_01_<look>.toml 512 <options>
+
+with these options:
+
+  plain   (no options)
+  charred --saturation diff=0.3 --tint diff=0.3,0.15,0.11
+  gray    --saturation diff=0.1
+  snow    --saturation diff=0.1 --tint diff=2.2,2.3,2.5
+
+Each description's `scale` was then set to the shared frame size over the baked
+`half` (half side 6 m for trees, 2.2 m for rocks), so looks made from different models
+come out alike on the plain map.
+The model's textures lay beside it in textures/ as WebP: boulder_01_diff_1k. To bake again,
+download the 1K FBX and those textures from the page above and convert them so.

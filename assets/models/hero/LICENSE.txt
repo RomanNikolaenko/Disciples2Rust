@@ -1,13 +1,22 @@
+paladin.fbx, paladin_color.webp — the game's hero: Mixamo's "Paladin J Nordstrom"
+character (https://www.mixamo.com), downloaded by the project's author with five
+animations and merged in Blender into one file of five clips: Idle ("Paladin - Sword And
+Shield Idle.fbx", which also gave the character), Attack ("Paladin-Attack.fbx"), Run
+("Paladin-run.fbx"), Hit ("Head Hit.fbx") and Death ("Falling Back Death.fbx").
+The color texture was taken out of the file and made lossless WebP; its normal and
+specular textures are not used. paladin_portrait.webp is the battle screen's picture of
+it, rendered in Blender from the same download.
+
 sword_and_shield_run.fbx — a character from Adobe Mixamo (https://www.mixamo.com)
 with its "Sword And Shield Run" animation, downloaded by the project's author
 ("Sword And Shield Run.fbx"), unmodified.
 
-License: Mixamo's terms. Characters and animations may be used royalty-free in
-games and other projects, but not redistributed or sold as standalone files.
-It is NOT covered by CC0. It is therefore not published with the project
-(.gitignore): checkouts without it skip the loader tests that use it.
+License of both: Mixamo's terms. Characters and animations may be used royalty-free
+in games and other projects, but not redistributed or sold as standalone files.
+They are NOT covered by CC0. They are therefore not published with the project
+(.gitignore): checkouts without them show no hero and skip the tests that use them.
 
-knight.fbx — the game's hero: "LowPoly Animated Knight" by Quaternius (KnightCharacter.fbx from
+knight.fbx — a knight: "LowPoly Animated Knight" by Quaternius (KnightCharacter.fbx from
 "Knight Character by @Quaternius.zip"), unmodified.
 
 License: CC0 1.0 Universal (public domain dedication).

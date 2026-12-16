@@ -1,0 +1,10 @@
+# Sprites baked by `disciples2_rust --bake-sprites`; see src/game/world/scenery.rs.
+version = 1
+atlas = "rock_moss_set_01_warm.webp"
+size = 1536
+columns = 3
+turns = 6
+half = 5.820182
+center_y = 0.18164873
+scale = 0.377995
+stretch = 1.0

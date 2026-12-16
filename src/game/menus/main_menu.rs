@@ -1,4 +1,5 @@
-//! Menu controller: the Main, Settings and Credits screens over a shared background.
+//! Menu controller: the Main, Load, Settings and Credits screens over a shared
+//! background.
 //!
 //! Layout is authored for a 1920x1080 reference and scaled uniformly with the surface
 //! (`min(width / 1920, height / 1080)`), so menus keep their proportions at any
@@ -12,20 +13,21 @@
 //! - `button_glow_mask.webp`: same size, grayscale, linear; its solid part marks the
 //!   crystals, which light up on hover. The light stays inside them (no halo).
 //!
-//! The background is the painting `menu_background.png`, animated by [`MenuBackground`].
+//! The background is the painting `menu_background.webp`, animated by [`MenuBackground`].
 //! The panel shade, slider knob, ornaments and brush underline are placeholders from
 //! `examples/generate_placeholder_assets.rs`.
 //!
 //! Screens switch through [`ScreenFlow`]: the whole group fades out, the screen changes,
-//! then it fades back in. Settings and Credits darken the background with an overlay
-//! that fades with the group.
+//! then it fades back in. Load, Settings and Credits darken the background with an
+//! overlay that fades with the group. "Load game" is enabled while there are saves.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
 use super::background::MenuBackground;
 use super::credits_screen::CreditsScreen;
+use super::load_screen::{LoadChoice, LoadScreen};
 use super::screen_flow::{FlowEvent, ScreenFlow, Transition};
 use super::settings_screen::{SettingsEvent, SettingsScreen, WHEEL_LINE};
 use super::widgets::{
@@ -34,11 +36,14 @@ use super::widgets::{
     ui_scale,
 };
 use crate::engine::render::GpuContext;
-use crate::engine::render::ui_renderer::{SpriteMaterial, TextureSetId, UiFrame, UiRenderer};
+use crate::engine::render::ui_renderer::{
+    LabelId, SpriteMaterial, TextStyle, TextureSetId, UiFrame, UiRenderer,
+};
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, topmost_hit};
 use crate::engine::ui::pointer::{PointerPosition, PointerRouter};
 use crate::game::locale::Language;
+use crate::game::save;
 use crate::game::settings::{DisplayInfo, Settings};
 use crate::game::update::{UpdateState, Updater};
 
@@ -51,6 +56,11 @@ const BUTTON_PITCH: f32 = BUTTON_SIZE[1] + STONE_BUTTON_GAP;
 /// Extra space before buttons that start a new section (e.g. Exit).
 const SECTION_GAP: f32 = 28.0;
 const PANEL_WIDTH: f32 = 780.0;
+/// Shown while a game opens (a few seconds the window cannot answer), on the middle of
+/// the screen: its height and text size (reference pixels).
+const LOADING: &str = "Loading…";
+const LOADING_HEIGHT: f32 = 64.0;
+const LOADING_TEXT_SIZE: f32 = 46.0;
 /// The Update button's gap to the screen's bottom edge and to its right edge (the
 /// same), reference pixels.
 const UPDATE_MARGIN: f32 = 16.0;
@@ -58,6 +68,7 @@ const UPDATE_MARGIN: f32 = 16.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Main,
+    Load,
     Settings,
     Credits,
 }
@@ -113,11 +124,13 @@ const MAIN_BUTTONS: [ButtonSpec; 5] = [
 ];
 
 /// What the application has to act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuEvent {
     Exit,
     /// "New game": the menu has faded out; open the world map.
     NewGame,
+    /// A save was chosen on the Load screen: the menu has faded out; go on with it.
+    LoadGame(PathBuf),
     /// An update was installed: start the new version and quit.
     Restart,
     /// The player applied settings: propagate them, and persist them when `save` (a
@@ -146,6 +159,11 @@ pub struct MainMenu {
     main_buttons: Vec<StoneButton>,
     settings: SettingsScreen,
     credits: CreditsScreen,
+    load: LoadScreen,
+    /// Where saves are, if anywhere.
+    saves_dir: Option<PathBuf>,
+    /// The save chosen to go on with; the fade-out ends in [`MenuEvent::LoadGame`].
+    loading: Option<PathBuf>,
     /// "Exit the game?" confirmation; opens instead of quitting right away.
     exit_dialog: Dialog,
     exit_dialog_open: bool,
@@ -173,6 +191,9 @@ pub struct MainMenu {
     shown_language: Option<Language>,
     /// "New game" was chosen: the fade-out ends in [`MenuEvent::NewGame`], not an exit.
     starting_game: bool,
+    /// The fade-out ended in a game opening: "Loading…" shows over the background.
+    game_loading: bool,
+    loading_label: LabelId,
 }
 
 impl MainMenu {
@@ -204,10 +225,12 @@ impl MainMenu {
             .collect();
         let settings = SettingsScreen::new(renderer, settings, display);
         let credits = CreditsScreen::new(renderer);
+        let load = LoadScreen::new(renderer);
         let exit_dialog = Dialog::new(renderer, "Exit the game?", ["Exit", "Cancel"]);
         let update_button = FlatButton::new(renderer);
         let update_dialog = Dialog::new(renderer, "Install the update?", ["Update", "Cancel"]);
         let update_state = updater.state();
+        let loading_label = renderer.create_label(LOADING, TextStyle::CENTERED);
 
         let mut menu = Self {
             kit,
@@ -216,6 +239,9 @@ impl MainMenu {
             main_buttons,
             settings,
             credits,
+            load,
+            saves_dir: save::saves_dir(),
+            loading: None,
             exit_dialog,
             exit_dialog_open: false,
             updater,
@@ -233,9 +259,25 @@ impl MainMenu {
             scale: 1.0,
             shown_language: None,
             starting_game: false,
+            game_loading: false,
+            loading_label,
         };
         menu.resize(viewport);
+        menu.refresh_saves();
         menu
+    }
+
+    /// Enables "Load game" when there is a save to load.
+    fn refresh_saves(&mut self) {
+        let any = self
+            .saves_dir
+            .as_deref()
+            .is_some_and(|dir| !save::list(dir).is_empty());
+        for (spec, button) in MAIN_BUTTONS.iter().zip(&mut self.main_buttons) {
+            if spec.command == Command::LoadGame {
+                button.enabled = any;
+            }
+        }
     }
 
     /// Recomputes all layouts for a new surface size (physical pixels).
@@ -254,6 +296,7 @@ impl MainMenu {
         }
         self.settings.layout(self.scale, self.viewport, &self.kit);
         self.credits.layout(self.scale, self.viewport);
+        self.load.layout(self.scale, self.viewport);
         self.exit_dialog
             .layout(self.scale, self.viewport, &self.kit);
         self.update_button.place(update_button_rect(
@@ -406,9 +449,7 @@ impl MainMenu {
                             self.starting_game = true;
                             self.flow.request(Transition::Exit);
                         }
-                        Some(Command::LoadGame) => {
-                            tracing::info!("loading games is not available yet");
-                        }
+                        Some(Command::LoadGame) => self.flow.request(Transition::To(Screen::Load)),
                         None => {}
                     }
                 }
@@ -430,6 +471,16 @@ impl MainMenu {
                     self.flow.request(Transition::To(Screen::Main));
                 }
             }
+            Screen::Load => match self.load.click(id) {
+                Some(LoadChoice::Back) => self.flow.request(Transition::To(Screen::Main)),
+                Some(LoadChoice::Load(path)) => {
+                    tracing::info!(path = %path.display(), "loading a saved game");
+                    self.loading = Some(path);
+                    self.starting_game = true;
+                    self.flow.request(Transition::Exit);
+                }
+                None => {}
+            },
         }
     }
 
@@ -490,6 +541,7 @@ impl MainMenu {
             }
             Screen::Settings => self.settings.focus_stops(),
             Screen::Credits => self.credits.focus_stops(),
+            Screen::Load => self.load.focus_stops(),
         }
     }
 
@@ -520,6 +572,9 @@ impl MainMenu {
     /// Back from a game: show the main screen again, fading in like at startup.
     pub fn resume(&mut self) {
         self.starting_game = false;
+        self.game_loading = false;
+        self.loading = None;
+        self.refresh_saves();
         self.flow = ScreenFlow::new(Screen::Main);
         self.main_buttons
             .iter_mut()
@@ -561,7 +616,7 @@ impl MainMenu {
                     self.focus = None;
                 }
             }
-            Screen::Credits => self.flow.request(Transition::To(Screen::Main)),
+            Screen::Credits | Screen::Load => self.flow.request(Transition::To(Screen::Main)),
         }
         self.router.reset();
         self.refresh_hover();
@@ -601,16 +656,18 @@ impl MainMenu {
                     }
                     Screen::Settings => self.settings.open(),
                     Screen::Credits => self.credits.open(),
+                    Screen::Load => self.load.open(self.saves_dir.as_deref()),
                 }
                 self.router.reset();
                 self.focus = None;
                 self.refresh_hover();
             }
             FlowEvent::ExitReady => {
-                return Some(if self.starting_game {
-                    MenuEvent::NewGame
-                } else {
-                    MenuEvent::Exit
+                self.game_loading = self.starting_game;
+                return Some(match (self.starting_game, self.loading.take()) {
+                    (true, Some(path)) => MenuEvent::LoadGame(path),
+                    (true, None) => MenuEvent::NewGame,
+                    (false, _) => MenuEvent::Exit,
                 });
             }
         }
@@ -664,6 +721,7 @@ impl MainMenu {
                     .animate(hovered, pressed, self.router.captured(), dt);
             }
             Screen::Credits => self.credits.animate(hovered, pressed, dt),
+            Screen::Load => self.load.animate(hovered, pressed, dt),
         }
         self.pending.take()
     }
@@ -720,6 +778,28 @@ impl MainMenu {
                 widgets::push_flat(&mut frame.group_sprites, &self.kit, full, palette::OVERLAY);
                 self.credits.build(frame, &self.kit);
             }
+            Screen::Load => {
+                widgets::push_flat(&mut frame.group_sprites, &self.kit, full, palette::OVERLAY);
+                self.load.build(frame, renderer, &self.kit);
+            }
+        }
+        // Over the faded-out menu, so not in its group.
+        if self.game_loading {
+            widgets::push_flat(
+                &mut frame.overlay_sprites,
+                &self.kit,
+                full,
+                palette::OVERLAY,
+            );
+            let line = (LOADING_HEIGHT * self.scale).round();
+            widgets::push_label_to(
+                &mut frame.overlay_labels,
+                self.loading_label,
+                Rect::new(0.0, ((height - line) / 2.0).round(), width, line),
+                (LOADING_TEXT_SIZE * self.scale).round(),
+                palette::TEXT,
+                false,
+            );
         }
     }
 
@@ -731,8 +811,10 @@ impl MainMenu {
         }
         self.settings.relabel(renderer, language);
         self.credits.relabel(renderer, language);
+        self.load.relabel(renderer, language);
         self.exit_dialog.relabel(renderer, language);
         self.update_dialog.relabel(renderer, language);
+        renderer.set_label_text(self.loading_label, language.tr(LOADING));
         self.shown_language = Some(language);
         tracing::info!(?language, "interface language set");
     }
@@ -762,6 +844,7 @@ impl MainMenu {
             }
             Screen::Settings => self.settings.hit_test(x, y, &self.kit),
             Screen::Credits => self.credits.hit_test(x, y),
+            Screen::Load => self.load.hit_test(x, y),
         }
     }
 

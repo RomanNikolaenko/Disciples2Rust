@@ -1,6 +1,8 @@
 mod app;
 mod engine;
 mod game;
+#[cfg(feature = "bake-tool")]
+mod tools;
 
 use anyhow::Context as _;
 use tracing_subscriber::EnvFilter;
@@ -11,6 +13,10 @@ const DEFAULT_LOG_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
 
 fn main() -> anyhow::Result<()> {
     init_logging();
+    #[cfg(feature = "bake-tool")]
+    if let Some(result) = tools::run_from_args() {
+        return result;
+    }
 
     let event_loop = EventLoop::new().context("failed to create the event loop")?;
     let mut app = app::App::new();

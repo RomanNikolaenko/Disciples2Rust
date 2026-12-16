@@ -1,0 +1,10 @@
+# Sprites baked by `disciples2_rust --bake-sprites`; see src/game/world/scenery.rs.
+version = 1
+atlas = "boulder_01_plain.webp"
+size = 1536
+columns = 3
+turns = 6
+half = 1.1992068
+center_y = 0.34858656
+scale = 1.834546
+stretch = 1.0

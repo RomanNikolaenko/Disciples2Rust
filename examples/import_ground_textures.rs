@@ -1,31 +1,36 @@
-//! Turns scanned ground surfaces (EXR texture sets from Megascans or Poly Haven) into
-//! the game's ground textures: a color map (sRGB, the ambient-occlusion map multiplied
-//! in) and a normal map (OpenGL convention: green points up the image; alpha: a height
-//! the ground shader uses where surfaces blend), both `side` x `side` lossless WebP.
+//! Turns scanned ground surfaces (texture sets from Megascans, Poly Haven, ambientCG)
+//! into the game's ground textures: a color map (sRGB, the ambient-occlusion map
+//! multiplied in) and a normal map (OpenGL convention: green points up the image;
+//! alpha: a height the ground shader uses where surfaces blend), both `side` x `side`
+//! lossless WebP. The project keeps every image as WebP.
 //!
 //! The source sets stay where they are; only the converted files are written. Each set
-//! is a folder of EXRs, told apart by name (any case): the color (`*_BaseColor.exr`,
-//! `*_diff_*.exr`, `*_col_*.exr`), the OpenGL normal (`*_Normal.exr`, `*_nor_gl_*.exr`)
-//! and, optionally, the occlusion (`*_AO.exr`, `*_ao_*.exr`) and displacement
-//! (`*_Displacement.exr`, `*_disp_*.exr`, `*_height_*.exr`). The height is the displacement, or else the occlusion (high on what
-//! sticks out, low in the gaps), stretched over 0..1 so that every surface's heights
-//! compare. The output is named after the folder (`wild_grass_pjwgw0_4k_exr` →
-//! `wild_grass_pjwgw0`).
+//! is a folder of maps (EXR, or 8-bit PNG/JPEG as ambientCG and Meshy ship them), told
+//! apart by name (any case): the color (`*_BaseColor.exr`, `*_diff_*`, `*_col_*`,
+//! `*_color.*`), the OpenGL normal (`*_Normal.exr`, `*_nor_gl_*`, `*_normalgl.*`) and,
+//! optionally, the occlusion (`*_AO.exr`, `*_ao_*`, `*_ambientocclusion.*`) and
+//! displacement (`*_Displacement.exr`, `*_disp_*`, `*_height_*`, `*_displacement.*`).
+//! The height is the displacement, or else the occlusion (high on what sticks out, low
+//! in the gaps), stretched over 0..1 so that every surface's heights compare. The output
+//! is named after the folder (`wild_grass_pjwgw0_4k_exr` → `wild_grass_pjwgw0`).
 //!
 //! Usage:
 //!   cargo run --release --example import_ground_textures -- convert <sets folder> <output folder> [side]
 //!   cargo run --release --example import_ground_textures -- probe <set folder>
-//!   cargo run --release --example import_ground_textures -- height <height.exr> <out.png> [side]
+//!   cargo run --release --example import_ground_textures -- height <height.exr> <out.webp> [side]
+//!   cargo run --release --example import_ground_textures -- webp <image.png|jpg> <out.webp>
 //!
 //! `height` turns a landscape height map (such as ambientCG's Terrain sets) into a
-//! 16-bit grayscale PNG, its lowest point 0 and highest 65535, for the map's relief.
+//! lossless WebP of 16-bit heights (red the high byte, green the low; see
+//! `engine::assets::load_height`), its lowest point 0 and highest 65535, for the map's
+//! relief. `webp` re-encodes any PNG or JPEG as lossless WebP, alpha kept.
 //!
 //! `probe` prints what the conversion relies on: the maps' levels and, from a
 //! displacement map, which way the normal map's green points.
 //!
 //! What the probe found: Megascans color EXRs hold linear albedo, but Poly Haven's
-//! (`*_diff_*.exr`, `*_col_*.exr`) hold sRGB-encoded values, the same as its JPGs (aerial_grass_rock:
-//! mean 0.447, 0.381, 0.143 in both). The normal maps are the usual 0.5·n + 0.5 in the
+//! (`*_diff_*.exr`, `*_col_*.exr`) hold sRGB-encoded values, the same as its JPGs
+//! (aerial_grass_rock: mean 0.447, 0.381, 0.143 in both). The normal maps are the usual 0.5·n + 0.5 in the
 //! OpenGL convention (Poly Haven's `nor_gl`; its `nor_dx` is the other one, not read).
 //! Poly Haven's displacement is one luminance channel (`Y`). Shrinking uses
 //! [`shrink`]'s plain block average: the image crate's `thumbnail` adds half a step to
@@ -43,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("probe") if args.len() == 2 => probe(Path::new(&args[1])),
+        Some("webp") if args.len() == 3 => to_webp(Path::new(&args[1]), Path::new(&args[2])),
         Some("height") if args.len() >= 3 => {
             let side = args.get(3).map_or(Ok(DEFAULT_SIDE), |s| s.parse())?;
             height_map(Path::new(&args[1]), Path::new(&args[2]), side)
@@ -51,10 +57,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let side = args.get(3).map_or(Ok(DEFAULT_SIDE), |s| s.parse())?;
             convert_all(Path::new(&args[1]), Path::new(&args[2]), side)
         }
-        _ => {
-            Err("usage: import_ground_textures (probe <set> | convert <sets> <out> [side]                  | height <exr> <png> [side])"
-                .into())
-        }
+        _ => Err(concat!(
+            "usage: import_ground_textures (probe <set> | convert <sets> <out> [side]",
+            " | height <exr> <webp> [side] | webp <image> <webp>)"
+        )
+        .into()),
     }
 }
 
@@ -70,27 +77,34 @@ enum Map {
 impl Map {
     fn marks(self) -> &'static [&'static str] {
         match self {
-            Map::Color => &["_basecolor.", "_diff_", "_col_"],
-            Map::Normal => &["_normal.", "_nor_gl_"],
-            Map::Occlusion => &["_ao.", "_ao_"],
+            Map::Color => &["_basecolor.", "_diff_", "_col_", "_color."],
+            Map::Normal => &["_normal.", "_nor_gl_", "_normalgl."],
+            Map::Occlusion => &["_ao.", "_ao_", "_ambientocclusion."],
             Map::Displacement => &["_displacement.", "_disp_", "_height_"],
         }
     }
 }
 
-/// Whether a color map's values are already sRGB-encoded (Poly Haven's) rather than
-/// linear (Megascans').
+/// Whether a color map's values are already sRGB-encoded (Poly Haven's EXRs, and every
+/// 8-bit image) rather than linear (Megascans' EXRs).
 fn srgb_encoded(color: &Path) -> bool {
     color
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
             let name = name.to_ascii_lowercase();
-            name.contains("_diff_") || name.contains("_col_")
+            name.contains("_diff_") || name.contains("_col_") || !name.ends_with(".exr")
         })
 }
 
-/// The EXR in `set` holding `map`.
+/// Whether `name` (lower case) is a map file this tool reads.
+fn is_map_file(name: &str) -> bool {
+    [".exr", ".png", ".jpg", ".jpeg"]
+        .iter()
+        .any(|extension| name.ends_with(extension))
+}
+
+/// The map file in `set` holding `map`.
 fn find(set: &Path, map: Map) -> Option<PathBuf> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(set)
         .ok()?
@@ -103,7 +117,7 @@ fn find(set: &Path, map: Map) -> Option<PathBuf> {
             .and_then(|name| name.to_str())
             .map(str::to_ascii_lowercase)
             .is_some_and(|name| {
-                name.ends_with(".exr") && map.marks().iter().any(|mark| name.contains(mark))
+                is_map_file(&name) && map.marks().iter().any(|mark| name.contains(mark))
             })
     })
 }
@@ -128,7 +142,16 @@ fn stretched(image: &Rgb32FImage) -> Vec<f32> {
 
 fn load(path: &Path) -> Result<Rgb32FImage, Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
-    let image = read_exr(path)?;
+    let exr = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exr"));
+    // 8-bit images come as their stored values over 0..1 (see `srgb_encoded`).
+    let image = if exr {
+        read_exr(path)?
+    } else {
+        image::open(path)?.to_rgb32f()
+    };
     println!(
         "  read {} ({}x{}, {:.1}s)",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
@@ -351,7 +374,8 @@ fn convert(
     Ok(())
 }
 
-/// A height map EXR → `side` x `side` 16-bit grayscale PNG spanning its full range.
+/// A height map EXR → `side` x `side` lossless WebP of 16-bit heights spanning its full
+/// range, packed as the game reads them.
 fn height_map(source: &Path, out: &Path, side: u32) -> Result<(), Box<dyn std::error::Error>> {
     let heights = shrink(load(source)?, side);
     let (low, high) = heights
@@ -361,14 +385,54 @@ fn height_map(source: &Path, out: &Path, side: u32) -> Result<(), Box<dyn std::e
         });
     let span = (high - low).max(1e-6);
     println!("  heights {low} .. {high}");
-    let png: ImageBuffer<image::Luma<u16>, Vec<u16>> = ImageBuffer::from_fn(side, side, |x, y| {
-        let h = (heights.get_pixel(x, y)[0] - low) / span;
-        image::Luma([(h.clamp(0.0, 1.0) * 65535.0).round() as u16])
-    });
+    let values: Vec<f32> = heights.pixels().map(|p| (p[0] - low) / span).collect();
     if let Some(folder) = out.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    png.save(out)?;
+    write_webp(
+        out,
+        &pack_heights(&values),
+        side,
+        image::ExtendedColorType::Rgb8,
+    )
+}
+
+/// Heights 0..1 → RGB8 as `engine::assets::load_height` reads them: red the
+/// high byte of 16 bits, green the low, blue repeating red.
+fn pack_heights(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|&value| {
+            let [high, low] = ((value.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes();
+            [high, low, high]
+        })
+        .collect()
+}
+
+/// Any PNG or JPEG → lossless WebP of the same pixels (8 bits per channel), alpha kept
+/// when the image has any.
+fn to_webp(source: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let image = image::open(source)?;
+    let (width, height) = (image.width(), image.height());
+    let file = std::io::BufWriter::new(std::fs::File::create(out)?);
+    let encoder = image::codecs::webp::WebPEncoder::new_lossless(file);
+    if image.color().has_alpha() {
+        let pixels = image.to_rgba8();
+        encoder.encode(
+            pixels.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )?;
+    } else {
+        let pixels = image.to_rgb8();
+        encoder.encode(
+            pixels.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgb8,
+        )?;
+    }
     println!(
         "  wrote {} ({} KB)",
         out.display(),

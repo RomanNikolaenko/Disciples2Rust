@@ -434,14 +434,24 @@ impl SkinnedModel {
     }
 }
 
-/// Plays one clip of a model in a loop and computes the resulting joint matrices.
+/// Plays one clip of a model in a loop and computes the resulting joint matrices; a
+/// new clip can take over gradually from the pose on screen ([`Self::cross_fade`]).
 /// Owns its scratch buffers, so a frame allocates nothing.
 #[derive(Debug, Clone)]
 pub struct Animator {
     clip: Option<usize>,
     /// Seconds into the clip.
     time: f32,
+    /// The clip being faded out (`None`: the rest pose), its time, and the fade's
+    /// progress and length in seconds; no fade when `fade_length` is 0.
+    previous: Option<usize>,
+    previous_time: f32,
+    fade_elapsed: f32,
+    fade_length: f32,
+    /// The playing clip stops on its last frame instead of looping.
+    hold: bool,
     pose: Vec<NodeTransform>,
+    previous_pose: Vec<NodeTransform>,
     node_matrices: Vec<Mat4>,
     joint_matrices: Vec<Mat4>,
 }
@@ -449,21 +459,66 @@ pub struct Animator {
 impl Animator {
     /// Shows the rest pose until a clip is played.
     pub fn new(model: &SkinnedModel) -> Self {
+        let rest: Vec<NodeTransform> = model.nodes.iter().map(|node| node.rest).collect();
         Self {
             clip: None,
             time: 0.0,
-            pose: model.nodes.iter().map(|node| node.rest).collect(),
+            previous: None,
+            previous_time: 0.0,
+            fade_elapsed: 0.0,
+            fade_length: 0.0,
+            hold: false,
+            previous_pose: rest.clone(),
+            pose: rest,
             node_matrices: vec![Mat4::IDENTITY; model.nodes.len()],
             joint_matrices: vec![Mat4::IDENTITY; model.joints.len()],
         }
     }
 
-    /// Loops `clip` from its start; a clip already playing keeps its time.
+    /// Loops `clip` from its start at once; a clip already playing keeps its time.
     pub fn play(&mut self, clip: usize) {
         if self.clip != Some(clip) {
             self.clip = Some(clip);
             self.time = 0.0;
+            self.fade_length = 0.0;
+            self.hold = false;
         }
+    }
+
+    /// Like [`Self::cross_fade`] from the clip's start, but the clip plays once and
+    /// stays on its last frame (a fall that ends lying down).
+    pub fn cross_fade_and_hold(&mut self, clip: usize, seconds: f32) {
+        self.cross_fade(clip, seconds, true);
+        self.hold = true;
+    }
+
+    /// Starts `clip` from its start, blending over `seconds` from the pose shown now
+    /// (the clip that was playing keeps moving meanwhile, held at its last frame rather
+    /// than wrapping). `restart` plays a clip that is already playing from its start
+    /// again; otherwise it keeps going.
+    pub fn cross_fade(&mut self, clip: usize, seconds: f32, restart: bool) {
+        if self.clip == Some(clip) && !restart {
+            return;
+        }
+        // A fade interrupted by another hands over from the clip that was taking over;
+        // the pose on screen jumps by at most what the unfinished blend still owed.
+        self.previous = self.clip;
+        self.previous_time = self.time;
+        self.clip = Some(clip);
+        self.time = 0.0;
+        self.hold = false;
+        self.fade_elapsed = 0.0;
+        self.fade_length = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// The playing clip, if any.
+    #[cfg(test)]
+    pub fn clip(&self) -> Option<usize> {
+        self.clip
     }
 
     #[cfg(test)]
@@ -471,19 +526,40 @@ impl Animator {
         self.time
     }
 
-    /// Moves the playing clip on by `dt` seconds, wrapping at its end.
+    /// Moves the playing clip on by `dt` seconds, wrapping at its end (or stopping
+    /// there, see [`Self::cross_fade_and_hold`]), and any fade.
     pub fn advance(&mut self, model: &SkinnedModel, dt: f32) {
-        let Some(clip) = self.clip.and_then(|clip| model.clips.get(clip)) else {
-            return;
-        };
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
-        self.time = if clip.duration > 0.0 {
-            (self.time + dt).rem_euclid(clip.duration)
-        } else {
-            0.0
+        if self.fade_length > 0.0 {
+            self.fade_elapsed += dt;
+            if self.fade_elapsed >= self.fade_length {
+                self.fade_length = 0.0;
+            } else if let Some(previous) = self.previous.and_then(|clip| model.clips.get(clip)) {
+                self.previous_time = (self.previous_time + dt).min(previous.duration);
+            }
+        }
+        let Some(clip) = self.clip.and_then(|clip| model.clips.get(clip)) else {
+            return;
         };
+        self.time = if clip.duration <= 0.0 {
+            0.0
+        } else if self.hold {
+            (self.time + dt).min(clip.duration)
+        } else {
+            (self.time + dt).rem_euclid(clip.duration)
+        };
+    }
+
+    /// How much of the pose the playing clip owns: 0 as a fade starts, 1 once it is over
+    /// (smoothstep, so the blend eases in and out).
+    fn blend_weight(&self) -> f32 {
+        if self.fade_length <= 0.0 {
+            return 1.0;
+        }
+        let t = (self.fade_elapsed / self.fade_length).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     /// Joint matrices (model space, see the module docs) of the current pose.
@@ -493,6 +569,18 @@ impl Animator {
         }
         if let Some(clip) = self.clip.and_then(|clip| model.clips.get(clip)) {
             clip.sample_into(self.time, &mut self.pose);
+        }
+        let weight = self.blend_weight();
+        if weight < 1.0 {
+            for (pose, node) in self.previous_pose.iter_mut().zip(&model.nodes) {
+                *pose = node.rest;
+            }
+            if let Some(clip) = self.previous.and_then(|clip| model.clips.get(clip)) {
+                clip.sample_into(self.previous_time, &mut self.previous_pose);
+            }
+            for (pose, previous) in self.pose.iter_mut().zip(&self.previous_pose) {
+                *pose = previous.lerp(pose, weight);
+            }
         }
         for (index, node) in model.nodes.iter().enumerate() {
             let pose = &self.pose[index];
@@ -616,12 +704,24 @@ mod tests {
         let samples = (0..frames)
             .map(|i| turn(std::f32::consts::FRAC_PI_2 * i as f32 / (frames - 1) as f32))
             .collect();
-        let clips = vec![Clip {
-            name: "Bend".into(),
-            duration: 1.0,
-            sample_rate: 2.0,
-            tracks: vec![Track { node: 1, samples }],
-        }];
+        let clips = vec![
+            Clip {
+                name: "Bend".into(),
+                duration: 1.0,
+                sample_rate: 2.0,
+                tracks: vec![Track { node: 1, samples }],
+            },
+            // Held 90° the other way.
+            Clip {
+                name: "Lean".into(),
+                duration: 0.5,
+                sample_rate: 2.0,
+                tracks: vec![Track {
+                    node: 1,
+                    samples: vec![turn(-std::f32::consts::FRAC_PI_2); 2],
+                }],
+            },
+        ];
         SkinnedModel::new(vertices, (0..6).collect(), nodes, joints, clips).unwrap()
     }
 
@@ -766,6 +866,65 @@ mod tests {
         animator.advance(&model, f32::NAN);
         animator.advance(&model, -1.0);
         assert!((animator.time() - 0.25).abs() < 1e-5);
+    }
+
+    /// The child's turn about Z in the pose `animator` shows now.
+    fn child_angle(animator: &mut Animator, model: &SkinnedModel) -> f32 {
+        let joints = animator.joint_matrices(model).to_vec();
+        // Joint 1 maps the child's bind space; its x axis turns with the child.
+        let x = joints[1].transform_vector3(Vec3::X);
+        x.y.atan2(x.x)
+    }
+
+    #[test]
+    fn a_cross_fade_blends_from_the_pose_on_screen() {
+        use std::f32::consts::FRAC_PI_2;
+        let model = chain();
+        let mut animator = Animator::new(&model);
+        animator.play(1);
+        assert!((child_angle(&mut animator, &model) + FRAC_PI_2).abs() < 1e-4);
+        // Nothing jumps as the fade starts.
+        animator.cross_fade(0, 1.0, false);
+        assert_eq!(animator.clip(), Some(0));
+        assert!((child_angle(&mut animator, &model) + FRAC_PI_2).abs() < 1e-4);
+        // Halfway (smoothstep 0.5): between the held lean (-90°) and the bend at 0.5 s
+        // (45°).
+        animator.advance(&model, 0.5);
+        let halfway = child_angle(&mut animator, &model);
+        assert!(
+            (halfway - (-FRAC_PI_2).midpoint(FRAC_PI_2 / 2.0)).abs() < 1e-3,
+            "{halfway}"
+        );
+        // Over: the bend alone, 0.1 s into its next loop (9°).
+        animator.advance(&model, 0.6);
+        let done = child_angle(&mut animator, &model);
+        assert!((done - FRAC_PI_2 * 0.1).abs() < 1e-3, "{done}");
+        // Fading to the clip already playing keeps it going unless asked to restart.
+        animator.cross_fade(0, 0.2, false);
+        assert!((animator.time() - 0.1).abs() < 1e-5);
+        animator.cross_fade(0, 0.2, true);
+        assert_eq!(animator.time(), 0.0);
+        // Broken lengths switch at once.
+        animator.cross_fade(1, f32::NAN, false);
+        assert!((child_angle(&mut animator, &model) + FRAC_PI_2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_held_clip_stops_on_its_last_frame() {
+        use std::f32::consts::FRAC_PI_2;
+        let model = chain();
+        let mut animator = Animator::new(&model);
+        animator.play(1);
+        animator.cross_fade_and_hold(0, 0.2);
+        animator.advance(&model, 0.6);
+        animator.advance(&model, 5.0);
+        // The bend's end (90°), not wrapped round to its start.
+        assert!((animator.time() - 1.0).abs() < 1e-5);
+        assert!((child_angle(&mut animator, &model) - FRAC_PI_2).abs() < 1e-3);
+        // Any other clip loops again.
+        animator.cross_fade(1, 0.0, false);
+        animator.advance(&model, 0.7);
+        assert!((animator.time() - 0.2).abs() < 1e-5, "{}", animator.time());
     }
 
     #[test]

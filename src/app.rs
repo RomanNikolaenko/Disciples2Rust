@@ -8,7 +8,7 @@
 //! Frame pacing: with V-Sync the present call paces frames; a frame rate limit (from
 //! Settings) additionally waits until the next frame deadline via `ControlFlow::WaitUntil`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,12 +33,13 @@ use crate::engine::time::{FpsCounter, FrameClock, FrameStats, MAX_ANIMATION_STEP
 use crate::engine::ui::geometry::Rect;
 use crate::game::locale::UI_FONTS;
 use crate::game::menus::main_menu::{MainMenu, MenuEvent};
+use crate::game::save;
 use crate::game::settings::{
     AspectRatio, DisplayInfo, DisplayMode, DisplaySettings, MonitorInfo, Settings, VideoMode,
     settings_path,
 };
 use crate::game::update::{self, Updater};
-use crate::game::world::screen::{PanKey, WorldEvent, WorldScreen};
+use crate::game::world::screen::{PanKey, TurnKey, WorldEvent, WorldScreen};
 
 const WINDOW_TITLE: &str = "Disciples2Rust";
 /// Smallest supported window client area, matching [`MIN_RESOLUTION`] in the display
@@ -56,6 +57,9 @@ pub struct App {
     /// The world map while a game runs; it gets the input and the frame instead of the
     /// menu, which stays alive (faded out) for the way back.
     world: Option<WorldScreen>,
+    /// A game to open (with the save to go on with, if any) once the menu's "Loading…"
+    /// has been drawn: opening blocks the window for a few seconds.
+    pending_game: Option<PendingGame>,
     menu: Option<MainMenu>,
     /// The 3D layer, and the UI texture set that shows its image.
     scene: Option<(SceneRenderer, TextureSetId)>,
@@ -96,6 +100,7 @@ impl App {
         let updater = Updater::start();
         Self {
             world: None,
+            pending_game: None,
             menu: None,
             scene: None,
             renderer: None,
@@ -254,7 +259,10 @@ impl App {
         self.ui_frame.clear();
         self.scene_frame.clear();
         match self.world.as_mut() {
-            Some(world) => world.build_frame(renderer, &mut self.ui_frame, &mut self.scene_frame),
+            Some(world) => {
+                world.upload(gpu.queue(), scene);
+                world.build_frame(renderer, &mut self.ui_frame, &mut self.scene_frame);
+            }
             None => menu.build_frame(renderer, &mut self.ui_frame),
         }
         if self.settings.display.show_fps
@@ -330,6 +338,9 @@ impl App {
         }
         let dt = frame_time.unwrap_or_default().min(MAX_ANIMATION_STEP);
 
+        if let Some(pending) = self.pending_game.take_if(|pending| pending.shown) {
+            self.start_game(pending.save.as_deref());
+        }
         if let Some(world) = self.world.as_mut() {
             if world.update(dt.as_secs_f32()) == Some(WorldEvent::ExitToMenu) {
                 if let (Some(world), Some((scene, _))) = (self.world.take(), self.scene.as_mut()) {
@@ -339,14 +350,15 @@ impl App {
                     menu.resume();
                 }
             }
-        } else {
-            if self.update_menu(event_loop, dt) {
-                return;
-            }
+        } else if self.pending_game.is_none() && self.update_menu(event_loop, dt) {
+            return;
         }
 
         match self.draw() {
             Some(FrameStatus::Presented | FrameStatus::Skipped) => {
+                if let Some(pending) = &mut self.pending_game {
+                    pending.shown = true;
+                }
                 self.schedule_next_frame(event_loop, &window, frame_started);
             }
             // Stop the redraw loop until a non-zero resize; see `resized`.
@@ -378,15 +390,36 @@ impl App {
             Some(MenuEvent::SettingsApplied { settings, save }) => {
                 self.apply_settings(settings, save);
             }
-            Some(MenuEvent::NewGame) => self.start_game(),
+            Some(MenuEvent::NewGame) => {
+                self.pending_game = Some(PendingGame {
+                    save: None,
+                    shown: false,
+                });
+            }
+            Some(MenuEvent::LoadGame(path)) => {
+                self.pending_game = Some(PendingGame {
+                    save: Some(path),
+                    shown: false,
+                });
+            }
             None => {}
         }
         false
     }
 
-    /// Opens the world map of a new game; on failure (missing or broken map files) the
-    /// menu comes back.
-    fn start_game(&mut self) {
+    /// Opens the world map of a new game, or of the save at `saved`; on failure (an
+    /// unreadable save, missing or broken map files) the menu comes back.
+    fn start_game(&mut self, saved: Option<&Path>) {
+        let save = match saved.map(save::read).transpose() {
+            Ok(save) => save,
+            Err(error) => {
+                tracing::error!("cannot load the game: {error}");
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.resume();
+                }
+                return;
+            }
+        };
         let (Some(gpu), Some(renderer), Some(menu), Some(window), Some((scene, scene_texture))) = (
             self.gpu.as_ref(),
             self.renderer.as_mut(),
@@ -406,6 +439,8 @@ impl App {
             &assets_dir(),
             [size.width, size.height],
             self.settings.display,
+            save::saves_dir(),
+            save.as_ref(),
         ) {
             Ok(world) => self.world = Some(world),
             Err(error) => {
@@ -684,8 +719,10 @@ impl ApplicationHandler for App {
                     match (button, pressed) {
                         (MouseButton::Left, true) => world.pointer_pressed(),
                         (MouseButton::Left, false) => world.pointer_released(),
-                        (MouseButton::Right | MouseButton::Middle, true) => world.drag_pressed(),
-                        (MouseButton::Right | MouseButton::Middle, false) => world.drag_released(),
+                        (MouseButton::Right, true) => world.drag_pressed(),
+                        (MouseButton::Right, false) => world.drag_released(),
+                        (MouseButton::Middle, true) => world.turn_drag_pressed(),
+                        (MouseButton::Middle, false) => world.turn_drag_released(),
                         _ => {}
                     }
                 } else if button == MouseButton::Left
@@ -707,11 +744,17 @@ impl ApplicationHandler for App {
                 if is_synthetic {
                     return;
                 }
-                // Map panning follows key presses and releases (held keys).
+                // Map panning and turning follow key presses and releases (held keys).
                 if let Some(world) = self.world.as_mut()
                     && let Some(key) = pan_key(event.physical_key)
                 {
                     world.pan_key(key, event.state == ElementState::Pressed);
+                    return;
+                }
+                if let Some(world) = self.world.as_mut()
+                    && let Some(key) = turn_key(event.physical_key)
+                {
+                    world.turn_key(key, event.state == ElementState::Pressed);
                     return;
                 }
                 if event.state != ElementState::Pressed || event.repeat {
@@ -724,6 +767,10 @@ impl ApplicationHandler for App {
                     self.modifiers.alt_key(),
                 ) {
                     self.toggle_fullscreen();
+                } else if let (Some(land), Some(world)) =
+                    (land_key(event.physical_key), self.world.as_mut())
+                {
+                    world.land_key(land);
                 } else if let (Some(key), Some(world)) = (
                     menu_key(event.physical_key, self.modifiers.shift_key()),
                     self.world.as_mut(),
@@ -1014,6 +1061,14 @@ fn toggled_mode(mode: DisplayMode) -> DisplayMode {
     }
 }
 
+/// A game chosen in the menu, opened once the menu's "Loading…" is on screen.
+struct PendingGame {
+    /// The save to go on with; a new game without.
+    save: Option<PathBuf>,
+    /// A frame with "Loading…" has been drawn.
+    shown: bool,
+}
+
 /// Top-right FPS counter on the overlay (not faded with the menu), with a soft shadow.
 /// It is part of the HUD, so it follows the UI Scale setting (`hud_scale`).
 fn push_fps_counter(
@@ -1099,6 +1154,25 @@ fn create_scene_layer(
 }
 
 /// WASD (by position, so any keyboard layout) and the arrow keys pan the world map.
+/// The land a digit key names on the world map: 1 the first, up to 9.
+fn land_key(key: PhysicalKey) -> Option<usize> {
+    let PhysicalKey::Code(code) = key else {
+        return None;
+    };
+    let digits = [
+        [KeyCode::Digit1, KeyCode::Numpad1],
+        [KeyCode::Digit2, KeyCode::Numpad2],
+        [KeyCode::Digit3, KeyCode::Numpad3],
+        [KeyCode::Digit4, KeyCode::Numpad4],
+        [KeyCode::Digit5, KeyCode::Numpad5],
+        [KeyCode::Digit6, KeyCode::Numpad6],
+        [KeyCode::Digit7, KeyCode::Numpad7],
+        [KeyCode::Digit8, KeyCode::Numpad8],
+        [KeyCode::Digit9, KeyCode::Numpad9],
+    ];
+    digits.iter().position(|keys| keys.contains(&code))
+}
+
 fn pan_key(key: PhysicalKey) -> Option<PanKey> {
     let PhysicalKey::Code(code) = key else {
         return None;
@@ -1110,6 +1184,15 @@ fn pan_key(key: PhysicalKey) -> Option<PanKey> {
         KeyCode::KeyS | KeyCode::ArrowDown => PanKey::Down,
         _ => return None,
     })
+}
+
+/// Q and E (by position, beside WASD) turn the world map's camera left and right.
+fn turn_key(key: PhysicalKey) -> Option<TurnKey> {
+    match key {
+        PhysicalKey::Code(KeyCode::KeyQ) => Some(TurnKey::Left),
+        PhysicalKey::Code(KeyCode::KeyE) => Some(TurnKey::Right),
+        _ => None,
+    }
 }
 
 /// F11, or Alt+Enter (the Windows convention), toggles fullscreen. Key repeats are
@@ -1201,7 +1284,15 @@ mod tests {
         assert_eq!(pan_key(key(KeyCode::ArrowDown)), Some(PanKey::Down));
         assert_eq!(pan_key(key(KeyCode::KeyA)), Some(PanKey::Left));
         assert_eq!(pan_key(key(KeyCode::ArrowRight)), Some(PanKey::Right));
+        assert_eq!(turn_key(key(KeyCode::KeyQ)), Some(TurnKey::Left));
+        assert_eq!(turn_key(key(KeyCode::KeyE)), Some(TurnKey::Right));
+        assert_eq!(turn_key(key(KeyCode::KeyR)), None);
         assert_eq!(pan_key(key(KeyCode::Escape)), None);
+        assert_eq!(land_key(key(KeyCode::Digit1)), Some(0));
+        assert_eq!(land_key(key(KeyCode::Numpad6)), Some(5));
+        assert_eq!(land_key(key(KeyCode::Digit9)), Some(8));
+        assert_eq!(land_key(key(KeyCode::Digit0)), None);
+        assert_eq!(land_key(key(KeyCode::KeyW)), None);
     }
 
     #[test]

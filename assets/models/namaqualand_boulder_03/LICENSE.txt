@@ -1,0 +1,19 @@
+namaqualand_boulder_03_*.webp, namaqualand_boulder_03_*.toml — sprites of "Namaqualand Boulder 03" by Jenelle van Heerden (modeling), Dario Barresi (photography), Poly Haven:
+https://polyhaven.com/a/namaqualand_boulder_03
+
+License: CC0 1.0 Universal (public domain): https://polyhaven.com/license
+
+The model itself (namaqualand_boulder_03_1k.fbx, 122 thousand triangles) is not kept in the project; it was baked
+into one sprite per turn, a look per land, by
+
+  cargo run --release --features bake-tool -- --bake-sprites namaqualand_boulder_03_1k.fbx     assets/models/namaqualand_boulder_03/namaqualand_boulder_03_<look>.toml 512 <options>
+
+with these options:
+
+  spike   --saturation diff=0.3 --tint diff=0.32,0.15,0.11   (drawn 2.4 times taller: a stone spike)
+
+Each description's `scale` was then set to the shared frame size over the baked
+`half` (half side 6 m for trees, 2.2 m for rocks), so looks made from different models
+come out alike on the plain map.
+The model's textures lay beside it in textures/ as WebP: namaqualand_boulder_03_diff_1k. To bake again,
+download the 1K FBX and those textures from the page above and convert them so.

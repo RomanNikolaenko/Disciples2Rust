@@ -20,7 +20,8 @@
 //! Materials: a color is the FBX diffuse color × factor (linear RGB, Blender's
 //! convention). A material's diffuse texture is found embedded in the file, or by its
 //! file name in the model's folder, its `textures` subfolder or the folder above's
-//! `Textures` (never at the absolute path the file records). Textured materials are
+//! `Textures` (never at the absolute path the file records), as a WebP of the same name
+//! first (the project keeps its images as WebP), then as named. Textured materials are
 //! drawn as texture × diffuse factor, and the model is split into one part per texture
 //! (up to [`MAX_TEXTURES`]); texture alpha below a quarter cuts the surface away
 //! (leaves). Textures that cannot be found are reported, and their materials keep their
@@ -69,6 +70,9 @@ pub struct LoadOptions<'a> {
     pub material_colors: &'a [(&'a str, [f32; 3])],
     /// Texture file names to load instead of the ones the file names: `(named, used)`.
     pub texture_substitutes: &'a [(&'a str, &'a str)],
+    /// Texture files (relative to the model's folder) by material name, for materials
+    /// the file links to no color texture although their meshes are mapped for one.
+    pub material_textures: &'a [(&'a str, &'a str)],
     /// Textures decoded by earlier loads; new ones are added.
     pub cache: Option<&'a TextureCache>,
 }
@@ -386,6 +390,34 @@ impl Textures<'_> {
             };
         }
         let name = &*material.element.name;
+        let given = self
+            .source
+            .options
+            .material_textures
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|&(_, file)| file);
+        if let Some(file) = given {
+            let path = self.source.dir.join(file);
+            let found = [path.with_extension("webp"), path.clone()]
+                .into_iter()
+                .find(|path| path.is_file());
+            let key = path.display().to_string();
+            let slot = match found {
+                Some(found) => self.load_slot(key, TextureData::File(found), material),
+                None => {
+                    self.report(key, material, "texture file not found");
+                    None
+                }
+            };
+            if let Some(slot) = slot {
+                return Look {
+                    color: [factor.clamp(0.0, 1.0) as f32; 3],
+                    texture: Some(slot),
+                    uv_set: String::new(),
+                };
+            }
+        }
         let color = match self
             .source
             .options
@@ -417,6 +449,19 @@ impl Textures<'_> {
             self.report(key, material, "texture file not found");
             return None;
         };
+        self.load_slot(key, data, material)
+    }
+
+    /// The slot of the texture `key` (its pixels `data`), decoding it on first use.
+    fn load_slot(
+        &mut self,
+        key: String,
+        data: TextureData<'_>,
+        material: &ufbx::Material,
+    ) -> Option<usize> {
+        if let Some(slot) = self.loaded.iter().position(|loaded| loaded.key == key) {
+            return Some(slot);
+        }
         if self.reported.contains(&key) {
             return None;
         }
@@ -490,11 +535,17 @@ fn locate<'a>(
             Some(TextureData::Embedded(content)),
         );
     }
-    let mut candidates = vec![dir.join("textures").join(&name), dir.join(&name)];
+    let mut folders = vec![dir.join("textures"), dir.to_path_buf()];
     if let Some(parent) = dir.parent() {
-        candidates.push(parent.join("Textures").join(&name));
+        folders.push(parent.join("Textures"));
     }
-    let found = candidates.into_iter().find(|path| path.is_file());
+    let found = folders
+        .iter()
+        .flat_map(|folder| {
+            let named = folder.join(&name);
+            [named.with_extension("webp"), named]
+        })
+        .find(|path| path.is_file());
     match found {
         Some(path) => (path.display().to_string(), Some(TextureData::File(path))),
         None => (name, None),
@@ -863,9 +914,10 @@ mod tests {
     #[test]
     fn rest_joints_match_the_files_bind_pose() {
         // The game's models serve as fixtures: one mesh with several materials, made in
-        // Blender, and (where this checkout has it: it is not published) a Mixamo
-        // character split into two meshes.
-        for file in ["knight.fbx", "sword_and_shield_run.fbx"] {
+        // Blender, and (where this checkout has them: they are not published) a Mixamo
+        // character split into two meshes and one split into four, merged and exported
+        // by Blender.
+        for file in ["knight.fbx", "sword_and_shield_run.fbx", "paladin.fbx"] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("assets/models/hero")
                 .join(file);
@@ -910,26 +962,41 @@ mod tests {
         }
     }
 
-    /// Posed by its run, the Mixamo character's joints move vertices where ufbx's own
-    /// evaluation of the animated scene does. Checked at sample times, so interpolation
-    /// cannot differ; every bone there ignores its parent's scale.
+    /// Posed by their clips, the Mixamo characters' joints move vertices where ufbx's own
+    /// evaluation of the animated scene does: the run as Mixamo wrote it, and the merged
+    /// paladin's attack as Blender exported it. Checked at sample times, so
+    /// interpolation cannot differ.
     #[test]
     fn animated_joints_match_the_files_animation() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/models/hero/sword_and_shield_run.fbx");
-        // The Mixamo character is not published; checkouts without it skip this.
-        if !path.is_file() {
-            eprintln!("skipped: {} is not in this checkout", path.display());
-            return;
+        for (file, stack, clip) in [
+            (
+                "sword_and_shield_run.fbx",
+                MIXAMO_STACK,
+                "sword_and_shield_run",
+            ),
+            ("paladin.fbx", "Armature|Attack", "Attack"),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets/models/hero")
+                .join(file);
+            // The Mixamo characters are not published; checkouts without them skip this.
+            if !path.is_file() {
+                eprintln!("skipped: {} is not in this checkout", path.display());
+                continue;
+            }
+            assert_animated_joints_match(&path, stack, clip);
         }
-        let model = load(&path).unwrap();
-        let scene = ufbx::load_memory(&std::fs::read(&path).unwrap(), load_options()).unwrap();
+    }
+
+    fn assert_animated_joints_match(path: &Path, stack_name: &str, clip: &str) {
+        let model = load(path).unwrap();
+        let scene = ufbx::load_memory(&std::fs::read(path).unwrap(), load_options()).unwrap();
         let stack = scene
             .anim_stacks
             .iter()
-            .find(|stack| &*stack.element.name == MIXAMO_STACK)
-            .unwrap();
-        let clip = model.find_clip("sword_and_shield_run").unwrap();
+            .find(|stack| &*stack.element.name == stack_name)
+            .unwrap_or_else(|| panic!("{}: no stack {stack_name}", path.display()));
+        let clip = model.find_clip(clip).unwrap();
         for frame in [0u8, 4, 11, 17] {
             let offset = f32::from(frame) / SAMPLE_RATE;
             let mut animator = super::super::Animator::new(&model);

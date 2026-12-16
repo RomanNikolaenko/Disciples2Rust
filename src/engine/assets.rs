@@ -45,7 +45,9 @@ impl RgbaImage {
     }
 }
 
-/// Heights 0..1, row-major (from a grayscale image, 16-bit for smooth slopes).
+/// Heights 0..1, row-major. Stored as lossless WebP with 16 bits per height: red the
+/// high byte, green the low one (a plain gray image reads the same as 8-bit heights);
+/// 16-bit grayscale images also load.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeightImage {
     pub width: u32,
@@ -73,18 +75,32 @@ impl HeightImage {
     }
 }
 
-/// Loads a height map: a grayscale image (any bit depth), black 0, white 1.
+/// Loads a height map (see [`HeightImage`]): 0 at the lowest, 1 at the highest.
 pub fn load_height(path: &Path) -> Result<HeightImage, AssetError> {
-    let image = decode(path)?.into_luma16();
-    let (width, height) = image.dimensions();
-    Ok(HeightImage {
-        width,
-        height,
-        values: image
+    let image = decode(path)?;
+    let (width, height) = (image.width(), image.height());
+    let values = if image.color().bytes_per_pixel() / image.color().channel_count() > 1 {
+        // 16-bit gray (or color, read as gray).
+        image
+            .into_luma16()
             .into_raw()
             .into_iter()
             .map(|value| f32::from(value) / 65535.0)
-            .collect(),
+            .collect()
+    } else {
+        image
+            .into_rgb8()
+            .as_raw()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[high, low, _]| f32::from(u16::from(high) << 8 | u16::from(low)) / 65535.0)
+            .collect()
+    };
+    Ok(HeightImage {
+        width,
+        height,
+        values,
     })
 }
 
@@ -190,6 +206,44 @@ fn linear_to_srgb(c: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Packs heights 0..1 into RGB8 pixels as [`load_height`] reads them, as
+    /// `examples/import_ground_textures.rs` writes them (blue repeats red,
+    /// so the image looks like the heights in gray-red).
+    fn pack_heights(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|&value| {
+                let [high, low] = ((value.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes();
+                [high, low, high]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn heights_survive_webp_packing_and_gray_reads_as_eight_bits() {
+        let dir = std::env::temp_dir().join(format!("d2r-heights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let values = [0.0, 0.25, 0.123_456, 1.0];
+        let packed = pack_heights(&values);
+        let path = dir.join("packed.webp");
+        let file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        image::codecs::webp::WebPEncoder::new_lossless(file)
+            .encode(&packed, 2, 2, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let loaded = load_height(&path).unwrap();
+        assert_eq!((loaded.width, loaded.height), (2, 2));
+        for (got, want) in loaded.values.iter().zip(values) {
+            assert!((got - want).abs() <= 0.5 / 65535.0, "{got} vs {want}");
+        }
+        let gray = dir.join("gray.png");
+        image::GrayImage::from_raw(1, 1, vec![51])
+            .unwrap()
+            .save(&gray)
+            .unwrap();
+        assert!((load_height(&gray).unwrap().values[0] - 0.2).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn opaque_and_transparent_pixels() {

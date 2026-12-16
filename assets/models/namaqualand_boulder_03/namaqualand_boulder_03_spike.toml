@@ -1,0 +1,10 @@
+# Sprites baked by `disciples2_rust --bake-sprites`; see src/game/world/scenery.rs.
+version = 1
+atlas = "namaqualand_boulder_03_spike.webp"
+size = 1536
+columns = 3
+turns = 6
+half = 2.0474691
+center_y = 0.58753335
+scale = 1.953631
+stretch = 2.4

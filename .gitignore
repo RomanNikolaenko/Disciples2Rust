@@ -2,9 +2,28 @@
 
 # Art the game uses when a checkout has it, but whose license does not allow publishing
 # it on its own or is unknown (see each LICENSE.txt): Megascans surfaces (Fab Standard
-# License), the Mixamo character, and two models of unknown license. The game and its
+# License), the Mixamo characters (the hero), and two models of unknown license. The game and its
 # tests run without them.
 /assets/textures/ground/
 /assets/models/hero/sword_and_shield_run.fbx
+/assets/models/hero/paladin.fbx
+/assets/models/hero/paladin_color.webp
+/assets/models/hero/paladin_portrait.webp
 /assets/models/dragon/
 /assets/models/tree/
+
+# The user's own painted pictures, tried on the plain map (license not settled).
+/assets/sprites/tree_neutral/
+
+# The user's bush, made with Meshy AI from an image, tried on the plain map (license
+# not settled).
+/assets/models/stylized_bush/
+
+# The user's characters made with Meshy AI: the rigged Azure Aegis Knight and five
+# unrigged ones (license not settled).
+/assets/models/aegis_knight/
+/assets/models/ironbound_warlord/
+/assets/models/gilded_aegis/
+/assets/models/stonebound_sentinel/
+/assets/models/crimson_harbinger/
+/assets/models/underdark_blade_dancer/

@@ -303,7 +303,12 @@ impl Settings {
 
 /// Where settings live for the current user, if a config directory can be determined.
 pub fn settings_path() -> Option<PathBuf> {
-    let dir = if cfg!(windows) {
+    Some(config_dir()?.join(FILE_NAME))
+}
+
+/// The game's per-user directory (settings, saved games), if one can be determined.
+pub fn config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
         std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Disciples2Rust"))
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
@@ -311,8 +316,7 @@ pub fn settings_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
             .map(|dir| dir.join("disciples2rust"))
-    }?;
-    Some(dir.join(FILE_NAME))
+    }
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@
 //!   for `start`, 32 for `plain`), RGB; repainted from `map.toml` on every run.
 //!
 //! The button art (`button_base.webp`, `button_glow_mask.webp`) and the menu background
-//! painting (`menu_background.png`) are real art and are not touched by this tool.
+//! painting (`menu_background.webp`) are real art and are not touched by this tool.
 //!
 //! Run with: `cargo run --release --example generate_placeholder_assets`
 

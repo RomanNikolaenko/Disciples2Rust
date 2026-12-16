@@ -168,6 +168,41 @@ impl Relief {
         }
         Some(origin + forward * after)
     }
+
+    /// The map point (x, z) under the ray from `origin` along `forward` (pointing down)
+    /// as the tiles' frames show it. A tile's frame is its square laid flat at the
+    /// height of its middle (the ground draws it so, see shaders/ground.wgsl); the ray
+    /// takes the first frame it crosses, so the frame drawn for the tile found always
+    /// lies under the pointer, however steep the slope. Where it crosses none (on a
+    /// slope facing the ray the frames leave gaps), the ground it meets. `None` if the
+    /// ray never comes down.
+    pub fn frame_hit(&self, origin: Vec3, forward: Vec3) -> Option<Vec2> {
+        let ground = self.hit(origin, forward)?;
+        let crossing = |height: f32| {
+            let t = (height - origin.y) / forward.y;
+            let point = origin + forward * t;
+            (t, Vec2::new(point.x, point.z))
+        };
+        // The frames the ray can cross lie under it between the highest point and the
+        // plain (a tile's margin around for frames reaching over their neighbors).
+        let ((_, top), (_, bottom)) = (crossing(self.highest), crossing(0.0));
+        let tiles =
+            Vec2::new((self.columns - 1) as f32, (self.rows - 1) as f32) / SAMPLES_PER_TILE as f32;
+        let low = (top.min(bottom) - Vec2::ONE).floor().max(Vec2::ZERO);
+        let high = (top.max(bottom) + Vec2::ONE).ceil().min(tiles);
+        let mut first: Option<(f32, Vec2)> = None;
+        for z in low.y as usize..high.y as usize {
+            for x in low.x as usize..high.x as usize {
+                let (t, point) = crossing(self.height(x as f32 + 0.5, z as f32 + 0.5));
+                let inside =
+                    point.x.floor() as i64 == x as i64 && point.y.floor() as i64 == z as i64;
+                if inside && first.is_none_or(|(nearest, _)| t < nearest) {
+                    first = Some((t, point));
+                }
+            }
+        }
+        Some(first.map_or(Vec2::new(ground.x, ground.z), |(_, point)| point))
+    }
 }
 
 /// One copy's height at map point `point` (see the module).
@@ -284,5 +319,56 @@ mod tests {
         // A flat relief is the plane.
         let flat = Relief::flat(24, 24).hit(origin, forward).unwrap();
         assert!(flat.abs_diff_eq(Vec3::new(12.0, 0.0, 12.0), 1e-3), "{flat}");
+    }
+
+    #[test]
+    fn rays_pick_the_first_flat_frame_they_cross() {
+        let relief = Relief::new(24, 24, &[cone(64)], 0.0, &[hill(Vec2::new(12.0, 12.0))]);
+        // Down at 45° from the south-east, as the map's camera looks.
+        let forward = Vec3::new(-1.0, -1.4, -1.0).normalize();
+        let middle_height =
+            |point: Vec2| relief.height(point.x.floor() + 0.5, point.y.floor() + 0.5);
+        let crossing = |origin: Vec3, height: f32| {
+            let t = (height - origin.y) / forward.y;
+            (t, origin + forward * t)
+        };
+        for z in 5..20 {
+            for x in 5..20 {
+                // The ray through the tile's middle on the ground crosses its frame there.
+                let middle = Vec3::new(x as f32 + 0.5, 0.0, z as f32 + 0.5);
+                let middle = middle.with_y(relief.height(middle.x, middle.z));
+                let origin = middle - forward * 30.0;
+                let point = relief.frame_hit(origin, forward).unwrap();
+                // The frame found is crossed where the ray meets its plane, no later
+                // than the tile's own.
+                let (t, at) = crossing(origin, middle_height(point));
+                assert!(
+                    Vec2::new(at.x, at.z).abs_diff_eq(point, 1e-3),
+                    "{x},{z}: {point}"
+                );
+                assert!(t <= 30.0 + 1e-3, "{x},{z}: {t}");
+                // Off the middles, a point is the first frame's or, between frames,
+                // the ground's.
+                let origin = origin + Vec3::new(0.37, 0.0, -0.21);
+                let point = relief.frame_hit(origin, forward).unwrap();
+                let ground = relief.hit(origin, forward).unwrap();
+                let (_, at) = crossing(origin, middle_height(point));
+                assert!(
+                    Vec2::new(at.x, at.z).abs_diff_eq(point, 1e-3)
+                        || point == Vec2::new(ground.x, ground.z),
+                    "{x},{z}: {point}"
+                );
+            }
+        }
+        // On a flat relief every frame lies on the ground.
+        let flat = Relief::flat(24, 24);
+        let origin = Vec3::new(20.0, 10.0, 18.0);
+        let ground = flat.hit(origin, forward).unwrap();
+        let point = flat.frame_hit(origin, forward).unwrap();
+        assert!(
+            point.abs_diff_eq(Vec2::new(ground.x, ground.z), 1e-3),
+            "{point}"
+        );
+        assert_eq!(relief.frame_hit(origin, Vec3::X), None);
     }
 }

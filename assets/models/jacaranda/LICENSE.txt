@@ -1,0 +1,33 @@
+jacaranda_*.webp, jacaranda_*.toml — sprites of "Jacaranda Tree" by Rico Cilliers
+(guidance: Rob Tuytel), Poly Haven: https://polyhaven.com/a/jacaranda_tree
+
+License: CC0 1.0 Universal (public domain): https://polyhaven.com/license
+
+The model itself (jacaranda_tree_1k.fbx: one mesh of 3.9 million triangles, 132 MB, with
+1K PNG textures) is not kept in the project: too heavy to load while a map opens, and
+larger than GitHub accepts. It was baked into one sprite per turn, in six looks of the
+same shape and size (one per land of the plain map), by
+
+  cargo run --release --features bake-tool -- --bake-sprites jacaranda_tree_1k.fbx \
+    assets/models/jacaranda/jacaranda_<look>.toml 512 <options>
+
+with these options:
+
+  green   --tint leaves=1.25,1.3,1.05
+  burnt   --hide leaves --saturation trunk=0.4 --tint trunk=0.22,0.17,0.15
+          --saturation branches=0.4 --tint branches=0.22,0.17,0.15
+  dead    --hide leaves --saturation trunk=0.05 --tint trunk=2.4,2.35,2.2
+          --saturation branches=0.05 --tint branches=2.4,2.35,2.2
+  snow    --saturation leaves=0.0 --tint leaves=6.5,6.8,7.4
+          --saturation trunk=0.0 --tint trunk=3.4,3.5,3.8
+          --saturation branches=0.0 --tint branches=3.4,3.5,3.8
+  lush    --saturation leaves=1.35 --tint leaves=0.85,1.45,0.6
+  autumn  --saturation leaves=0.25 --tint leaves=3.3,1.3,0.28
+
+Each description's `scale` was then set to 6 m over the baked `half`, the frame size
+the plain map's forests share, so these looks match those made from other models.
+
+The model's textures lay beside it in textures/ as WebP: jacaranda_tree_trunk_diff_1k,
+jacaranda_tree_branches_diff_1k, and jacaranda_tree_leaves_diff_1k (the leaves' color
+with jacaranda_tree_leaves_alpha_1k.png as its alpha). To bake again, download the FBX
+and those PNGs from the page above and convert them so.

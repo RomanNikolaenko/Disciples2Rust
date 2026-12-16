@@ -1,4 +1,4 @@
-//! The menu background: the painting `assets/ui/menu_background.png`, brought to life
+//! The menu background: the painting `assets/ui/menu_background.webp`, brought to life
 //! with a few light touches drawn over it:
 //! - a slow "breathing" camera: the view zooms in towards the sun by a few percent and
 //!   back, so the picture never sits completely still;
@@ -58,7 +58,7 @@ impl MenuBackground {
     pub fn load(gpu: &GpuContext, renderer: &mut UiRenderer, ui_dir: &Path) -> Self {
         let (device, queue) = (gpu.device(), gpu.queue());
         let image = widgets::load_color(
-            &ui_dir.join("menu_background.png"),
+            &ui_dir.join("menu_background.webp"),
             [1, 1],
             [24, 26, 32, 255],
         );

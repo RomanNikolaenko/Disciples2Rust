@@ -7,6 +7,9 @@ edition = "2024"
 anyhow = "1.0.104"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = "0.34.3"
+# glTF models for the bake tool only (feature `bake-tool`): Poly Haven's trees ship their
+# texture mapping in glTF, not in FBX.
+gltf = { version = "1.4.1", default-features = false, features = ["import", "names", "utils", "KHR_texture_transform"], optional = true }
 glyphon = "0.12.0"
 # PNG/WebP for UI art; JPEG for model textures as artists ship them.
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
@@ -28,6 +31,11 @@ ureq = { version = "3.5.2", features = ["json"] }
 wgpu = "30.0.2"
 # Latest stable winit; 0.31 is still in beta.
 winit = "0.30.13"
+
+[features]
+# Developer tools run from the command line instead of the game (src/tools.rs), such as
+# baking a heavy model into sprites. Not part of release builds.
+bake-tool = ["dep:gltf"]
 
 [dev-dependencies]
 # WGSL validation in tests; same version wgpu already uses, so nothing extra is built.

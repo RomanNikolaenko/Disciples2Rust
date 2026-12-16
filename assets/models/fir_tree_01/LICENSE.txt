@@ -1,0 +1,21 @@
+fir_tree_01_*.webp, fir_tree_01_*.toml — sprites of "Fir Tree 01" by Rico Cilliers
+(modeling) and Rob Tuytel (photography), Poly Haven: https://polyhaven.com/a/fir_tree_01
+
+License: CC0 1.0 Universal (public domain): https://polyhaven.com/license
+
+The model itself (fir_tree_01_1k.gltf with its 478 MB .bin: a row of three firs, 7.9
+million triangles) is not kept in the project. Its FBX has no texture mapping, so the
+glTF was baked, the first fir of the row only, into one sprite per turn by
+
+  cargo run --release --features bake-tool -- --bake-sprites fir_tree_01_1k.gltf \
+    assets/models/fir_tree_01/fir_tree_01_snow.toml 512 --only fir_tree_01_a \
+    --saturation twig=0.6 --tint twig=1.1,1.25,1.35
+
+The description's `scale` was then set to 6 m over the baked `half`, the frame size the
+plain map's trees share, so this look matches those made from other models.
+
+The model's textures lay beside it in textures/ as WebP: fir_tree_01_twig_diff_1k (the
+twigs' color from the FBX set's PNG, with fir_tree_01_twig_alpha_1k.png as its alpha:
+the glTF's own JPEG has none), fir_tree_01_bark_diff_1k, fir_tree_01_trunk_a_diff_1k
+and fir_tree_01_trunk_b_diff_1k. To bake again, download the 1K glTF, the 1K FBX set's
+twig PNGs and those textures from the page above and convert them so.

@@ -1,0 +1,20 @@
+rock_moss_set_01_*.webp, rock_moss_set_01_*.toml — sprites of "Rock Moss Set 01" by Kless Gyzen, Poly Haven:
+https://polyhaven.com/a/rock_moss_set_01
+
+License: CC0 1.0 Universal (public domain): https://polyhaven.com/license
+
+The model itself (rock_moss_set_01_1k.fbx, 63 thousand triangles) is not kept in the project; it was baked
+into one sprite per turn, a look per land, by
+
+  cargo run --release --features bake-tool -- --bake-sprites rock_moss_set_01_1k.fbx     assets/models/rock_moss_set_01/rock_moss_set_01_<look>.toml 512 <options>
+
+with these options:
+
+  plain   (no options)
+  warm    --tint diff=1.15,1.0,0.8
+
+Each description's `scale` was then set to the shared frame size over the baked
+`half` (half side 6 m for trees, 2.2 m for rocks), so looks made from different models
+come out alike on the plain map.
+The model's textures lay beside it in textures/ as WebP: rock_moss_set_01_diff_1k. To bake again,
+download the 1K FBX and those textures from the page above and convert them so.
