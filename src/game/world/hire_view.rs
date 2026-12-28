@@ -201,7 +201,7 @@ impl HireView {
         let [w, h] = STONE_BUTTON_SIZE;
         let rect = self.at(CENTER_X - w / 2.0, BACK_TOP, w, h);
         self.back.place(rect, &kit.button);
-        for index in 0..SLOTS {
+        for index in 0..self.hires.len() {
             let [x, y] = self.card_spot(index);
             let rect = self.at(x + (CARD[0] - w) / 2.0, y + CARD[1] + HIRE_GAP, w, h);
             self.hires[index].place(rect, &kit.button);

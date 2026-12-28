@@ -1,0 +1,228 @@
+# What stood on `maps/plain` until it was cleared for new units and places (2026-12-27).
+# The game does not read this file: the tests of src/game/world/scenery.rs lay it over
+# the shipped map's ground and relief, to check the rules of placing on a full map. The
+# kinds it names live in src/game/world/sample_kinds.rs, for tests only.
+
+# The player's Order of Dawn: the paladin
+# leading two knights.
+[[figures]]
+kind = "paladin"
+at = [23, 25]
+player = true
+cell = "front middle"
+squad = [
+    { kind = "aegis_knight", cell = "front top" },
+    { kind = "gilded_aegis", cell = "front bottom" },
+]
+
+# A figure the player does not command is the rival's (the Ash Forge, played by the
+# game: docs/design.md "Rival"), or with `neutral = true` nobody's: a guard that never
+# leaves its tile.
+#
+# The Ash Forge: its warlord leading a sentinel in front and the harbinger behind,
+# west of the start on level ground, a step too far from the player's capital to take it
+# on the first day. Its items (docs/design.md "Items") are worn where
+# it has places for them, its potions and scrolls used up in battle as it sees fit;
+# beating it takes what is left.
+[[figures]]
+kind = "ironbound_warlord"
+at = [17, 27]
+cell = "front middle"
+squad = [
+    { kind = "stonebound_sentinel", cell = "front top" },
+    { kind = "crimson_harbinger", cell = "back middle" },
+]
+items = [
+    "dawnsteel_blade",
+    "bastion_plate",
+    "seal_of_command",
+    "healing_draught",
+    "stoneskin_draught",
+    "scroll_of_fire",
+    "scroll_of_storm",
+]
+
+# A neutral: the blade dancer, alone, north-west of the start, guarding its items.
+[[figures]]
+kind = "underdark_blade_dancer"
+at = [17, 24]
+neutral = true
+items = [
+    "tempered_sword",
+    "riveted_hauberk",
+    "wayfarer_charm",
+    "healing_draught",
+    "purifying_draught",
+    "draught_of_might",
+    "scroll_of_binding",
+]
+
+# Another neutral blade dancer, in the green land to the south-west, standing on the bag
+# of goods it guards (see [[bags]] below): beat it to reach the bag.
+[[figures]]
+kind = "underdark_blade_dancer"
+at = [13, 29]
+neutral = true
+
+# The player's capital (docs/design.md "Capital and garrison"): its tile, south-east of
+# the start, and the garrison it keeps at the start, places as in a squad. The player's
+# hero standing on it trades fighters with the garrison; buildings, hiring and a look of
+# its own come later.
+[capital]
+at = [26, 26]
+garrison = [
+    { kind = "aegis_knight", cell = "front top" },
+    { kind = "aegis_knight", cell = "front bottom" },
+]
+
+# Gold mines and mana sources (docs/design.md "Mines and mana sources"): `kind` is
+# gold_mine, dawn_source or ash_source, `at` its tile. Each belongs to nobody until a
+# hero, the player's or the rival's, steps on it; from then on it pays its side each
+# turn, until another takes it. The blade dancer
+# stands on the western mine: it has to be beaten first.
+[[sites]]
+kind = "gold_mine"
+at = [29, 23]
+
+[[sites]]
+kind = "dawn_source"
+at = [21, 29]
+
+[[sites]]
+kind = "gold_mine"
+at = [17, 24]
+
+[[sites]]
+kind = "ash_source"
+at = [28, 4]
+
+# Cities (docs/design.md "Cities"): `at` its tile, `level` 1 to 5 (1 when not given),
+# and the garrison that guards it, places as in a squad (a city has its level + 1).
+# Each belongs to nobody until a hero, the player's or the rival's, beats its garrison.
+# A small town south-east of the capital, and a larger one in the east.
+[[cities]]
+at = [29, 29]
+level = 1
+garrison = [
+    { kind = "stonebound_sentinel", cell = "front middle" },
+    { kind = "crimson_harbinger", cell = "back middle" },
+]
+
+[[cities]]
+at = [34, 25]
+level = 2
+garrison = [
+    { kind = "gilded_aegis", cell = "front top" },
+    { kind = "stonebound_sentinel", cell = "front bottom" },
+    { kind = "crimson_harbinger", cell = "back middle" },
+]
+
+# Treasures and bags of goods (docs/design.md "Treasures"): a treasure holds `gold` and
+# `mana` (by kind: dawn, ash), a bag of goods `items` (by name, see
+# src/game/world/items.rs). A hero, the player's or the rival's, takes one by stepping
+# on its tile, walking through or stopping, and it is gone for good; a neutral standing
+# on one guards it. Each shows as a plate under its tile until it has a look of its own.
+# Two treasures lie open near the start: gold to the north-east, gold and Dawn mana to
+# the north-west.
+[[treasures]]
+at = [24, 22]
+gold = 150
+
+[[treasures]]
+at = [20, 21]
+gold = 75
+mana = { dawn = 15 }
+
+# A bag lies open east of the start; the richer one, with the amulets nobody carries, is
+# guarded by the blade dancer in the south-west.
+[[bags]]
+at = [27, 23]
+items = ["healing_draught", "scroll_of_fire"]
+
+[[bags]]
+at = [13, 29]
+items = ["quickening_locket", "warding_stone", "stoneskin_draught"]
+
+# Merchants (docs/design.md "Merchants"): `at` its tile, `wares` the items it sells by
+# name, one of each listed (a name twice is two of them). A hero of the player's trades
+# by standing on its tile.
+[[merchants]]
+at = [21, 26]
+wares = [
+    "dawnsteel_blade",
+    "bastion_plate",
+    "wayfarer_charm",
+    "healing_draught",
+    "healing_draught",
+    "purifying_draught",
+    "draught_of_might",
+    "scroll_of_storm",
+    "scroll_of_binding",
+]
+
+# Wizard's towers (docs/design.md "Wizard's towers"): `at` its tile, `spells` the spells
+# it sells for gold by name (see src/game/world/spells.rs), at most six: the faction's own
+# and neutral ones. A hero of the player's buys by standing on its tile.
+[[towers]]
+at = [17, 21]
+spells = [
+    "hawks_eye",
+    "gentle_rain",
+    "hailstorm",
+    "shield_of_first_light",
+    "radiant_judgement",
+]
+
+# Mercenary camps (docs/design.md "Mercenary camps"): `at` its tile, `mercenaries` the
+# fighters it hires out for gold, six at most, each a `kind` (see
+# src/game/world/figure.rs) at a `level` (the first if not given). A hero of the player's
+# hires by standing on its tile; a camp has all of these again each new week.
+[[camps]]
+at = [30, 26]
+mercenaries = [
+    { kind = "underdark_blade_dancer", level = 2 },
+    { kind = "stonebound_sentinel" },
+    { kind = "crimson_harbinger" },
+    { kind = "gilded_aegis" },
+    { kind = "aegis_knight", level = 2 },
+]
+
+# A training camp: a hero of the player's standing on its tile pays gold to fill the
+# experience bar of itself or of a fighter it leads, as often as the gold allows.
+[[training_camps]]
+at = [24, 29]
+
+# Resource markets (docs/design.md "Resource markets"): `at` its tile, `mana` what it does
+# with each kind it trades (dawn, ash): `buy` the gold the player pays for a unit (none
+# sold when not given), `sell` the gold the player gets for a unit (none bought when not
+# given, never more than `buy`) and `stock` the mana it has each week. A hero of the
+# player's trades by standing on its tile; each new week the stock is at least `stock`
+# again. One north-west of the start trades both kinds: Dawn mana for the Order's
+# spells, and gold for the Ash mana its heroes take in the north.
+[[markets]]
+at = [22, 22]
+mana = [
+    { kind = "dawn", buy = 10, sell = 5, stock = 50 },
+    { kind = "ash", buy = 12, sell = 6, stock = 30 },
+]
+
+# Ruins (docs/design.md "Ruins"): `at` their tile, the `gold` and the `items` (by name)
+# inside, and the `guard`, a squad nobody leads, places as in a squad. A hero (the
+# rival's too) walks up to them and fights the guard; beating it to the last fighter takes
+# what lies inside, and the ruins stand empty after. The guard's wounds never heal.
+# One north-east of the start, past the gold mine: two blade dancers in front and a
+# harbinger behind, keeping gold, the Seal of Command and a Scroll of Storm.
+[[ruins]]
+at = [32, 21]
+gold = 250
+items = ["seal_of_command", "scroll_of_storm"]
+guard = [
+    { kind = "underdark_blade_dancer", cell = "front top" },
+    { kind = "underdark_blade_dancer", cell = "front bottom" },
+    { kind = "crimson_harbinger", cell = "back middle" },
+]
+
+# A tuft placed by hand, on the tile the camera starts on.
+[[props]]
+kind = "tall grass"
+at = [24.5, 24.5]

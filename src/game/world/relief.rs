@@ -25,6 +25,12 @@ const EDGE_CALM: f32 = 3.0;
 /// Share of a copy's radius from which it starts sinking towards its rim.
 const RIM: f32 = 0.7;
 
+/// What makes a tile a mountain, which nobody walks: its ground standing this high on
+/// average, or rising this much from its lowest point to its highest, in tiles. Lower
+/// and gentler ground is a foothill, walked as the plain it rises from.
+const MOUNTAIN_HEIGHT: f32 = 0.7;
+const MOUNTAIN_RISE: f32 = 0.6;
+
 /// One copy of the height map.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hill {
@@ -123,6 +129,24 @@ impl Relief {
         let top = a + (b - a) * fx;
         let bottom = c + (d - c) * fx;
         top + (bottom - top) * fz
+    }
+
+    /// Whether tile (`x`, `y`) is a mountain (see [`MOUNTAIN_HEIGHT`]).
+    pub fn is_mountain(&self, x: usize, y: usize) -> bool {
+        let side = SAMPLES_PER_TILE + 1;
+        let samples = (0..side * side).map(|index| {
+            self.sample(
+                x * SAMPLES_PER_TILE + index % side,
+                y * SAMPLES_PER_TILE + index / side,
+            )
+        });
+        let (mut low, mut high, mut sum) = (f32::MAX, f32::MIN, 0.0);
+        for height in samples {
+            low = low.min(height);
+            high = high.max(height);
+            sum += height;
+        }
+        sum / (side * side) as f32 >= MOUNTAIN_HEIGHT || high - low >= MOUNTAIN_RISE
     }
 
     /// The ground's unit normal at world point (`x`, `z`).
@@ -298,6 +322,24 @@ mod tests {
         assert!(Relief::new(24, 24, &two, 0.0, &[low]).is_flat());
         low.map = 7;
         assert!(Relief::new(24, 24, &two, 0.0, &[low]).is_flat());
+    }
+
+    #[test]
+    fn high_and_steep_tiles_are_mountains() {
+        let relief = Relief::new(24, 24, &[cone(64)], 0.0, &[hill(Vec2::new(12.0, 12.0))]);
+        // The peak and the slope up to it; not the plain, nor the foot of the slope.
+        assert!(relief.is_mountain(12, 12) && relief.is_mountain(14, 12));
+        assert!(!relief.is_mountain(2, 2) && !relief.is_mountain(16, 12));
+        // Low but steep: a ledge.
+        let low = Hill {
+            size: 3.0,
+            peak: 1.4,
+            ..hill(Vec2::new(12.5, 12.5))
+        };
+        let ledge = Relief::new(24, 24, &[cone(64)], 0.0, &[low]);
+        assert!(ledge.is_mountain(12, 12));
+        let flat = Relief::flat(4, 4);
+        assert!((0..16).all(|index| !flat.is_mountain(index % 4, index / 4)));
     }
 
     #[test]

@@ -152,6 +152,13 @@ pub enum SpriteShape {
         uv: Rect,
     },
     NineSlice(NineSliceLayout),
+    /// Lays the normalized `uv` sub-rectangle of the texture over any four corners: its
+    /// top left, top right, bottom left and bottom right (a slanted line, a turned
+    /// picture). The edges are not smoothed: the texture should fade out by itself.
+    Quad {
+        corners: [[f32; 2]; 4],
+        uv: Rect,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -838,6 +845,13 @@ fn push_sprite(
             }
             indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
         }
+        SpriteShape::Quad { corners, uv } => {
+            let across = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+            for (corner, (column, row)) in corners.into_iter().zip(across) {
+                vertices.push(vertex(corner, [uv.x + uv.w * column, uv.y + uv.h * row]));
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+        }
         SpriteShape::NineSlice(layout) => {
             for row in 0..4 {
                 for column in 0..4 {
@@ -1154,6 +1168,24 @@ mod tests {
         assert_eq!(vertices.len(), 4);
         assert_eq!(vertices[3].position, [40.0, 60.0]);
         assert_eq!(vertices[3].uv, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_quad_sprite_keeps_its_corners() {
+        let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+        let corners = [[5.0, 0.0], [10.0, 5.0], [0.0, 5.0], [5.0, 10.0]];
+        let shape = SpriteShape::Quad {
+            corners,
+            uv: Rect::new(0.0, 0.0, 1.0, 0.5),
+        };
+        let range = push_sprite(&mut vertices, &mut indices, &sprite(0, shape), None);
+        assert_eq!(range, 0..6);
+        assert_eq!(vertices.len(), 4);
+        for (vertex, corner) in vertices.iter().zip(corners) {
+            assert_eq!(vertex.position, corner);
+        }
+        assert_eq!(vertices[1].uv, [1.0, 0.0]);
+        assert_eq!(vertices[2].uv, [0.0, 0.5]);
     }
 
     #[test]

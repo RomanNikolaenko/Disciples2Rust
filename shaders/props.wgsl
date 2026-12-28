@@ -8,10 +8,8 @@
 //
 // Color: linear; textures are sRGB (the sampler decodes them) and multiply a vertex's
 // color by its texture weight; texture alpha below a quarter discards the fragment
-// (leaves). A texture weight of 2 marks a baked sprite: its texture is premultiplied
-// (an atlas the scenery was rendered into) and is turned back to straight color. Every
-// fragment is opaque, so the sRGB target ends up premultiplied. Near the map's edges
-// everything fades to black.
+// (leaves). Every fragment is opaque, so the sRGB target ends up premultiplied. Near
+// the map's edges everything fades to black.
 //
 // Wind: the air is a still pattern drifting downwind over the map (see `wind_strength`):
 // gusts a few tiles across with lulls between them, and within a gust puffs about the
@@ -26,6 +24,12 @@
 // together); the parts' times differ by their phase only, never their speed, so
 // neighbours never drift apart over a long game. Normals keep their rest direction,
 // close enough for motions of a few percent of the copy's height.
+//
+// Grass (sway.w 1) moves otherwise (see `bend`): each blade turns about its own root, more
+// the higher up, so it arcs over and keeps its length. How far is up to the wind over the
+// field (see `field_wind`), waves that run downwind through a gust: a blade leans as the
+// wave reaches it, its tip after its foot, springs back past upright and settles, each
+// blade in its own time; between gusts it only breathes.
 
 struct Frame {
     clip_from_world: mat4x4<f32>,
@@ -55,8 +59,8 @@ struct Frame {
 // What the player has not seen keeps this much of its light (see `sight` below).
 const UNSEEN_LIGHT: f32 = 0.1;
 
-// How much of its light a point keeps under the fog of war: the sight map holds a byte
-// a tile, sampled between tile middles; the edge eases in over about a tile. Sampled at
+// How much of its light a point keeps under the fog of war: the sight map's first byte
+// of each tile, sampled between tile middles; the edge eases in over about a tile. Sampled at
 // level 0, as the map has no mips, so it may run in non-uniform control flow too.
 fn sight_light(at: vec2<f32>) -> f32 {
     if (frame.map.w < 0.5 || frame.map.x <= 0.0 || frame.map.y <= 0.0) {
@@ -81,8 +85,12 @@ struct VertexInput {
     // rgb: color multiplier; a: 1 shows the colors unlit (painted ground).
     @location(9) tint: vec4<f32>,
     // x: how far the wind moves the copy's top (world units, 0: still); y: its phase
-    // (radians); z: 1 / its top's height (model units, the model standing on its origin).
+    // (radians); z: 1 / its top's height (model units, the model standing on its origin);
+    // w: 1 when it bends blade by blade.
     @location(10) sway: vec4<f32>,
+    // The vertex's strand (a blade, a stem): xyz, its root (model space); w, its length.
+    // Only copies that bend blade by blade have one.
+    @location(11) strand: vec4<f32>,
 }
 
 struct VertexOutput {
@@ -93,12 +101,8 @@ struct VertexOutput {
     @location(3) texture_weight: f32,
     @location(4) world: vec3<f32>,
     @location(5) unlit: f32,
-    // Where the map's edge fade is measured (world x, z): the fragment, or for a baked
-    // sprite its base, so a tree near the edge dims whole instead of its crown, which
-    // reaches past the edge on screen, turning black.
-    @location(6) fade_at: vec2<f32>,
     // -1..1: how a leaf patch has turned in the wind (0: still), brightening or dimming it.
-    @location(7) rustle: f32,
+    @location(6) rustle: f32,
 }
 
 // The air (see `wind_strength`): how fast it drifts downwind (tiles per second, some 3.6
@@ -122,6 +126,24 @@ const BRANCH_REACH: f32 = 0.22;
 const LEAF_REACH: f32 = 0.12;
 // How much a leaf patch's turn brightens or dims it.
 const LEAF_GLINT: f32 = 0.18;
+// The wind over grass (see `field_wind`): how fast it runs (tiles per second), how large
+// its gusts and the waves in them are (tiles: along the wind, across it), and what is
+// left of it in a lull.
+const FIELD_SPEED: f32 = 1.1;
+const FIELD_GUST: vec2<f32> = vec2<f32>(5.0, 4.0);
+const FIELD_WAVE: vec2<f32> = vec2<f32>(0.9, 2.2);
+const FIELD_CALM: f32 = 0.09;
+// How a blade answers (see `bend`): how much later its tip feels the wind than its foot
+// (seconds), how it rings (radians per second) and how far (per the lean), and how much
+// the lean catches the light.
+const TIP_LAG: f32 = 0.22;
+const RING_SPEEDS: vec2<f32> = vec2<f32>(4.6, 7.7);
+const RING: vec2<f32> = vec2<f32>(0.20, 0.09);
+const BLADE_GLINT: f32 = 1.0;
+// Plants shade their own feet: how much light is left at the root, and how high up (per
+// the copy's height) all of it is back.
+const ROOT_LIGHT: f32 = 0.4;
+const ROOT_HEIGHT: f32 = 0.25;
 
 /// A well-mixed number in 0..1 from a lattice point and a seed (integer hash: the same
 /// on every GPU).
@@ -225,26 +247,114 @@ fn wind(
     return Wind((whole + branches + leaves) * sway.x, rustle);
 }
 
+fn hash2(cell: vec2<i32>, seed: u32) -> f32 {
+    return hash3(vec3<i32>(cell, 0), seed);
+}
+
+/// Smooth noise in 0..1 over a plane, one feature per unit.
+fn noise2(p: vec2<f32>, seed: u32) -> f32 {
+    let cell = vec2<i32>(floor(p));
+    let f = fract(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    let low = mix(hash2(cell, seed), hash2(cell + vec2<i32>(1, 0), seed), s.x);
+    let high = mix(hash2(cell + vec2<i32>(0, 1), seed), hash2(cell + vec2<i32>(1, 1), seed), s.x);
+    return mix(low, high, s.y);
+}
+
+/// The wind's strength (0..1) over the grass at map point `at` at time `t`: gusts with
+/// lulls between them, and in a gust waves, long across the wind, one after another.
+fn field_wind(at: vec2<f32>, t: f32) -> f32 {
+    let along = dot(at, frame.wind.xy) - t * FIELD_SPEED;
+    let across = dot(at, vec2<f32>(-frame.wind.y, frame.wind.x));
+    let air = vec2<f32>(along, across);
+    let gust = smoothstep(0.35, 0.75, noise2(air / FIELD_GUST, 3u));
+    let wave = smoothstep(0.2, 0.8, noise2(air / FIELD_WAVE, 7u));
+    return FIELD_CALM + (1.0 - FIELD_CALM) * gust * (0.2 + 0.8 * wave);
+}
+
+struct Bent {
+    // World space.
+    position: vec3<f32>,
+    normal: vec3<f32>,
+    // See `VertexOutput::rustle`.
+    rustle: f32,
+}
+
+/// `v` turned by `angle` about the unit vector `axis`.
+fn turned(v: vec3<f32>, axis: vec3<f32>, angle: f32) -> vec3<f32> {
+    let c = cos(angle);
+    return v * c + cross(axis, v) * sin(angle) + axis * dot(axis, v) * (1.0 - c);
+}
+
+// Where the wind holds a vertex of grass, at `world` when still, on the `strand` of a
+// copy placed by `world_from_model` with `sway` (see the Grass note at the top).
+fn bend(
+    world: vec3<f32>,
+    normal: vec3<f32>,
+    strand: vec4<f32>,
+    world_from_model: mat4x4<f32>,
+    sway: vec4<f32>,
+) -> Bent {
+    let root = (world_from_model * vec4<f32>(strand.xyz, 1.0)).xyz;
+    let top = length(world_from_model[1].xyz) / sway.z;
+    let length_w = length(world_from_model[1].xyz) * strand.w;
+    let from_root = world - root;
+    // 0 at the root, 1 at the tip.
+    let s = min(length(from_root) / length_w, 1.3);
+    // Its own time, told by where it stands.
+    let own = fract(sin(dot(root.xz, vec2<f32>(127.1, 311.7))) * 43758.547) * 6.2832;
+    let t = frame.wind.z;
+    let air = field_wind(root.xz, t - TIP_LAG * s);
+    let ring = RING.x * sin(t * RING_SPEEDS.x + own)
+        + RING.y * s * sin(t * RING_SPEEDS.y + own * 2.0 + 1.0);
+    // A long blade gives way more than a short one; one lying downwind already, less.
+    let supple = 0.35 + 0.65 * clamp(length_w / top, 0.0, 1.0);
+    let along = vec3<f32>(frame.wind.x, 0.0, frame.wind.y);
+    let steep = clamp(from_root.y / max(length(from_root), 1e-6) * 1.4, 0.0, 1.0);
+    let room = mix(1.0, steep, step(0.0, dot(from_root, along)));
+    let angle = sway.x / top * s * supple * room * air * (1.0 + ring);
+    // Not quite all the same way.
+    let aside = sin(own * 3.0) * 0.35;
+    let way = normalize(along + vec3<f32>(-frame.wind.y, 0.0, frame.wind.x) * aside);
+    let axis = cross(vec3<f32>(0.0, 1.0, 0.0), way);
+    return Bent(
+        root + turned(from_root, axis, angle),
+        turned(normal, axis, angle),
+        air * s * BLADE_GLINT,
+    );
+}
+
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
     let world_from_model = mat4x4<f32>(input.model_0, input.model_1, input.model_2, input.model_3);
     let rest = world_from_model * vec4<f32>(input.position, 1.0);
-    let blown = wind(input.position, rest.xyz, world_from_model, input.sway);
-    let world = vec4<f32>(rest.xyz + blown.offset, 1.0);
     // Instances scale uniformly or stretch a little (rocks); renormalizing per fragment
     // is close enough for either.
-    let world_normal = (world_from_model * vec4<f32>(input.normal, 0.0)).xyz;
+    var world_normal = (world_from_model * vec4<f32>(input.normal, 0.0)).xyz;
+    var world = rest;
+    var rustle = 0.0;
+    if (input.sway.x > 0.0 && input.sway.w > 0.5) {
+        let bent = bend(rest.xyz, world_normal, input.strand, world_from_model, input.sway);
+        world = vec4<f32>(bent.position, 1.0);
+        world_normal = bent.normal;
+        rustle = bent.rustle;
+    } else {
+        let blown = wind(input.position, rest.xyz, world_from_model, input.sway);
+        world = vec4<f32>(rest.xyz + blown.offset, 1.0);
+        rustle = blown.rustle;
+    }
 
     var output: VertexOutput;
     output.clip = frame.clip_from_world * world;
     output.normal = (frame.light_from_world * vec4<f32>(world_normal, 0.0)).xyz;
-    output.color = input.color * input.tint.rgb * frame.surface.rgb;
+    let up = clamp(input.position.y * input.sway.z / ROOT_HEIGHT, 0.0, 1.0);
+    let feet = select(1.0, mix(ROOT_LIGHT, 1.0, up), input.sway.x > 0.0);
+    output.color = input.color * input.tint.rgb * frame.surface.rgb * feet;
     output.uv = input.uv;
     output.texture_weight = input.texture_weight;
     output.world = world.xyz;
     output.unlit = input.tint.a;
-    output.fade_at = select(world.xz, input.model_3.xz, input.texture_weight > 1.5);
-    output.rustle = blown.rustle;
+    output.rustle = rustle;
     return output;
 }
 
@@ -263,19 +373,14 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let glint = 1.0 + LEAF_GLINT * input.rustle;
     let lit = mix(ambient + (1.0 - ambient) * wrap * wrap, 1.0, input.unlit) * glint;
     let rim = pow(clamp(1.0 - n.z, 0.0, 1.0), 3.0) * frame.surface.w * (1.0 - input.unlit);
-    let sprite = input.texture_weight > 1.5;
-    let straight = select(texel.rgb, texel.rgb / max(texel.a, 1e-3), sprite);
-    let albedo = input.color * mix(vec3<f32>(1.0), straight, min(input.texture_weight, 1.0));
+    let albedo = input.color * mix(vec3<f32>(1.0), texel.rgb, input.texture_weight);
 
     var fade = 1.0;
     if (frame.map.x > 0.0 && frame.map.z > 0.0) {
-        let inside = min(
-            min(input.fade_at.x, input.fade_at.y),
-            min(frame.map.x - input.fade_at.x, frame.map.y - input.fade_at.y),
-        );
+        let at = input.world.xz;
+        let inside = min(min(at.x, at.y), min(frame.map.x - at.x, frame.map.y - at.y));
         fade = smoothstep(0.0, frame.map.z, inside);
     }
-    // Measured where the edge fade is: a baked sprite darkens whole with its base.
-    let light = fade * sight_light(input.fade_at);
+    let light = fade * sight_light(input.world.xz);
     return vec4<f32>((albedo * lit + vec3<f32>(rim)) * light, 1.0);
 }

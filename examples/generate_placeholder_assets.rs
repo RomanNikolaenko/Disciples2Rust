@@ -12,10 +12,10 @@
 //! - `selector_arrow.webp`    32x48 RGBA: bronze chevron pointing left (mirrored for the
 //!   right arrow).
 //! - `assets/maps/<name>/map.toml`: a map's terrain grid, laid out only when missing (it
-//!   is meant to be edited by hand). `start` is a small continent (48x36); `plain` an
-//!   empty plain (48x48) that "New game" opens.
-//! - `assets/maps/<name>/terrain.webp`: the grid painted from above (40 texels per tile
-//!   for `start`, 32 for `plain`), RGB; repainted from `map.toml` on every run.
+//!   is meant to be edited by hand). `plain` is an empty plain (48x48) that "New game"
+//!   opens.
+//! - `assets/maps/<name>/terrain.webp`: the grid painted from above (32 texels per tile
+//!   for `plain`), RGB; repainted from `map.toml` on every run.
 //!
 //! The button art (`button_base.webp`, `button_glow_mask.webp`) and the menu background
 //! painting (`menu_background.webp`) are real art and are not touched by this tool.
@@ -137,27 +137,14 @@ struct MapSpec {
     layout: fn() -> Vec<String>,
     /// First comment line of a new `map.toml`.
     title: &'static str,
-    /// Paint only the ground: the game stands 3D trees, crags and houses on it, so
-    /// forests show their floor, the village its trodden earth and mountains bare rock.
-    ground_only: bool,
 }
 
-const MAPS: [MapSpec; 2] = [
-    MapSpec {
-        name: "start",
-        tile_texels: 40,
-        layout: continent_tiles,
-        title: "A small continent (48x36).",
-        ground_only: false,
-    },
-    MapSpec {
-        name: "plain",
-        tile_texels: 32,
-        layout: plain_tiles,
-        title: "An empty plain (48x48): the map \"New game\" opens.",
-        ground_only: true,
-    },
-];
+const MAPS: [MapSpec; 1] = [MapSpec {
+    name: "plain",
+    tile_texels: 32,
+    layout: plain_tiles,
+    title: "An empty plain (48x48): the map \"New game\" opens.",
+}];
 
 /// Tile characters, as the game reads them.
 const WATER: char = '~';
@@ -211,7 +198,7 @@ fn world_map(spec: &MapSpec) -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = (grid[0].len() * texels, grid.len() * texels);
     write_webp(
         &dir.join("terrain.webp"),
-        &paint_terrain(&grid, texels, spec.ground_only),
+        &paint_terrain(&grid, texels),
         width as u32,
         height as u32,
         ExtendedColorType::Rgb8,
@@ -257,59 +244,6 @@ fn parse_grid(rows: &[String]) -> Result<Vec<Vec<usize>>, Box<dyn std::error::Er
                 .collect()
         })
         .collect()
-}
-
-fn count_tiles(rows: &[Vec<char>]) -> [usize; 9] {
-    let mut counts = [0usize; 9];
-    for &tile in rows.iter().flatten() {
-        counts[TERRAINS.iter().position(|&t| t == tile).unwrap_or(0)] += 1;
-    }
-    counts
-}
-
-// The starting continent ----------------------------------------------------------------
-
-/// Tiles across and down of the continent.
-const CONTINENT_TILES: [usize; 2] = [48, 36];
-const CONTINENT_SEED: u32 = 2026;
-
-/// A continent: noise heights falling off towards the edges (water all around), with
-/// moisture deciding between forest and open plains.
-fn continent_tiles() -> Vec<String> {
-    let [w, h] = CONTINENT_TILES;
-    let aspect = w as f32 / h as f32;
-    let rows: Vec<Vec<char>> = (0..h)
-        .map(|j| {
-            (0..w)
-                .map(|i| {
-                    let u = (i as f32 + 0.5) / w as f32;
-                    let v = (j as f32 + 0.5) / h as f32;
-                    let (dx, dy) = ((u - 0.5) * 2.0, (v - 0.5) * 2.0);
-                    let edge = (dx * dx + dy * dy).sqrt();
-                    let height = fbm(u * 3.0 * aspect, v * 3.0, 5, CONTINENT_SEED)
-                        - 0.5 * smoothstep(0.62, 1.1, edge)
-                        + 0.15;
-                    let moisture = fbm(u * 4.0 * aspect, v * 4.0, 4, CONTINENT_SEED + 11);
-                    if height < 0.38 {
-                        WATER
-                    } else if height > 0.66 {
-                        MOUNTAINS
-                    } else if height > 0.58 {
-                        HILLS
-                    } else if moisture > 0.53 {
-                        FOREST
-                    } else {
-                        PLAINS
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    println!(
-        "generated continent: {:?} tiles of {TERRAINS:?}",
-        count_tiles(&rows)
-    );
-    rows.into_iter().map(String::from_iter).collect()
 }
 
 // The plain -----------------------------------------------------------------------------
@@ -364,11 +298,10 @@ fn par_texels<T: Send + Default + Clone>(
 }
 
 /// Paints the grid seen from above, `texels` per tile: soft, irregular borders between
-/// terrains, grass patches, tree crowns, rocky ridges with snow, shallows along the
-/// coast, patchwork fields with furrows and hedges, village houses with lit and shaded
-/// roofs and cast shadows, dirt roads with ruts, plank bridges, and light from the upper
-/// left over the relief. RGB.
-fn paint_terrain(grid: &[Vec<usize>], texels: usize, ground_only: bool) -> Vec<u8> {
+/// terrains, worn grass, the forest floor, scree, shallows along the coast, patchwork
+/// fields with furrows and hedges, trodden village earth, dirt roads with ruts, plank
+/// bridges, and light from the upper left over the relief. RGB.
+fn paint_terrain(grid: &[Vec<usize>], texels: usize) -> Vec<u8> {
     let (tiles_w, tiles_h) = (grid[0].len(), grid.len());
     let (width, height) = (tiles_w * texels, tiles_h * texels);
     let texel = 1.0 / texels as f32;
@@ -445,7 +378,7 @@ fn paint_terrain(grid: &[Vec<usize>], texels: usize, ground_only: bool) -> Vec<u
 
         let patches = fbm(x * 0.8, y * 0.8, 4, 510);
         let fine = fbm(x * 9.0, y * 9.0, 2, 511);
-        let plains = if ground_only {
+        let plains = {
             // Olive grass worn through to brown earth in places.
             let worn = smoothstep(0.45, 0.75, fbm(x * 1.7, y * 1.7, 4, 516));
             scale3(
@@ -456,57 +389,22 @@ fn paint_terrain(grid: &[Vec<usize>], texels: usize, ground_only: bool) -> Vec<u
                 ),
                 0.88 + 0.24 * fine,
             )
-        } else {
-            scale3(
-                mix3([92.0, 112.0, 56.0], [136.0, 138.0, 74.0], patches),
-                0.9 + 0.2 * fine,
-            )
         };
-        // Tree crowns: bright tops, dark gaps.
-        let crowns = fbm(x * 5.5, y * 5.5, 3, 512);
-        let crown_light = fbm(x * 5.5 - 0.06, y * 5.5 - 0.06, 3, 512);
-        let mut forest = mix3(
-            [24.0, 42.0, 24.0],
-            [58.0, 88.0, 44.0],
-            smoothstep(0.38, 0.7, crowns),
+        let hills = scale3(
+            mix3([96.0, 86.0, 56.0], [124.0, 108.0, 74.0], patches),
+            0.9 + 0.2 * fine,
         );
-        forest = scale3(
-            forest,
-            0.85 + 0.35 * (crown_light - crowns + 0.5).clamp(0.0, 1.0),
+        // Scree between the crags.
+        let mountains = scale3(
+            mix3([78.0, 74.0, 66.0], [112.0, 106.0, 96.0], fine),
+            0.9 + 0.2 * patches,
         );
-        let hills = if ground_only {
-            scale3(
-                mix3([96.0, 86.0, 56.0], [124.0, 108.0, 74.0], patches),
-                0.9 + 0.2 * fine,
-            )
-        } else {
-            scale3(
-                mix3([104.0, 108.0, 62.0], [138.0, 124.0, 82.0], patches),
-                0.9 + 0.2 * fine,
-            )
-        };
-        let rock = mix3([96.0, 92.0, 86.0], [140.0, 134.0, 124.0], fine);
-        let snow = smoothstep(0.88, 0.95, e + 0.02 * fine);
-        let mountains = if ground_only {
-            // Scree between the crags.
-            scale3(
-                mix3([78.0, 74.0, 66.0], [112.0, 106.0, 96.0], fine),
-                0.9 + 0.2 * patches,
-            )
-        } else {
-            mix3(rock, [228.0, 230.0, 234.0], snow)
-        };
-        if ground_only {
-            // The forest floor: dark earth and moss under the trees.
-            forest = scale3(
-                mix3(
-                    [56.0, 50.0, 32.0],
-                    [50.0, 68.0, 36.0],
-                    smoothstep(0.35, 0.7, crowns),
-                ),
-                0.9 + 0.2 * fine,
-            );
-        }
+        // The forest floor: dark earth and moss under the trees.
+        let moss = smoothstep(0.35, 0.7, fbm(x * 5.5, y * 5.5, 3, 512));
+        let forest = scale3(
+            mix3([56.0, 50.0, 32.0], [50.0, 68.0, 36.0], moss),
+            0.9 + 0.2 * fine,
+        );
         // Water: shallow near land, deeper further out, faint waves.
         let land = 1.0 - w[B_WATER];
         let near_land = smoothstep(
@@ -515,11 +413,9 @@ fn paint_terrain(grid: &[Vec<usize>], texels: usize, ground_only: bool) -> Vec<u
             land_nearby(&pass1, width, height, column, row, texels),
         );
         let waves = fbm(x * 3.0, y * 12.0, 2, 513);
-        let (deep, shallow) = if ground_only {
+        let (deep, shallow) = {
             // Clear turquoise.
             ([22.0, 92.0, 110.0], [64.0, 160.0, 160.0])
-        } else {
-            ([28.0, 52.0, 82.0], [58.0, 104.0, 120.0])
         };
         let water = scale3(mix3(deep, shallow, near_land), 0.94 + 0.12 * waves);
         let fields = field_color(x, y, fine);
@@ -541,24 +437,9 @@ fn paint_terrain(grid: &[Vec<usize>], texels: usize, ground_only: bool) -> Vec<u
         }
         // Sandy (or, beside 3D scenery, stony) shore where land meets water.
         let shore = (1.0 - (2.0 * land - 1.0).abs()) * smoothstep(0.1, 0.9, land + w[1]);
-        let beach = if ground_only {
-            [128.0, 118.0, 92.0]
-        } else {
-            [176.0, 164.0, 116.0]
-        };
+        let beach = { [128.0, 118.0, 92.0] };
         color = mix3(color, beach, 0.55 * shore);
 
-        // Houses (over village ground) and their shadows.
-        if !ground_only && w[B_VILLAGE] > 0.05 {
-            match house_at(grid, x, y) {
-                Some(roof) => color = mix3(color, roof, w[B_VILLAGE].sqrt()),
-                None => {
-                    if house_at(grid, x - 0.07, y - 0.07).is_some() {
-                        color = scale3(color, 1.0 - 0.38 * w[B_VILLAGE]);
-                    }
-                }
-            }
-        }
         // Roads and bridges.
         if let Some(distance) = road_distance(grid, x, y) {
             let on_water = w[B_WATER] > 0.5;
@@ -657,85 +538,6 @@ fn field_color(x: f32, y: f32, fine: f32) -> [f32; 3] {
         [50.0, 70.0, 36.0],
         hedge,
     )
-}
-
-/// A house: center, half extents (tiles) and roof color; its ridge runs along the longer
-/// side.
-struct House {
-    center: [f32; 2],
-    half: [f32; 2],
-    roof: [f32; 3],
-}
-
-/// The houses of village tile (i, j): one or two, placed from the tile's hash.
-fn houses(i: usize, j: usize) -> impl Iterator<Item = House> {
-    let (hi, hj) = (i as i32, j as i32);
-    let roofs = [
-        [176.0, 146.0, 84.0], // thatch
-        [150.0, 74.0, 54.0],  // red tiles
-        [96.0, 98.0, 108.0],  // slate
-        [124.0, 92.0, 64.0],  // wooden shingles
-    ];
-    (0..2).filter_map(move |k| {
-        let h = |salt: u32| hash(hi, hj, 600 + k * 10 + salt);
-        if h(0) > [0.9, 0.45][k as usize] {
-            return None;
-        }
-        let long = [0.28, 0.18][k as usize] + 0.1 * h(1);
-        let short = [0.17, 0.13][k as usize] + 0.05 * h(2);
-        let half = if h(3) < 0.5 {
-            [long, short]
-        } else {
-            [short, long]
-        };
-        // Anywhere in its tile, but not over its edge (a road may run beside it).
-        let place = |axis: usize, roll: f32| {
-            let room = (0.48 - half[axis]).max(0.0);
-            [i, j][axis] as f32 + 0.5 + room * (roll * 2.0 - 1.0)
-        };
-        let center = [place(0, h(4)), place(1, h(5))];
-        let roof = roofs[(h(6) * roofs.len() as f32) as usize % roofs.len()];
-        Some(House { center, half, roof })
-    })
-}
-
-/// The roof color at a point (tile units), lit on the side facing the light (upper
-/// left), shaded on the other, with dark eaves and a bright ridge; `None` off any roof.
-fn house_at(grid: &[Vec<usize>], x: f32, y: f32) -> Option<[f32; 3]> {
-    let (ti, tj) = (x.floor() as i64, y.floor() as i64);
-    for j in tj - 1..=tj + 1 {
-        for i in ti - 1..=ti + 1 {
-            if j < 0 || i < 0 || j as usize >= grid.len() || i as usize >= grid[0].len() {
-                continue;
-            }
-            if grid[j as usize][i as usize] != T_VILLAGE {
-                continue;
-            }
-            for house in houses(i as usize, j as usize) {
-                let (dx, dy) = (x - house.center[0], y - house.center[1]);
-                if dx.abs() > house.half[0] || dy.abs() > house.half[1] {
-                    continue;
-                }
-                // Across the ridge: the coordinate perpendicular to the longer side.
-                let (across, half_across, along, half_along) = if house.half[0] >= house.half[1] {
-                    (dy, house.half[1], dx, house.half[0])
-                } else {
-                    (dx, house.half[0], dy, house.half[1])
-                };
-                let lit = if across < 0.0 { 1.12 } else { 0.76 };
-                let toward_ridge = 1.0 - across.abs() / half_across;
-                let mut shade = lit * (0.92 + 0.12 * toward_ridge);
-                if across.abs() < 0.015 {
-                    shade = 1.2;
-                }
-                if half_across - across.abs() < 0.025 || half_along - along.abs() < 0.025 {
-                    shade *= 0.62;
-                }
-                return Some(scale3(house.roof, shade));
-            }
-        }
-    }
-    None
 }
 
 /// Distance (tiles) from a point to the road network (roads and bridges) near it: a

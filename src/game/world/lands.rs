@@ -23,7 +23,7 @@ const LAND_WANDER_SCALE: f32 = 6.0;
 const LAND_RAGGED: f32 = 1.1;
 const LAND_RAGGED_SCALE: f32 = 1.7;
 
-/// Tiles of the map: columns `x0..x1`, rows `y0..y1`.
+/// Tiles of the map (or texels of an image over it): columns `x0..x1`, rows `y0..y1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileRect {
     pub x0: usize,
@@ -51,14 +51,6 @@ impl TileRect {
             x1: (self.x1 + margin).min(width),
             y1: (self.y1 + margin).min(height),
         }
-    }
-
-    /// Whether the map point `point` lies in one of its tiles.
-    pub fn contains(self, point: Vec2) -> bool {
-        point.x >= self.x0 as f32
-            && point.y >= self.y0 as f32
-            && point.x < self.x1 as f32
-            && point.y < self.y1 as f32
     }
 }
 
@@ -205,15 +197,6 @@ impl LandMap {
             *share /= sum;
         }
     }
-
-    /// The land with the largest share of the ground at `point` (see [`Self::shares`]).
-    pub fn land_at(&self, point: Vec2) -> usize {
-        let mut shares = [0.0f32; MAX_LANDS];
-        self.shares(point, &mut shares);
-        (0..self.count)
-            .max_by(|&a, &b| shares[a].total_cmp(&shares[b]))
-            .unwrap_or(0)
-    }
 }
 
 #[cfg(test)]
@@ -259,7 +242,6 @@ mod tests {
         // Points off the map take its edge's land.
         lands.shares(Vec2::new(-3.0, 12.5), &mut shares);
         assert_eq!(shares, [1.0, 0.0]);
-        assert_eq!(lands.land_at(Vec2::new(22.5, 12.5)), 1);
     }
 
     #[test]
@@ -279,7 +261,6 @@ mod tests {
         assert_eq!(lands.get(4, 12), Some(1));
         // The disc's corners stay.
         assert_eq!(lands.get(4, 14), Some(0));
-        assert_eq!(lands.land_at(Vec2::new(2.5, 12.5)), 1);
         // Nothing to change, an unknown land, a tile off the map.
         assert_eq!(lands.convert((2, 12), 2.5, 1), None);
         assert_eq!(lands.convert((2, 12), 2.5, 2), None);
@@ -323,7 +304,5 @@ mod tests {
                 y1: 6
             }
         );
-        assert!(a.contains(Vec2::new(2.0, 4.9)));
-        assert!(!a.contains(Vec2::new(4.0, 4.0)));
     }
 }

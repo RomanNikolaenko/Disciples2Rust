@@ -7,7 +7,8 @@
 //! How many fighters a leader leads, itself included, is its leadership: it starts at
 //! [`START_LEADERSHIP`] and grows by one with each of the leader's levels and each the
 //! items it wears give (see [`super::items`]), up to [`MOST_LEADERSHIP`]. A large
-//! creature counts two (a default that docs/design.md marks to confirm).
+//! creature counts two (a default that docs/design.md marks to confirm). A spy leads
+//! nobody: its leadership stays 1, itself (see docs/design.md "Spies").
 //!
 //! Places are written as the line and the lane: "front top", "back middle"... (a large
 //! creature's line does not matter).
@@ -152,18 +153,23 @@ pub struct Squad {
     /// follows.
     level: u32,
     extra: u32,
+    /// A spy's squad: it leads nobody, whatever its level and items.
+    alone: bool,
 }
 
 impl Squad {
-    /// A leader of kind `leader` standing at `cell`, leading nobody yet.
+    /// A leader of kind `leader` standing at `cell`, leading nobody yet (a spy never
+    /// leads anyone).
     pub fn new(leader: &FigureKind, cell: Cell) -> Self {
+        let alone = figure::is_spy(leader);
         Self {
             leader: placed(cell, leader.large),
             leader_large: leader.large,
             units: Vec::new(),
-            leadership: START_LEADERSHIP,
+            leadership: if alone { 1 } else { START_LEADERSHIP },
             level: 1,
             extra: 0,
+            alone,
         }
     }
 
@@ -184,6 +190,19 @@ impl Squad {
         units_after_battle(&mut self.units, results, branches)
     }
 
+    /// The unit at `index` gains `points` of experience out of battle (a training
+    /// camp's, see [`super::training`]), growing along `branches` as after a battle and
+    /// healed whole if it grows. `None` for no such unit.
+    pub fn gain(&mut self, index: usize, points: u32, branches: Branches) -> Option<Growth> {
+        let unit = self.units.get_mut(index)?;
+        let (kind, growth) = experience::gain(unit.kind, &mut unit.rank, points, branches);
+        unit.kind = kind;
+        if growth.grew() {
+            unit.health = unit.max_health();
+        }
+        Some(growth)
+    }
+
     /// Each wounded unit regains `percent` of its whole health (at least 1), never
     /// above whole.
     pub fn rest(&mut self, percent: u32) {
@@ -199,6 +218,33 @@ impl Squad {
         let healed = amount.min(unit.max_health().saturating_sub(unit.health));
         unit.health += healed;
         healed
+    }
+
+    /// Each unit loses up to `damage` health, never below 1 (a spell's, see
+    /// [`super::spells`]); returns the health they lost together.
+    pub fn wound(&mut self, damage: u32) -> u32 {
+        self.units
+            .iter_mut()
+            .map(|unit| {
+                let lost = damage.min(unit.health.saturating_sub(1));
+                unit.health -= lost;
+                lost
+            })
+            .sum()
+    }
+
+    /// Each unit loses `percent` of its whole health (at least 1), never below 1 (a
+    /// spy's poison, see [`super::spy`]); returns the health they lost together.
+    pub fn sap(&mut self, percent: u32) -> u32 {
+        sap_units(&mut self.units, percent)
+    }
+
+    /// Each unit regains up to `amount` health, never above whole; returns what they
+    /// regained together.
+    pub fn heal_all(&mut self, amount: u32) -> u32 {
+        (0..self.units.len())
+            .map(|index| self.heal(index, amount))
+            .sum()
     }
 
     pub fn leadership(&self) -> u32 {
@@ -219,6 +265,9 @@ impl Squad {
 
     /// The leadership the leader would have at its level with items giving `extra`.
     pub fn leadership_with(&self, extra: u32) -> u32 {
+        if self.alone {
+            return 1;
+        }
         let grown = START_LEADERSHIP + self.level - 1 + extra;
         grown.min(MOST_LEADERSHIP)
     }
@@ -388,6 +437,11 @@ impl Garrison {
     /// Like [`Squad::rest`], for the garrison's units.
     pub fn rest(&mut self, percent: u32) {
         rest_units(&mut self.units, percent);
+    }
+
+    /// Like [`Squad::sap`], for the garrison's units.
+    pub fn sap(&mut self, percent: u32) -> u32 {
+        sap_units(&mut self.units, percent)
     }
 
     /// Who stands in `cell`, an index into [`Self::units`] (a large creature stands in
@@ -644,6 +698,24 @@ fn rest_units(units: &mut [Unit], percent: u32) {
     }
 }
 
+fn sap_units(units: &mut [Unit], percent: u32) -> u32 {
+    units
+        .iter_mut()
+        .map(|unit| {
+            let lost = sapped(unit.health, unit.max_health(), percent);
+            unit.health -= lost;
+            lost
+        })
+        .sum()
+}
+
+/// What `percent` of `whole` health takes from `health` (at least 1), leaving at least
+/// 1: a spy's poison weakens, it does not kill.
+pub fn sapped(health: u32, whole: u32, percent: u32) -> u32 {
+    let share = (u64::from(whole) * u64::from(percent) / 100).max(1) as u32;
+    share.min(health.saturating_sub(1))
+}
+
 /// The places a fighter kept at `cell` fills: its lane's both for a large creature.
 fn lane_places(cell: Cell, large: bool) -> Vec<Cell> {
     if large {
@@ -703,7 +775,7 @@ fn covers(at: Cell, large: bool, cell: Cell) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::world::figure::{AEGIS_KNIGHT, DRAGON, GILDED_AEGIS, PALADIN};
+    use crate::game::world::figure::{AEGIS_KNIGHT, DRAGON, GILDED_AEGIS, PALADIN, SPY};
 
     fn cell(name: &str) -> Cell {
         Cell::parse(name).expect(name)
@@ -845,6 +917,24 @@ mod tests {
     }
 
     #[test]
+    fn a_spell_wounds_each_unit_down_to_one_and_heals_it_up_to_whole() {
+        let mut squad = Squad::new(&PALADIN, Cell::FRONT_MIDDLE);
+        let whole = experience::at_level(AEGIS_KNIGHT.health, 1);
+        squad.add(&AEGIS_KNIGHT, 10, cell("front top")).unwrap();
+        squad
+            .add(&AEGIS_KNIGHT, whole, cell("front bottom"))
+            .unwrap();
+        // 9 from the first (it keeps 1), 25 from the second.
+        assert_eq!(squad.wound(25), 9 + 25);
+        assert_eq!(squad.units()[0].health, 1, "a spell never kills");
+        assert_eq!(squad.units()[1].health, whole - 25);
+        assert_eq!(squad.heal_all(20), 20 + 20);
+        assert_eq!(squad.heal_all(whole), whole - 21 + 5);
+        assert!(squad.units().iter().all(|unit| unit.health == whole));
+        assert_eq!(squad.heal_all(40), 0, "nobody wounded");
+    }
+
+    #[test]
     fn leadership_grows_with_the_leaders_levels() {
         let mut squad = Squad::new(&PALADIN, Cell::FRONT_MIDDLE);
         squad.set_leader_level(2);
@@ -868,6 +958,51 @@ mod tests {
         let unit = &squad.units()[0];
         assert_eq!(unit.rank, Rank::new(3, 7));
         assert_eq!(unit.health, experience::at_level(AEGIS_KNIGHT.health, 3));
+    }
+
+    #[test]
+    fn a_spy_leads_nobody_whatever_its_level_and_items() {
+        let mut squad = Squad::new(&SPY, Cell::FRONT_MIDDLE);
+        assert_eq!(squad.leadership(), 1);
+        squad.set_leader_level(5);
+        squad.set_extra_leadership(2);
+        assert_eq!(squad.leadership(), 1);
+        assert!(matches!(
+            squad.room_for(&AEGIS_KNIGHT, cell("front top")),
+            Err(SquadError::Leadership { .. })
+        ));
+        assert!(
+            squad
+                .add(&AEGIS_KNIGHT, AEGIS_KNIGHT.health, cell("front top"))
+                .is_err()
+        );
+        assert!(squad.units().is_empty());
+    }
+
+    #[test]
+    fn poison_takes_a_share_of_whole_health_but_never_kills() {
+        let mut squad = Squad::new(&PALADIN, Cell::FRONT_MIDDLE);
+        let health = AEGIS_KNIGHT.health;
+        squad.add(&AEGIS_KNIGHT, health, cell("front top")).unwrap();
+        squad
+            .add(&AEGIS_KNIGHT, health, cell("front bottom"))
+            .unwrap();
+        let whole = squad.units()[0].max_health();
+        squad.units[1].health = 2;
+        // A quarter of whole health from the whole one, the last but 1 from the other.
+        assert_eq!(squad.sap(25), whole / 4 + 1);
+        assert_eq!(squad.units()[0].health, whole - whole / 4);
+        assert_eq!(squad.units()[1].health, 1);
+        // Nothing more to take from 1 health.
+        squad.units[0].health = 1;
+        assert_eq!(squad.sap(25), 0);
+        assert_eq!(sapped(100, 100, 0), 1);
+        assert_eq!(sapped(1, 100, 50), 0);
+        let mut garrison = Garrison::default();
+        garrison
+            .add_ranked(&AEGIS_KNIGHT, Rank::FIRST, health, cell("back top"))
+            .unwrap();
+        assert_eq!(garrison.sap(50), whole / 2);
     }
 
     #[test]

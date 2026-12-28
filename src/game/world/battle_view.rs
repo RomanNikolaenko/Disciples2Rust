@@ -42,11 +42,12 @@ use super::battle::{
     Spoils, Strike, Tick, Usage,
 };
 use super::buildings::{self as capital_buildings, Buildings};
+use super::clash::{self, Party};
 use super::experience::{self, Branches, Growth, Rank};
 use super::figure::{self, Figure, FigureKind, FigureModel, facing_towards};
 use super::items::{self, Item, Use};
 use super::relief::Relief;
-use super::skills::{self, Skill};
+use super::skills;
 use super::squad::{Cell, Garrison, LANES, Line, Unit};
 use crate::engine::render::ui_renderer::{
     LabelId, SpriteMaterial, TextAlign, TextStyle, TextureSetId, UiFrame, UiRenderer,
@@ -164,6 +165,9 @@ const ORDER_PLACES: [usize; 6] = [ATTACK, DEFEND, WAIT, ITEM, RETREAT, AUTO];
 /// cards'.
 const CARD_BASE: usize = BUTTON_BASE + 16;
 const SUPPLY_BASE: usize = CARD_BASE + MAX_FIGHTERS;
+/// One past the battle's last pointer id: the world screen's views above it start here
+/// or later.
+pub const IDS_END: usize = SUPPLY_BASE + SUPPLY_ROWS;
 /// The most fighters the screen shows: two full squads.
 const MAX_FIGHTERS: usize = 2 * 2 * LANES;
 
@@ -218,20 +222,19 @@ pub struct BattleEnd {
 pub enum Foe<'a> {
     /// The squad of the map's figure at this index (in the world screen's list).
     Figure(usize),
-    /// A city's garrison, nobody leading it, standing on the city's tile; its
-    /// defenders gain `guard` armor.
+    /// A city's garrison or the guard of ruins, nobody leading it, standing on its
+    /// tile; its defenders gain `guard` armor. `name` stands over its cards (English,
+    /// translated when shown).
     Garrison {
         garrison: &'a Garrison,
         tile: (usize, usize),
         guard: u32,
+        name: &'static str,
     },
 }
 
-/// The most armor a garrison's defender reaches with its city's guard (percent of each
-/// blow taken off).
-const MOST_GUARDED_ARMOR: u32 = 90;
-/// The name over a garrison's cards.
-const GARRISON: &str = "Garrison";
+/// The name over a city's garrison's cards.
+pub const GARRISON: &str = "Garrison";
 
 /// Lines under the outcome: the gold taken, the experience gained, who grew and the
 /// items taken (those with something to tell, from the top); the first one's top below
@@ -327,6 +330,8 @@ struct Fight {
     /// The leaders' figure indices (player's, enemy's) in the world screen's list;
     /// `None` for a city's garrison, which nobody leads.
     leaders: [Option<usize>; 2],
+    /// The name over the cards of the garrison fought, if nobody leads the enemy.
+    garrison_name: &'static str,
     /// Where the leaders stood and faced on the map, to put them back.
     home: [(Vec2, f32); 2],
     /// The map's camera, to give back.
@@ -341,9 +346,12 @@ struct Fight {
     shown_lasts: Vec<Lasts>,
     /// The player's fighters act on their own.
     auto: bool,
-    /// The player's capital's buildings, which open the branches its fighters grow
-    /// along (`None` without a capital: every branch open).
-    buildings: Option<Buildings>,
+    /// Per side (player's, enemy's): the buildings of its capital, which open the
+    /// branches its fighters grow along (`None` without a capital: every branch open).
+    buildings: [Option<Buildings>; 2],
+    /// Per side: whether a person plays it, so that its leader carries the trophies it
+    /// wins in its bag (the game's wears them).
+    carry: [bool; 2],
     /// Once it is over: what each side took, and what each fighter grows into.
     spoils: Option<(Spoils, Vec<Growth>)>,
     /// The items the enemy's leader wears and carries, which a victory takes.
@@ -390,13 +398,14 @@ impl Fight {
         (spoils, growths)
     }
 
-    /// The branches the units of `side` grow along: the player's those its capital
-    /// opened, the enemies' every one (they have no capital yet).
+    /// The branches the units of `side` grow along: those its capital opened, every one
+    /// for a side with no capital.
     fn branches(&self, side: Side) -> Branches<'_> {
-        match side {
-            Side::Player => Branches::of(self.buildings.as_ref()),
-            Side::Enemy => Branches::Open,
-        }
+        let slot = match side {
+            Side::Player => 0,
+            Side::Enemy => 1,
+        };
+        Branches::of(self.buildings[slot].as_ref())
     }
 
     fn body<'a>(&'a self, figures: &'a [Figure], fighter: usize) -> Option<&'a Figure> {
@@ -625,14 +634,17 @@ impl BattleView {
     /// `foe`: the leaders step into place, the units they lead (and a garrison's) get
     /// bodies from `models` (those whose kinds have one), and `camera` closes in on
     /// them (the map's view is kept to give back). `portraits` holds the kinds'
-    /// pictures; `buildings` are the player's capital's (see [`Branches::of`]).
+    /// pictures; `buildings` are the capital's of each side (`player`'s, the foe's; see
+    /// [`Branches::of`]), and `carry` says whether a person plays each side (see
+    /// [`Figure::take_trophies`]).
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         figures: &mut [Figure],
         player: usize,
         foe: Foe,
-        buildings: Option<&Buildings>,
+        buildings: [Option<&Buildings>; 2],
+        carry: [bool; 2],
         models: &[Rc<FigureModel>],
         portraits: &[(&'static FigureKind, TextureSetId)],
         camera: &mut IsoCamera,
@@ -665,62 +677,66 @@ impl BattleView {
         let mut units = Vec::new();
         let mut troops = Vec::new();
         for (side, leader) in [(Side::Player, Some(player)), (Side::Enemy, enemy)] {
-            // The side's units, the skills that strengthen them, the armor its city
-            // lends them, and where their bodies come from.
-            let (squad_units, side_skills, guard, tile, owned): (&[Unit], &[Skill], u32, _, _) =
-                match (leader, foe) {
-                    (Some(leader), _) => {
-                        let figure = &figures[leader];
-                        // The hero's skills strengthen it and its squad, its items it.
-                        fighters.push(figure.fighter(side));
-                        kinds.push(figure.kind());
-                        ranks.push(figure.rank);
-                        bodies.push(Body::Leader(leader));
-                        units.push(None);
-                        let skills: &[Skill] = &figure.skills;
-                        (
-                            figure.squad.units(),
-                            skills,
-                            0,
-                            figure.tile(),
-                            figure.player,
-                        )
-                    }
+            // The side's fighters (see `clash::line_up`), the units they come from and
+            // where their bodies come from.
+            let (party, squad_units, tile, owned): (Party, &[Unit], _, _) = match (leader, foe) {
+                (Some(leader), _) => {
+                    let figure = &figures[leader];
                     (
-                        None,
-                        Foe::Garrison {
-                            garrison,
-                            tile,
-                            guard,
-                        },
-                    ) => (garrison.units(), &[], guard, tile, false),
-                    (None, Foe::Figure(_)) => continue,
-                };
-            for (index, unit) in squad_units.iter().enumerate() {
+                        Party::Hero(figure),
+                        figure.squad.units(),
+                        figure.tile(),
+                        figure.player,
+                    )
+                }
+                (
+                    None,
+                    Foe::Garrison {
+                        garrison,
+                        tile,
+                        guard,
+                        ..
+                    },
+                ) => (
+                    Party::Garrison { garrison, guard },
+                    garrison.units(),
+                    tile,
+                    false,
+                ),
+                (None, Foe::Figure(_)) => continue,
+            };
+            for (fighter, unit) in clash::line_up(party, side) {
                 if fighters.len() >= MAX_FIGHTERS {
                     break;
                 }
-                let mut fighter =
-                    Fighter::of(unit.kind, unit.rank.level, side, unit.cell(), unit.health);
-                skills::strengthen(&mut fighter, side_skills, false);
-                if guard > 0 {
-                    fighter.armor = (fighter.armor + guard).min(MOST_GUARDED_ARMOR);
-                }
-                fighters.push(fighter);
-                kinds.push(unit.kind);
-                ranks.push(unit.rank);
-                units.push(Some(index));
-                let model = models
-                    .iter()
-                    .find(|model| std::ptr::eq(model.kind(), unit.kind));
-                bodies.push(match model {
-                    Some(model) => {
-                        let body = Figure::new(Rc::clone(model), tile, owned);
-                        troops.push(body);
-                        Body::Troop(troops.len() - 1)
+                let (kind, rank, body) = match (unit, leader) {
+                    // A unit: a body of its own, if its kind has a model.
+                    (Some(index), _) => {
+                        let unit = &squad_units[index];
+                        let model = models
+                            .iter()
+                            .find(|model| std::ptr::eq(model.kind(), unit.kind));
+                        let body = match model {
+                            Some(model) => {
+                                troops.push(Figure::new(Rc::clone(model), tile, owned));
+                                Body::Troop(troops.len() - 1)
+                            }
+                            None => Body::Missing,
+                        };
+                        (unit.kind, unit.rank, body)
                     }
-                    None => Body::Missing,
-                });
+                    // The leader: its own body on the map.
+                    (None, Some(leader)) => {
+                        let figure = &figures[leader];
+                        (figure.kind(), figure.rank, Body::Leader(leader))
+                    }
+                    (None, None) => continue,
+                };
+                fighters.push(fighter);
+                units.push(unit);
+                kinds.push(kind);
+                ranks.push(rank);
+                bodies.push(body);
             }
         }
         let seed = SystemTime::now()
@@ -752,6 +768,10 @@ impl BattleView {
             units,
             troops,
             leaders: [Some(player), enemy],
+            garrison_name: match foe {
+                Foe::Garrison { name, .. } => name,
+                Foe::Figure(_) => GARRISON,
+            },
             home,
             map_camera: *camera,
             middle,
@@ -759,7 +779,8 @@ impl BattleView {
             shown_health,
             shown_lasts,
             auto: false,
-            buildings: buildings.cloned(),
+            buildings: buildings.map(|buildings| buildings.cloned()),
+            carry,
             spoils: None,
             trophies: enemy.map_or_else(Vec::new, |enemy| {
                 let gear = &figures[enemy].gear;
@@ -839,59 +860,20 @@ impl BattleView {
         let points = |at: usize| fight.rules.experience_of(&spoils, at);
         for (slot, side) in [Side::Player, Side::Enemy].into_iter().enumerate() {
             // This side's fighters: their index in the rules, and in the squad for units.
-            let ours: Vec<(usize, &Fighter, Option<usize>)> = fight
-                .rules
-                .fighters()
-                .iter()
-                .zip(&fight.units)
-                .enumerate()
-                .filter(|(_, (fighter, _))| fighter.side == side)
-                .map(|(at, (fighter, unit))| (at, fighter, *unit))
-                .collect();
+            let ours = clash::fought(&fight.rules, &fight.units, side);
             let Some(index) = fight.leaders[slot] else {
                 // A city's garrison: its units come out as a squad's do.
                 if let Some(garrison) = garrison.take() {
-                    end.garrison_fell = !ours.iter().any(|(_, fighter, _)| fighter.is_standing());
-                    let results: Vec<(u32, u32)> = ours
-                        .iter()
-                        .map(|&(at, fighter, _)| (fighter.health, points(at)))
-                        .collect();
-                    garrison.after_battle(&results, fight.branches(side));
+                    end.garrison_fell =
+                        clash::settle_garrison(garrison, &ours, points, fight.branches(side));
                 }
                 continue;
             };
             let figure = &mut figures[index];
-            let (position, facing) = fight.home[slot];
-            if !ours.iter().any(|(_, fighter, _)| fighter.is_standing()) {
-                figure.health = 0;
+            let Some(grew) = clash::settle_hero(figure, &ours, points, fight.branches(side)) else {
                 end.fallen = Some(index);
                 continue;
-            }
-            figure.health = 1;
-            if let Some(&(at, fighter, _)) = ours.iter().find(|(_, _, unit)| unit.is_none()) {
-                figure.health = fighter.health.max(1);
-                let before = figure.rank.level;
-                let (_, growth) =
-                    experience::gain(figure.kind(), &mut figure.rank, points(at), Branches::Hero);
-                if growth.grew() {
-                    figure.health = figure.max_health();
-                    figure.squad.set_leader_level(figure.rank.level);
-                    // Each level gained lets the hero learn a skill (chosen on the map).
-                    let gained = figure.rank.level.saturating_sub(before);
-                    figure.skill_picks = figure.skill_picks.saturating_add(gained);
-                }
-            }
-            let results: Vec<(u32, u32)> = ours
-                .iter()
-                .filter(|(_, _, unit)| unit.is_some())
-                .map(|&(at, fighter, _)| (fighter.health, points(at)))
-                .collect();
-            let grew = figure
-                .squad
-                .after_battle(&results, fight.branches(side))
-                .into_iter()
-                .filter(|growth| growth.grew())
-                .count();
+            };
             tracing::info!(
                 ?side,
                 experience = spoils.experience_for(side),
@@ -899,6 +881,7 @@ impl BattleView {
                 units_grew = grew,
                 "experience shared"
             );
+            let (position, facing) = fight.home[slot];
             figure.rise();
             figure.place(position, facing);
         }
@@ -906,14 +889,13 @@ impl BattleView {
         // that wins takes none: they are lost).
         if let Some(fallen) = end.fallen {
             let items = figures[fallen].gear.take_all();
-            let winner = fight
-                .leaders
-                .into_iter()
-                .flatten()
-                .find(|&leader| leader != fallen && figures[leader].health > 0);
-            if let Some(winner) = winner {
+            let winner = (0..2).find_map(|slot| {
+                let leader = fight.leaders[slot]?;
+                (leader != fallen && figures[leader].health > 0).then_some((leader, slot))
+            });
+            if let Some((winner, slot)) = winner {
                 tracing::info!(items = items.len(), "trophies taken");
-                figures[winner].take_trophies(items);
+                figures[winner].take_trophies(items, fight.carry[slot]);
             }
         }
         self.popups.clear();
@@ -1593,7 +1575,7 @@ impl BattleView {
                 .map_or_else(
                     // Nobody leads a garrison: its name stands over its cards.
                     || match fight.leaders[slot] {
-                        None => language.tr(GARRISON).to_owned(),
+                        None => language.tr(fight.garrison_name).to_owned(),
                         Some(_) => String::new(),
                     },
                     |index| language.tr(fight.kinds[index].name).to_owned(),

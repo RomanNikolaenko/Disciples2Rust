@@ -19,7 +19,7 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, Wind
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::{MonitorHandle, VideoModeHandle};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::engine::assets::assets_dir;
 use crate::engine::render::scene_renderer::{
@@ -39,7 +39,7 @@ use crate::game::settings::{
     settings_path,
 };
 use crate::game::update::{self, Updater};
-use crate::game::world::screen::{PanKey, TurnKey, WorldEvent, WorldScreen};
+use crate::game::world::screen::{MapCursor, MapKey, PanKey, TurnKey, WorldEvent, WorldScreen};
 
 const WINDOW_TITLE: &str = "Disciples2Rust";
 /// Smallest supported window client area, matching [`MIN_RESOLUTION`] in the display
@@ -74,6 +74,8 @@ pub struct App {
     /// True while drawing is paused because the window has no drawable area.
     paused: bool,
     modifiers: ModifiersState,
+    /// The pointer's look now (see [`WorldScreen::cursor`]).
+    cursor: CursorIcon,
     /// Whether the window has keyboard focus (the background FPS limit applies otherwise).
     focused: bool,
     fps_counter: FpsCounter,
@@ -112,6 +114,7 @@ impl App {
             stats: FrameStats::new(FRAME_STATS_INTERVAL),
             paused: false,
             modifiers: ModifiersState::default(),
+            cursor: CursorIcon::Default,
             focused: true,
             fps_counter: FpsCounter::new(FPS_COUNTER_WINDOW),
             fps: None,
@@ -283,6 +286,7 @@ impl App {
                 label,
                 window.inner_size(),
                 self.settings.display.ui_scale_factor(),
+                self.world.is_some(),
             );
         }
         let frame = &self.ui_frame;
@@ -339,7 +343,7 @@ impl App {
         let dt = frame_time.unwrap_or_default().min(MAX_ANIMATION_STEP);
 
         if let Some(pending) = self.pending_game.take_if(|pending| pending.shown) {
-            self.start_game(pending.save.as_deref());
+            self.start_game(pending.save.as_deref(), pending.hotseat);
         }
         if let Some(world) = self.world.as_mut() {
             if world.update(dt.as_secs_f32()) == Some(WorldEvent::ExitToMenu) {
@@ -352,6 +356,15 @@ impl App {
             }
         } else if self.pending_game.is_none() && self.update_menu(event_loop, dt) {
             return;
+        }
+
+        let cursor = self
+            .world
+            .as_ref()
+            .map_or(CursorIcon::Default, |world| cursor_icon(world.cursor()));
+        if cursor != self.cursor {
+            self.cursor = cursor;
+            window.set_cursor(cursor);
         }
 
         match self.draw() {
@@ -390,15 +403,17 @@ impl App {
             Some(MenuEvent::SettingsApplied { settings, save }) => {
                 self.apply_settings(settings, save);
             }
-            Some(MenuEvent::NewGame) => {
+            Some(MenuEvent::NewGame { hotseat }) => {
                 self.pending_game = Some(PendingGame {
                     save: None,
+                    hotseat,
                     shown: false,
                 });
             }
             Some(MenuEvent::LoadGame(path)) => {
                 self.pending_game = Some(PendingGame {
                     save: Some(path),
+                    hotseat: false,
                     shown: false,
                 });
             }
@@ -407,9 +422,10 @@ impl App {
         false
     }
 
-    /// Opens the world map of a new game, or of the save at `saved`; on failure (an
-    /// unreadable save, missing or broken map files) the menu comes back.
-    fn start_game(&mut self, saved: Option<&Path>) {
+    /// Opens the world map of a new game (for two players at one computer if
+    /// `hotseat`), or of the save at `saved`; on failure (an unreadable save, missing or
+    /// broken map files) the menu comes back.
+    fn start_game(&mut self, saved: Option<&Path>, hotseat: bool) {
         let save = match saved.map(save::read).transpose() {
             Ok(save) => save,
             Err(error) => {
@@ -441,6 +457,7 @@ impl App {
             self.settings.display,
             save::saves_dir(),
             save.as_ref(),
+            hotseat,
         ) {
             Ok(world) => self.world = Some(world),
             Err(error) => {
@@ -757,6 +774,14 @@ impl ApplicationHandler for App {
                     world.turn_key(key, event.state == ElementState::Pressed);
                     return;
                 }
+                // Space hurries the map's figures while held; elsewhere it confirms.
+                if event.physical_key == PhysicalKey::Code(KeyCode::Space)
+                    && !event.repeat
+                    && let Some(world) = self.world.as_mut()
+                    && world.hurry(event.state == ElementState::Pressed)
+                {
+                    return;
+                }
                 if event.state != ElementState::Pressed || event.repeat {
                     return;
                 }
@@ -771,6 +796,12 @@ impl ApplicationHandler for App {
                     (land_key(event.physical_key), self.world.as_mut())
                 {
                     world.land_key(land);
+                } else if let (Some(key), Some(world)) = (
+                    map_key(event.physical_key, self.modifiers),
+                    self.world.as_mut(),
+                ) && world.map_key(key)
+                {
+                    // The map took it; under a dialog Enter confirms instead.
                 } else if let (Some(key), Some(world)) = (
                     menu_key(event.physical_key, self.modifiers.shift_key()),
                     self.world.as_mut(),
@@ -1065,21 +1096,30 @@ fn toggled_mode(mode: DisplayMode) -> DisplayMode {
 struct PendingGame {
     /// The save to go on with; a new game without.
     save: Option<PathBuf>,
+    /// A new game for two players at one computer (a save says so itself).
+    hotseat: bool,
     /// A frame with "Loading…" has been drawn.
     shown: bool,
 }
 
 /// Top-right FPS counter on the overlay (not faded with the menu), with a soft shadow.
-/// It is part of the HUD, so it follows the UI Scale setting (`hud_scale`).
+/// It is part of the HUD, so it follows the UI Scale setting (`hud_scale`). Over the map
+/// (`in_world`) it stands in the middle of the top edge: the day has the corner.
 fn push_fps_counter(
     labels: &mut Vec<LabelDraw>,
     label: LabelId,
     size: PhysicalSize<u32>,
     hud_scale: f32,
+    in_world: bool,
 ) {
     let scale = (size.width as f32 / 1920.0).min(size.height as f32 / 1080.0) * hud_scale;
+    let right = if in_world {
+        size.width as f32 / 2.0 + 40.0 * scale
+    } else {
+        size.width as f32 - 20.0 * scale
+    };
     let rect = Rect::new(
-        size.width as f32 - (220.0 * scale).round(),
+        (right - 200.0 * scale).round(),
         (12.0 * scale).round(),
         (200.0 * scale).round(),
         (32.0 * scale).round(),
@@ -1186,6 +1226,40 @@ fn pan_key(key: PhysicalKey) -> Option<PanKey> {
     })
 }
 
+/// The map's orders (letters by position, as WASD): Tab or N the next hero and with Shift
+/// the previous one, F1-F4 a hero by number, M walks on along the plan, G or Enter is done
+/// with the hero, Ctrl+Enter ends the turn, C opens the capital, B the spell book, P the
+/// squad.
+fn map_key(key: PhysicalKey, modifiers: ModifiersState) -> Option<MapKey> {
+    let PhysicalKey::Code(code) = key else {
+        return None;
+    };
+    Some(match code {
+        KeyCode::Tab | KeyCode::KeyN if modifiers.shift_key() => MapKey::PreviousHero,
+        KeyCode::Tab | KeyCode::KeyN => MapKey::NextHero,
+        KeyCode::F1 => MapKey::Hero(0),
+        KeyCode::F2 => MapKey::Hero(1),
+        KeyCode::F3 => MapKey::Hero(2),
+        KeyCode::F4 => MapKey::Hero(3),
+        KeyCode::KeyM => MapKey::Continue,
+        KeyCode::Enter | KeyCode::NumpadEnter if modifiers.control_key() => MapKey::EndTurn,
+        KeyCode::KeyG | KeyCode::Enter | KeyCode::NumpadEnter => MapKey::Finish,
+        KeyCode::KeyC => MapKey::Capital,
+        KeyCode::KeyB => MapKey::Spells,
+        KeyCode::KeyP => MapKey::Squad,
+        _ => return None,
+    })
+}
+
+fn cursor_icon(cursor: MapCursor) -> CursorIcon {
+    match cursor {
+        MapCursor::Arrow => CursorIcon::Default,
+        MapCursor::Hand => CursorIcon::Pointer,
+        MapCursor::Aim => CursorIcon::Crosshair,
+        MapCursor::Grab => CursorIcon::Grabbing,
+    }
+}
+
 /// Q and E (by position, beside WASD) turn the world map's camera left and right.
 fn turn_key(key: PhysicalKey) -> Option<TurnKey> {
     match key {
@@ -1286,6 +1360,27 @@ mod tests {
         assert_eq!(pan_key(key(KeyCode::ArrowRight)), Some(PanKey::Right));
         assert_eq!(turn_key(key(KeyCode::KeyQ)), Some(TurnKey::Left));
         assert_eq!(turn_key(key(KeyCode::KeyE)), Some(TurnKey::Right));
+        // The map's orders leave the keys that move and turn the camera alone.
+        let (none, shift) = (ModifiersState::empty(), ModifiersState::SHIFT);
+        for code in [
+            KeyCode::KeyQ,
+            KeyCode::KeyE,
+            KeyCode::KeyA,
+            KeyCode::ArrowUp,
+        ] {
+            assert_eq!(map_key(key(code), none), None);
+        }
+        assert_eq!(map_key(key(KeyCode::Tab), none), Some(MapKey::NextHero));
+        assert_eq!(
+            map_key(key(KeyCode::Tab), shift),
+            Some(MapKey::PreviousHero)
+        );
+        assert_eq!(map_key(key(KeyCode::F3), none), Some(MapKey::Hero(2)));
+        assert_eq!(map_key(key(KeyCode::Enter), none), Some(MapKey::Finish));
+        assert_eq!(
+            map_key(key(KeyCode::Enter), ModifiersState::CONTROL),
+            Some(MapKey::EndTurn)
+        );
         assert_eq!(turn_key(key(KeyCode::KeyR)), None);
         assert_eq!(pan_key(key(KeyCode::Escape)), None);
         assert_eq!(land_key(key(KeyCode::Digit1)), Some(0));

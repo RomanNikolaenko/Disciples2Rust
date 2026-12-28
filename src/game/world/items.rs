@@ -13,6 +13,9 @@
 //! for and carries the rest, and when its whole squad falls the winner's hero takes
 //! all of them (see `super::figure::Figure::take_trophies`).
 //!
+//! Merchants on the map sell items for their price in gold and buy them for less (see
+//! `super::merchants`).
+//!
 //! The items and their numbers are starting values to tune (*defaults* in
 //! docs/design.md); the texts players read repeat them.
 
@@ -79,6 +82,8 @@ pub struct Item {
     /// How maps and saves name it.
     pub key: &'static str,
     pub name: &'static str,
+    /// What a merchant asks for it, in gold (see `super::merchants`).
+    pub price: u32,
     pub kind: Use,
 }
 
@@ -108,56 +113,67 @@ pub static ITEMS: [Item; 15] = [
     Item {
         key: "tempered_sword",
         name: "Tempered Sword",
+        price: 150,
         kind: Use::Worn(Slot::Weapon, Boost::Strength(15)),
     },
     Item {
         key: "dawnsteel_blade",
         name: "Dawnsteel Blade",
+        price: 400,
         kind: Use::Worn(Slot::Weapon, Boost::Strength(30)),
     },
     Item {
         key: "riveted_hauberk",
         name: "Riveted Hauberk",
+        price: 150,
         kind: Use::Worn(Slot::Armor, Boost::Health(15)),
     },
     Item {
         key: "bastion_plate",
         name: "Bastion Plate",
+        price: 300,
         kind: Use::Worn(Slot::Armor, Boost::Armor(15)),
     },
     Item {
         key: "wayfarer_charm",
         name: "Wayfarer's Charm",
+        price: 250,
         kind: Use::Worn(Slot::Amulet, Boost::Moves(2 * path::STRAIGHT)),
     },
     Item {
         key: "quickening_locket",
         name: "Quickening Locket",
+        price: 200,
         kind: Use::Worn(Slot::Amulet, Boost::Initiative(15)),
     },
     Item {
         key: "seal_of_command",
         name: "Seal of Command",
+        price: 350,
         kind: Use::Worn(Slot::Amulet, Boost::Leadership(1)),
     },
     Item {
         key: "warding_stone",
         name: "Warding Stone",
+        price: 200,
         kind: Use::Worn(Slot::Amulet, Boost::Armor(10)),
     },
     Item {
         key: "healing_draught",
         name: "Healing Draught",
+        price: 50,
         kind: Use::Supply(Effect::Heal(50)),
     },
     Item {
         key: "purifying_draught",
         name: "Purifying Draught",
+        price: 40,
         kind: Use::Supply(Effect::Cleanse),
     },
     Item {
         key: "draught_of_might",
         name: "Draught of Might",
+        price: 75,
         kind: Use::Supply(Effect::Might(Lasting {
             amount: 25,
             turns: POTION_TURNS,
@@ -166,6 +182,7 @@ pub static ITEMS: [Item; 15] = [
     Item {
         key: "stoneskin_draught",
         name: "Stoneskin Draught",
+        price: 75,
         kind: Use::Supply(Effect::Ward(Lasting {
             amount: 30,
             turns: POTION_TURNS,
@@ -174,16 +191,19 @@ pub static ITEMS: [Item; 15] = [
     Item {
         key: "scroll_of_fire",
         name: "Scroll of Fire",
+        price: 100,
         kind: Use::Supply(Effect::Fire(45)),
     },
     Item {
         key: "scroll_of_storm",
         name: "Scroll of Storm",
+        price: 150,
         kind: Use::Supply(Effect::Storm(25)),
     },
     Item {
         key: "scroll_of_binding",
         name: "Scroll of Binding",
+        price: 120,
         kind: Use::Supply(Effect::Bind),
     },
 ];

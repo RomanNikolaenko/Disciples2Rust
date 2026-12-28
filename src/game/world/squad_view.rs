@@ -70,6 +70,8 @@ const LEADER_STAYS: &str = "The hero stays with the squad";
 const NO_HERO: &str = "No hero in the capital";
 const HIRE_HERO: &str = "Hire a hero";
 const CLOSE_TEXT: &str = "Close";
+/// The hint of a squad or garrison a spy scouted: only to look at.
+const WATCHING_HINT: &str = "What your spy saw";
 const GEAR_TEXT: &str = "Equipment";
 
 // Reference layout, centered on x = 960.
@@ -166,6 +168,9 @@ pub struct SquadView {
     picked: Option<(Grid, Cell)>,
     /// Why the last move was refused (an English text), until the next click.
     refused: Option<&'static str>,
+    /// Someone else's squad or garrison a spy scouted: shown, never changed (only
+    /// "Close" answers).
+    watching: bool,
     base: usize,
     language: Language,
     title: LabelId,
@@ -225,6 +230,7 @@ impl SquadView {
             keep: None,
             picked: None,
             refused: None,
+            watching: false,
             base,
             language,
             title: renderer.create_label(language.tr(TITLE), bold),
@@ -267,6 +273,7 @@ impl SquadView {
     /// "Buildings").
     pub fn open(&mut self, figure: Option<usize>, keep: Option<Keep>) {
         self.open = true;
+        self.watching = false;
         self.figure = figure;
         self.set_keep(keep);
         self.picked = None;
@@ -275,6 +282,21 @@ impl SquadView {
         self.upgrade.reset_animation();
         self.buildings.reset_animation();
         self.gear.reset_animation();
+    }
+
+    /// Opens, only to look at, the squad of someone else's `figure` or (with none) the
+    /// garrison of `keep`, as a spy scouted it: no moves, no hiring, no upgrade, no
+    /// equipment. Lay the screen out again after it.
+    pub fn open_watched(&mut self, figure: Option<usize>, keep: Option<Keep>) {
+        self.open(figure, keep);
+        self.watching = true;
+        self.upgrade.enabled = false;
+    }
+
+    /// Whether the squad or garrison shown is only to look at (see
+    /// [`Self::open_watched`]).
+    pub fn is_watching(&self) -> bool {
+        self.open && self.watching
     }
 
     /// What the keep shown gives now (its level and the treasury change).
@@ -300,6 +322,7 @@ impl SquadView {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.watching = false;
         self.figure = None;
         self.picked = None;
         self.refused = None;
@@ -317,7 +340,10 @@ impl SquadView {
         } else {
             CENTER_X
         };
-        let close_x = if self.figure.is_some() {
+        // What a spy saw has only "Close", under it in the middle.
+        let close_x = if self.watching {
+            CENTER_X
+        } else if self.figure.is_some() {
             squad_x + (w + STONE_BUTTON_GAP) / 2.0
         } else {
             squad_x
@@ -335,6 +361,10 @@ impl SquadView {
     /// in a city, "Upgrade" or, in the capital, "Buildings" (and the empty hero's card
     /// when nobody stands there), from the id base given to [`Self::new`].
     pub fn hit_test(&self, x: f32, y: f32, kit: &UiKit) -> Hit {
+        let close = self.close.hit_target(self.base + CLOSE, &kit.button);
+        if self.watching {
+            return topmost_hit([close], x, y);
+        }
         let cells = self.grids().into_iter().flat_map(|grid| {
             Cell::all().map(|cell| HitTarget {
                 id: self.base + place_id(grid, cell),
@@ -342,7 +372,6 @@ impl SquadView {
                 interactive: true,
             })
         });
-        let close = self.close.hit_target(self.base + CLOSE, &kit.button);
         let upgrade = self
             .in_city()
             .then(|| self.upgrade.hit_target(self.base + UPGRADE, &kit.button));
@@ -373,7 +402,7 @@ impl SquadView {
 
     /// The capital with nobody standing in it: its screen offers a hero.
     fn hero_wanted(&self) -> bool {
-        self.in_capital() && self.figure.is_none()
+        self.in_capital() && self.figure.is_none() && !self.watching
     }
 
     /// A click on `id` (from [`Self::hit_test`]), `None` for a click off the grids;
@@ -391,6 +420,9 @@ impl SquadView {
         };
         if local == CLOSE {
             return Some(SquadEvent::Close);
+        }
+        if self.watching {
+            return None;
         }
         if local == UPGRADE {
             self.picked = None;
@@ -520,6 +552,7 @@ impl SquadView {
             },
         );
         let hint = language.tr(match (self.refused, self.picked) {
+            _ if self.watching => WATCHING_HINT,
             (Some(refused), _) => refused,
             (None, Some(_)) => HINT_PICKED,
             (None, None) if self.in_capital() => CAPITAL_HINT,
@@ -616,14 +649,17 @@ impl SquadView {
             palette::TEXT,
             true,
         );
-        widgets::push_label(
-            frame,
-            self.leader,
-            over(Grid::Squad, LEADER_ROW),
-            text_size(LEADER_ROW[2]),
-            palette::HEADING,
-            true,
-        );
+        // A garrison a spy saw stands alone: no word of a hero.
+        if figure.is_some() || !self.watching {
+            widgets::push_label(
+                frame,
+                self.leader,
+                over(Grid::Squad, LEADER_ROW),
+                text_size(LEADER_ROW[2]),
+                palette::HEADING,
+                true,
+            );
+        }
         if figure.is_some_and(|figure| !figure.skills.is_empty()) {
             let skills_row = if self.keep.is_some() {
                 // Wider than the grid: the list may be long.
@@ -683,7 +719,7 @@ impl SquadView {
                 let Some(card) = card_at(figure, garrison, grid, cell) else {
                     // An empty place lights up where a click does something: to put
                     // a fighter down, or in the capital to hire one.
-                    let lit = self.picked.is_some() || self.in_capital();
+                    let lit = !self.watching && (self.picked.is_some() || self.in_capital());
                     let border = if lit && hovered_place == Some((grid, cell)) {
                         CARD_HOVER_BORDER
                     } else {
@@ -739,6 +775,9 @@ impl SquadView {
             true,
         );
         self.close.draw(frame, &kit.button, scale);
+        if self.watching {
+            return;
+        }
         if self.in_city() {
             self.upgrade.draw(frame, &kit.button, scale);
             widgets::push_label(
@@ -872,6 +911,8 @@ impl SquadView {
     fn grid_x(&self, grid: Grid) -> f32 {
         match (self.keep.is_some(), grid) {
             (false, _) => CENTER_X,
+            // A garrison a spy saw stands alone, in the middle.
+            (true, Grid::Garrison) if self.watching && self.figure.is_none() => CENTER_X,
             (true, Grid::Squad) => SQUAD_X,
             (true, Grid::Garrison) => GARRISON_X,
         }
@@ -1029,6 +1070,7 @@ mod tests {
             HIRE_HERO,
             CLOSE_TEXT,
             GEAR_TEXT,
+            WATCHING_HINT,
         ]
         .into_iter()
         .chain(LINE_NAMES)

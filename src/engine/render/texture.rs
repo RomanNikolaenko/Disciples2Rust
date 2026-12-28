@@ -48,6 +48,36 @@ pub fn create_texture(
     texture
 }
 
+/// Rewrites the whole of a texture [`create_texture`] made; `pixels` of another size than
+/// its own are reported and left out.
+pub fn write_texture(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    bytes_per_pixel: u32,
+    pixels: &[u8],
+) {
+    let extent = texture.size();
+    let bytes = extent.width as usize * extent.height as usize * bytes_per_pixel as usize;
+    if pixels.len() != bytes {
+        tracing::error!(
+            bytes = pixels.len(),
+            expected = bytes,
+            "texture not updated"
+        );
+        return;
+    }
+    queue.write_texture(
+        texture.as_image_copy(),
+        pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(extent.width * bytes_per_pixel),
+            rows_per_image: Some(extent.height),
+        },
+        extent,
+    );
+}
+
 /// Creates a sampled RGBA8 texture from a mip chain (level 0 first, as
 /// [`mip_chain`] makes it) and uploads every level.
 pub fn create_texture_with_mips(

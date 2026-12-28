@@ -8,10 +8,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::settings::OptionValue;
-use super::world::battle::Effect;
+use super::world::battle::{Effect, Reach};
 use super::world::economy::{Mana, Treasury};
 use super::world::items::Boost;
-use super::world::spells::SpellEffect;
+use super::world::spells::{Cast, SpellEffect};
 
 /// The interface font (Inter, SIL Open Font License, `assets/fonts/Inter-LICENSE.txt`),
 /// relative to the assets directory: regular and bold. It must cover every language's
@@ -90,6 +90,67 @@ impl Language {
         match self {
             Self::English => format!("Day {number}"),
             Self::Ukrainian => format!("День {number}"),
+        }
+    }
+
+    /// The day counter of a game for two at one computer, with the side whose turn it
+    /// is: "Day 3 · The Ash Forge".
+    pub fn day_of(self, number: u32, side: &str) -> String {
+        format!("{} · {side}", self.day(number))
+    }
+
+    /// How the two sides stand, from `stance` ("Peace with the Ash Forge", already in
+    /// this language) and the day it began (0: at the start): "Peace with the Ash Forge
+    /// since day 4."
+    pub fn stance_since(self, stance: &str, since: u32) -> String {
+        match (self, since) {
+            (_, 0) => format!("{stance}."),
+            (Self::English, _) => format!("{stance} since day {since}."),
+            (Self::Ukrainian, _) => format!("{stance} триває з дня {since}."),
+        }
+    }
+
+    /// An attack refused by a treaty, `stance` as in [`Self::stance_since`]: "Peace with
+    /// the Ash Forge: no attacks."
+    pub fn no_attacks(self, stance: &str) -> String {
+        match self {
+            Self::English => format!("{stance}: no attacks."),
+            Self::Ukrainian => format!("{stance}: нападати не можна."),
+        }
+    }
+
+    /// The spy's window over its mark (`mark` already in this language): "Ironbound
+    /// Warlord: stealing and poison work 7 times in 10."
+    pub fn spy_mark(self, mark: &str, in_ten: u64) -> String {
+        match self {
+            Self::English => format!("{mark}: stealing and poison work {in_ten} times in 10."),
+            Self::Ukrainian => format!("{mark}: крадіжка й отрута вдаються {in_ten} разів із 10."),
+        }
+    }
+
+    /// A theft done: "The spy stole 84 gold from the Ash Forge." (`side` 0 the Order of
+    /// Dawn, 1 the Ash Forge); with nothing to take, that the treasury is empty.
+    pub fn spy_stole(self, gold: u32, side: usize) -> String {
+        const FROM: [[&str; 2]; 2] = [
+            ["the Order of Dawn", "Ордену Світанку"],
+            ["the Ash Forge", "Кузні Попелу"],
+        ];
+        let [english, ukrainian] = FROM[side.min(1)];
+        match (self, gold) {
+            (Self::English, 0) => format!("The spy found no gold in the treasury of {english}."),
+            (Self::Ukrainian, 0) => format!("Шпигун не знайшов золота в скарбниці {ukrainian}."),
+            (Self::English, _) => format!("The spy stole {gold} gold from {english}."),
+            (Self::Ukrainian, _) => format!("Шпигун викрав {gold} золота в {ukrainian}."),
+        }
+    }
+
+    /// A poisoning done: "The spy poisoned the squad: −87 health." (or the garrison).
+    pub fn spy_poisoned(self, lost: u32, garrison: bool) -> String {
+        match (self, garrison) {
+            (Self::English, false) => format!("The spy poisoned the squad: −{lost} health."),
+            (Self::English, true) => format!("The spy poisoned the garrison: −{lost} health."),
+            (Self::Ukrainian, false) => format!("Шпигун отруїв загін: −{lost} здоров'я."),
+            (Self::Ukrainian, true) => format!("Шпигун отруїв гарнізон: −{lost} здоров'я."),
         }
     }
 
@@ -211,10 +272,7 @@ impl Language {
     pub fn riches_found(self, riches: Treasury) -> String {
         let mut parts = Vec::new();
         if riches.gold > 0 {
-            parts.push(match self {
-                Self::English => format!("+{} gold", riches.gold),
-                Self::Ukrainian => format!("+{} золота", riches.gold),
-            });
+            parts.push(self.gold_gained(riches.gold));
         }
         for kind in Mana::ALL {
             let amount = riches.mana(kind);
@@ -228,14 +286,53 @@ impl Language {
     /// What a bag of goods gave (the items' names already in this language), the first
     /// four by name: "Bag of goods: Warding Stone, Healing Draught".
     pub fn goods_found(self, names: &[&str]) -> String {
+        format!("{}: {}", self.tr("Bag of goods"), self.listed(names))
+    }
+
+    /// What looted ruins gave (the items' names already in this language), the first
+    /// four items by name: "Ruins: +250 gold · Seal of Command, Scroll of Storm".
+    pub fn ruins_looted(self, gold: u32, names: &[&str]) -> String {
+        let mut parts = Vec::new();
+        if gold > 0 {
+            parts.push(self.gold_gained(gold));
+        }
+        if !names.is_empty() {
+            parts.push(self.listed(names));
+        }
+        format!("{}: {}", self.tr("Ruins"), parts.join(" · "))
+    }
+
+    /// How a battle the rival fought out of sight ended (names already in this
+    /// language): "Ironbound Warlord — Garrison: Ironbound Warlord wins", or with no
+    /// winner "… : nobody wins".
+    pub fn battle_told(self, attacker: &str, defender: &str, winner: Option<&str>) -> String {
+        match (self, winner) {
+            (Self::English, Some(winner)) => format!("{attacker} — {defender}: {winner} wins"),
+            (Self::English, None) => format!("{attacker} — {defender}: nobody wins"),
+            (Self::Ukrainian, Some(winner)) => {
+                format!("{attacker} — {defender}: перемагає {winner}")
+            }
+            (Self::Ukrainian, None) => format!("{attacker} — {defender}: нічия"),
+        }
+    }
+
+    /// Gold coming in: "+150 gold".
+    fn gold_gained(self, gold: u32) -> String {
+        match self {
+            Self::English => format!("+{gold} gold"),
+            Self::Ukrainian => format!("+{gold} золота"),
+        }
+    }
+
+    /// Items' names (already in this language), the first four, then how many more:
+    /// "A, B, C, D and 2 more".
+    fn listed(self, names: &[&str]) -> String {
         const NAMED: usize = 4;
         let listed = names[..names.len().min(NAMED)].join(", ");
-        let more = names.len().saturating_sub(NAMED);
-        let bag = self.tr("Bag of goods");
-        match (self, more) {
-            (_, 0) => format!("{bag}: {listed}"),
-            (Self::English, _) => format!("{bag}: {listed} and {more} more"),
-            (Self::Ukrainian, _) => format!("{bag}: {listed} і ще {more}"),
+        match (self, names.len().saturating_sub(NAMED)) {
+            (_, 0) => listed,
+            (Self::English, more) => format!("{listed} and {more} more"),
+            (Self::Ukrainian, more) => format!("{listed} і ще {more}"),
         }
     }
 
@@ -254,6 +351,139 @@ impl Language {
         match self {
             Self::English => format!("{name} waits for the {building}"),
             Self::Ukrainian => format!("{name} чекає: потрібна будівля «{building}»"),
+        }
+    }
+
+    /// An amount of gold: "150 gold".
+    pub fn gold_amount(self, amount: u32) -> String {
+        match self {
+            Self::English => format!("{amount} gold"),
+            Self::Ukrainian => format!("{amount} золота"),
+        }
+    }
+
+    /// What a merchant pays for an item (`price` already in this language): "sell for
+    /// 50 gold".
+    pub fn sale(self, price: &str) -> String {
+        match self {
+            Self::English => format!("sell for {price}"),
+            Self::Ukrainian => format!("продати за {price}"),
+        }
+    }
+
+    /// A deal made at a merchant's (`item` and `price` already in this language):
+    /// "Bought: Tempered Sword for 150 gold", "Sold: Warding Stone for 50 gold".
+    pub fn deal(self, bought: bool, item: &str, price: &str) -> String {
+        match (self, bought) {
+            (Self::English, true) => format!("Bought: {item} for {price}"),
+            (Self::English, false) => format!("Sold: {item} for {price}"),
+            (Self::Ukrainian, true) => format!("Куплено: {item} за {price}"),
+            (Self::Ukrainian, false) => format!("Продано: {item} за {price}"),
+        }
+    }
+
+    /// A spell bought at a wizard's tower (`spell` and `price` already in this
+    /// language): "Learned: Hailstorm for 350 gold".
+    pub fn bought_spell(self, spell: &str, price: &str) -> String {
+        match self {
+            Self::English => format!("Learned: {spell} for {price}"),
+            Self::Ukrainian => format!("Вивчено: {spell} за {price}"),
+        }
+    }
+
+    /// A mercenary hired at a camp (`name` and `price` already in this language):
+    /// "Hired: Blade Dancer for 185 gold".
+    pub fn hired_mercenary(self, name: &str, price: &str) -> String {
+        match self {
+            Self::English => format!("Hired: {name} for {price}"),
+            Self::Ukrainian => format!("Найнято: {name} за {price}"),
+        }
+    }
+
+    /// What a lesson at a training camp gives (`into` already in this language, see
+    /// [`Self::level`]): "+110 experience → level 2".
+    pub fn lesson(self, points: u32, into: &str) -> String {
+        match self {
+            Self::English => format!("+{points} experience → {into}"),
+            Self::Ukrainian => format!("+{points} досвіду → {into}"),
+        }
+    }
+
+    /// A level a fighter grows to: "level 2".
+    pub fn level(self, level: u32) -> String {
+        match self {
+            Self::English => format!("level {level}"),
+            Self::Ukrainian => format!("рівень {level}"),
+        }
+    }
+
+    /// A lesson had at a training camp (`name`, `into` and `price` already in this
+    /// language): "Trained: Aegis Knight → Gilded Aegis for 70 gold".
+    pub fn trained(self, name: &str, into: &str, price: &str) -> String {
+        match self {
+            Self::English => format!("Trained: {name} → {into} for {price}"),
+            Self::Ukrainian => format!("Навчено: {name} → {into} за {price}"),
+        }
+    }
+
+    /// What a click at a market trades (`mana` from [`Self::mana_amount`]): "Buy 10
+    /// Dawn mana", "Sell 4 Ash mana".
+    pub fn market_deal(self, buy: bool, mana: &str) -> String {
+        match (self, buy) {
+            (Self::English, true) => format!("Buy {mana}"),
+            (Self::English, false) => format!("Sell {mana}"),
+            (Self::Ukrainian, true) => format!("Купити {mana}"),
+            (Self::Ukrainian, false) => format!("Продати {mana}"),
+        }
+    }
+
+    /// A market's rate for a unit of mana, with its stock (`buy`) or the treasury's
+    /// mana (a sale): "10 gold a unit · 40 in stock", "5 gold a unit · you have 25".
+    pub fn market_rate(self, rate: u32, buy: bool, have: u32) -> String {
+        match (self, buy) {
+            (Self::English, true) => format!("{rate} gold a unit · {have} in stock"),
+            (Self::English, false) => format!("{rate} gold a unit · you have {have}"),
+            (Self::Ukrainian, true) => format!("{rate} золота за одиницю · у запасі {have}"),
+            (Self::Ukrainian, false) => format!("{rate} золота за одиницю · у вас {have}"),
+        }
+    }
+
+    /// The day a market's new stock comes: "New stock on day 8".
+    pub fn new_stock(self, day: u32) -> String {
+        match self {
+            Self::English => format!("New stock on day {day}"),
+            Self::Ukrainian => format!("Новий запас на {day}-й день"),
+        }
+    }
+
+    /// A mercenary's name (already in this language) and level: "Blade Dancer ·
+    /// level 2".
+    pub fn mercenary(self, name: &str, level: u32) -> String {
+        match self {
+            Self::English => format!("{name} · level {level}"),
+            Self::Ukrainian => format!("{name} · рівень {level}"),
+        }
+    }
+
+    /// A camp's header: the hero's leadership taken up and the most, and the day new
+    /// mercenaries come: "Leadership 2 / 3 · New mercenaries on day 8".
+    pub fn camp_squad(self, used: u32, most: u32, next_week: u32) -> String {
+        let leadership = self.leadership(used, most);
+        match self {
+            Self::English => format!("{leadership} · New mercenaries on day {next_week}"),
+            Self::Ukrainian => format!("{leadership} · Нові найманці на {next_week}-й день"),
+        }
+    }
+
+    /// Whom a fighter's blows reach: "Melee", "Ranged", "Magic on the whole squad".
+    pub fn reach(self, reach: Reach) -> &'static str {
+        match (self, reach) {
+            (Self::English, Reach::Melee) => "Melee",
+            (Self::English, Reach::Ranged) => "Ranged",
+            (Self::English, Reach::Magic) => "Magic on the whole squad",
+            (Self::Ukrainian, Reach::Melee) => "Ближній бій",
+            (Self::Ukrainian, Reach::Ranged) => "Дальній бій",
+            (Self::Ukrainian, Reach::Magic) => "Магія по всьому загону",
         }
     }
 
@@ -328,6 +558,37 @@ impl Language {
                 };
                 format!("Розсіює туман війни на {radius} {word} довкола")
             }
+        }
+    }
+
+    /// Over the map while a spell is aimed (`name` and `prompt` already in this
+    /// language): "Sunlance: Choose an enemy squad · Esc to cancel".
+    pub fn cast_hint(self, name: &str, prompt: &str) -> String {
+        match self {
+            Self::English => format!("{name}: {prompt} · Esc to cancel"),
+            Self::Ukrainian => format!("{name}: {prompt} · Esc — скасувати"),
+        }
+    }
+
+    /// What a cast did (`name` already in this language): "Sunlance: the enemy squad
+    /// lost 75 health".
+    pub fn cast_result(self, name: &str, cast: Cast) -> String {
+        let english = self == Self::English;
+        match cast {
+            Cast::Struck(lost) if english => format!("{name}: the enemy squad lost {lost} health"),
+            Cast::Struck(lost) => format!("{name}: ворожий загін втратив {lost} здоров'я"),
+            Cast::Mended(healed) if english => {
+                format!("{name}: your squad regained {healed} health")
+            }
+            Cast::Mended(healed) => format!("{name}: ваш загін відновив {healed} здоров'я"),
+            Cast::Warded(percent) if english => {
+                format!("{name}: your squad takes {percent}% less damage until your next turn")
+            }
+            Cast::Warded(percent) => {
+                format!("{name}: ваш загін отримує на {percent}% менше шкоди до наступного ходу")
+            }
+            Cast::Revealed if english => format!("{name}: the fog lifts"),
+            Cast::Revealed => format!("{name}: туман розвіявся"),
         }
     }
 
@@ -532,6 +793,9 @@ fn ukrainian(english: &str) -> Option<&'static str> {
     Some(match english {
         // Main menu.
         "New game" => "Нова гра",
+        "Against the computer" => "Проти комп'ютера",
+        "Two players" => "Удвох",
+        "Who plays the Ash Forge?" => "Хто грає за Кузню Попелу?",
         "Load game" => "Завантажити гру",
         "Settings" => "Налаштування",
         "Credits" => "Автори",
@@ -612,8 +876,82 @@ fn ukrainian(english: &str) -> Option<&'static str> {
         "Village" => "Село",
         "End turn" => "Кінець ходу",
         "View the map" => "Оглянути мапу",
-        "Every enemy on the map is defeated." => "Усіх ворогів на мапі переможено.",
+        "Every rival on the map is defeated." => "Усіх суперників на мапі переможено.",
         "Your last figure has fallen." => "Ваш останній воїн загинув.",
+        "Your capital has fallen." => "Вашу столицю захоплено.",
+        // Two players at one computer.
+        "The Order of Dawn" => "Орден Світанку",
+        "The Ash Forge" => "Кузня Попелу",
+        "The Order of Dawn's turn" => "Хід Ордену Світанку",
+        "The Ash Forge's turn" => "Хід Кузні Попелу",
+        "Pass the mouse to the player of the Order of Dawn." => {
+            "Передайте мишу гравцеві Ордену Світанку."
+        }
+        "Pass the mouse to the player of the Ash Forge." => "Передайте мишу гравцеві Кузні Попелу.",
+        "Diplomacy" => "Дипломатія",
+        "Spy" => "Шпигун",
+        "Scout" => "Розвідати",
+        "Steal gold" => "Викрасти золото",
+        "Poison them" => "Отруїти",
+        "What your spy saw" => "Що побачив ваш шпигун",
+        "The spy was caught and put to death." => "Шпигуна спіймали й стратили.",
+        "Make peace" => "Укласти мир",
+        "Make an alliance" => "Укласти союз",
+        "Declare war" => "Оголосити війну",
+        "Declare war?" => "Оголосити війну?",
+        "An offer" => "Пропозиція",
+        "Accept" => "Прийняти",
+        "Refuse" => "Відмовитися",
+        "War with the Order of Dawn" => "Війна з Орденом Світанку",
+        "War with the Ash Forge" => "Війна з Кузнею Попелу",
+        "Peace with the Order of Dawn" => "Мир з Орденом Світанку",
+        "Peace with the Ash Forge" => "Мир із Кузнею Попелу",
+        "Alliance with the Order of Dawn" => "Союз з Орденом Світанку",
+        "Alliance with the Ash Forge" => "Союз із Кузнею Попелу",
+        "The Order of Dawn refuses peace." => "Орден Світанку відмовляється від миру.",
+        "The Order of Dawn accepts peace." => "Орден Світанку погоджується на мир.",
+        "The Order of Dawn refuses the alliance." => "Орден Світанку відмовляється від союзу.",
+        "The Order of Dawn accepts the alliance." => "Орден Світанку погоджується на союз.",
+        "The Ash Forge refuses peace." => "Кузня Попелу відмовляється від миру.",
+        "The Ash Forge accepts peace." => "Кузня Попелу погоджується на мир.",
+        "The Ash Forge refuses the alliance." => "Кузня Попелу відмовляється від союзу.",
+        "The Ash Forge accepts the alliance." => "Кузня Попелу погоджується на союз.",
+        "The Order of Dawn offers peace." => "Орден Світанку пропонує мир.",
+        "The Order of Dawn offers an alliance." => "Орден Світанку пропонує союз.",
+        "The Ash Forge offers peace." => "Кузня Попелу пропонує мир.",
+        "The Ash Forge offers an alliance." => "Кузня Попелу пропонує союз.",
+        "Your offer goes to the Order of Dawn: it answers on its turn." => {
+            "Пропозицію надіслано Ордену Світанку: відповідь — на його ходу."
+        }
+        "Your offer goes to the Ash Forge: it answers on its turn." => {
+            "Пропозицію надіслано Кузні Попелу: відповідь — на її ходу."
+        }
+        "Your offer awaits the Order of Dawn's answer." => {
+            "Ваша пропозиція чекає відповіді Ордену Світанку."
+        }
+        "Your offer awaits the Ash Forge's answer." => {
+            "Ваша пропозиція чекає відповіді Кузні Попелу."
+        }
+        "War on the Order of Dawn begins with your next turn." => {
+            "Війна з Орденом Світанку почнеться з вашого наступного ходу."
+        }
+        "War on the Ash Forge begins with your next turn." => {
+            "Війна з Кузнею Попелу почнеться з вашого наступного ходу."
+        }
+        "The Order of Dawn declares war: it begins with its next turn." => {
+            "Орден Світанку оголошує війну: вона почнеться з його наступного ходу."
+        }
+        "The Ash Forge declares war: it begins with its next turn." => {
+            "Кузня Попелу оголошує війну: вона почнеться з її наступного ходу."
+        }
+        "Begin turn" => "Почати хід",
+        "The Order of Dawn wins!" => "Орден Світанку перемагає!",
+        "The Ash Forge wins!" => "Кузня Попелу перемагає!",
+        "Every warrior of the Ash Forge is defeated." => "Усіх воїнів Кузні Попелу переможено.",
+        "The capital of the Order of Dawn has fallen." => "Столицю Ордену Світанку захоплено.",
+        "The last warrior of the Order of Dawn has fallen." => {
+            "Останній воїн Ордену Світанку загинув."
+        }
         // Battle.
         "Attack" => "Атакувати",
         "Defend" => "Захищатися",
@@ -671,6 +1009,50 @@ fn ukrainian(english: &str) -> Option<&'static str> {
         "Ash mana source" => "Джерело Мани Попелу",
         "Treasure" => "Скарб",
         "Bag of goods" => "Мішок з добром",
+        "Ruins" => "Руїни",
+        "Looted ruins" => "Пограбовані руїни",
+        "Guard" => "Варта",
+        "Rival's turn" => "Хід суперника",
+        "Merchant" => "Торговець",
+        "Wizard's Tower" => "Вежа мага",
+        "Mercenary Camp" => "Табір найманців",
+        "Training Camp" => "Тренувальний табір",
+        "Market" => "Ринок",
+        // A resource market.
+        "MARKET" => "РИНОК",
+        "Click a row to buy or sell mana, up to 10 a click" => {
+            "Клацніть рядок, щоб купити чи продати ману, до 10 за раз"
+        }
+        "Sold out this week" => "Цього тижня розпродано",
+        "No mana to sell" => "Немає мани на продаж",
+        // A training camp.
+        "TRAINING CAMP" => "ТРЕНУВАЛЬНИЙ ТАБІР",
+        "Click a fighter to fill its experience bar for gold: it grows as after a battle" => {
+            "Клацніть бійця, щоб заповнити його шкалу досвіду за золото: він виросте, як після бою"
+        }
+        // A mercenary camp.
+        "MERCENARY CAMP" => "ТАБІР НАЙМАНЦІВ",
+        "Click a mercenary to hire it into the hero's squad" => {
+            "Клацніть найманця, щоб найняти його в загін героя"
+        }
+        "Every mercenary is hired this week" => "Цього тижня всіх найманців уже найнято",
+        "The squad has no free place" => "У загоні немає вільного місця",
+        // A wizard's tower.
+        "WIZARD'S TOWER" => "ВЕЖА МАГА",
+        "Click a spell to learn it for gold: any level, as many a turn as the gold pays for" => {
+            "Клацніть заклинання, щоб вивчити його за золото: будь-якого рівня, скільки завгодно за хід"
+        }
+        "Sold at wizard's towers" => "Продається у вежах мага",
+        "Hawk's Eye" => "Око яструба",
+        "Gentle Rain" => "Лагідний дощ",
+        "Hailstorm" => "Градова буря",
+        // The merchant's stall.
+        "MERCHANT" => "ТОРГОВЕЦЬ",
+        "Wares" => "Товари",
+        "Nothing is left for sale" => "Більше нічого не продається",
+        "Click a ware to buy it, or an item of the bag to sell it; worn items come off on the equipment screen" => {
+            "Клацніть товар, щоб купити, або річ у сумці, щоб продати; вдягнене знімають на екрані спорядження"
+        }
         "Garrison" => "Гарнізон",
         "The hero stays with the squad" => "Герой лишається із загоном",
         "The squad has no leadership left for it" => "Загону бракує лідерства для нього",
@@ -694,11 +1076,25 @@ fn ukrainian(english: &str) -> Option<&'static str> {
         // The spell book.
         "Spells" => "Заклинання",
         "SPELLS" => "ЗАКЛИНАННЯ",
-        "One spell a turn, learned with mana; the Mage Tower opens level 2" => {
-            "Одне заклинання за хід, за ману; 2-й рівень відкриває Вежа магії"
+        "Learn one spell a turn; cast each learned spell once a turn" => {
+            "Вивчайте одне заклинання за хід; кожне вивчене чаруйте раз на хід"
         }
         "Learn" => "Вивчити",
+        "Cast" => "Чарувати",
         "Learned" => "Вивчено",
+        "Learned · cast this turn" => "Вивчено · уже чаровано цього ходу",
+        "Learned · not enough mana" => "Вивчено · бракує мани",
+        // Casting on the map.
+        "Choose an enemy squad" => "Оберіть ворожий загін",
+        "Choose a squad of yours" => "Оберіть свій загін",
+        "Choose a tile" => "Оберіть клітинку",
+        "That tile lies under the fog of war" => "Ця клітинка під туманом війни",
+        "No enemy squad stands there" => "Тут немає ворожого загону",
+        "No squad of yours stands there" => "Тут немає вашого загону",
+        "Nobody there can lose more health" => "Тут ніхто вже не втратить здоров'я",
+        "Everyone in that squad is whole" => "У цьому загоні всі цілі",
+        "That squad is warded already" => "Цей загін уже під захистом",
+        "The fog has lifted there already" => "Туман тут уже розвіявся",
         "One spell a turn" => "Одне заклинання за хід",
         "Not enough mana" => "Бракує мани",
         "Sunlance" => "Сонячний спис",
@@ -930,6 +1326,124 @@ mod tests {
         assert_eq!(
             Language::English.goods_found(&["A", "B", "C", "D", "E", "F"]),
             "Bag of goods: A, B, C, D and 2 more"
+        );
+        assert_eq!(
+            Language::English.ruins_looted(250, &["Seal of Command", "Scroll of Storm"]),
+            "Ruins: +250 gold · Seal of Command, Scroll of Storm"
+        );
+        assert_eq!(
+            Language::Ukrainian.ruins_looted(250, &["Печатка", "Сувій бурі"]),
+            "Руїни: +250 золота · Печатка, Сувій бурі"
+        );
+        assert_eq!(
+            Language::English.battle_told("Warlord", "Garrison", Some("Warlord")),
+            "Warlord — Garrison: Warlord wins"
+        );
+        assert_eq!(
+            Language::Ukrainian.battle_told("Воєвода", "Варта", Some("Варта")),
+            "Воєвода — Варта: перемагає Варта"
+        );
+        assert_eq!(
+            Language::Ukrainian.battle_told("Воєвода", "Гарнізон", None),
+            "Воєвода — Гарнізон: нічия"
+        );
+        assert_eq!(
+            Language::Ukrainian.ruins_looted(80, &[]),
+            "Руїни: +80 золота"
+        );
+        assert_eq!(
+            Language::Ukrainian.ruins_looted(0, &["Камінь-оберіг"]),
+            "Руїни: Камінь-оберіг"
+        );
+        assert_eq!(Language::Ukrainian.tr("Looted ruins"), "Пограбовані руїни");
+        assert_eq!(Language::Ukrainian.tr("Guard"), "Варта");
+    }
+
+    #[test]
+    fn deals_are_told_in_both_languages() {
+        let (english, ukrainian) = (Language::English, Language::Ukrainian);
+        assert_eq!(
+            english.deal(true, "Tempered Sword", &english.gold_amount(150)),
+            "Bought: Tempered Sword for 150 gold"
+        );
+        assert_eq!(
+            ukrainian.deal(false, "Камінь-оберіг", &ukrainian.gold_amount(50)),
+            "Продано: Камінь-оберіг за 50 золота"
+        );
+        assert_eq!(
+            ukrainian.sale(&ukrainian.gold_amount(12)),
+            "продати за 12 золота"
+        );
+        assert_eq!(
+            ukrainian.bought_spell("Градова буря", &ukrainian.gold_amount(350)),
+            "Вивчено: Градова буря за 350 золота"
+        );
+        assert_eq!(
+            ukrainian.hired_mercenary("Танцюрист клинків", &ukrainian.gold_amount(185)),
+            "Найнято: Танцюрист клинків за 185 золота"
+        );
+        assert_eq!(
+            ukrainian.trained(
+                "Лицар Егіди",
+                &ukrainian.level(3),
+                &ukrainian.gold_amount(70)
+            ),
+            "Навчено: Лицар Егіди → рівень 3 за 70 золота"
+        );
+        assert_eq!(
+            english.lesson(110, &english.level(2)),
+            "+110 experience → level 2"
+        );
+        assert_eq!(
+            ukrainian.camp_squad(2, 3, 8),
+            "Лідерство 2 / 3 · Нові найманці на 8-й день"
+        );
+        assert_eq!(
+            english.market_deal(false, &english.mana_amount(Mana::Ash, 4)),
+            "Sell 4 Ash mana"
+        );
+        assert_eq!(
+            ukrainian.market_rate(5, false, 25),
+            "5 золота за одиницю · у вас 25"
+        );
+        assert_eq!(english.new_stock(15), "New stock on day 15");
+        assert_eq!(ukrainian.new_stock(8), "Новий запас на 8-й день");
+        assert_eq!(
+            ukrainian.deal(
+                true,
+                &ukrainian.mana_amount(Mana::Dawn, 10),
+                &ukrainian.gold_amount(100)
+            ),
+            "Куплено: 10 мани Світанку за 100 золота"
+        );
+        assert_eq!(
+            Language::English.mercenary("Blade Dancer", 2),
+            "Blade Dancer · level 2"
+        );
+    }
+
+    #[test]
+    fn casts_are_told_in_both_languages() {
+        let (english, ukrainian) = (Language::English, Language::Ukrainian);
+        assert_eq!(
+            english.cast_hint("Sunlance", "Choose an enemy squad"),
+            "Sunlance: Choose an enemy squad · Esc to cancel"
+        );
+        assert_eq!(
+            ukrainian.cast_result("Сонячний спис", Cast::Struck(75)),
+            "Сонячний спис: ворожий загін втратив 75 здоров'я"
+        );
+        assert_eq!(
+            ukrainian.cast_result("Цілюще світло", Cast::Mended(40)),
+            "Цілюще світло: ваш загін відновив 40 здоров'я"
+        );
+        assert_eq!(
+            english.cast_result("Shield of First Light", Cast::Warded(25)),
+            "Shield of First Light: your squad takes 25% less damage until your next turn"
+        );
+        assert_eq!(
+            ukrainian.cast_result("Ранкова ясність", Cast::Revealed),
+            "Ранкова ясність: туман розвіявся"
         );
     }
 

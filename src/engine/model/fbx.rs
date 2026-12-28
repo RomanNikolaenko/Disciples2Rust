@@ -908,95 +908,67 @@ mod tests {
         );
     }
 
+    /// A wooden post of two bones with the clips Bend and Idle, made in Blender for these
+    /// tests.
+    fn post() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/post.fbx")
+    }
+
     /// The skeleton's rest pose composed here (`parent * local`, parents first) moves
     /// every weighted cluster's vertices where ufbx's own evaluation of the file's bind
     /// state does, through a joint of the cluster's bone; clusters bound alike share it.
     #[test]
     fn rest_joints_match_the_files_bind_pose() {
-        // The game's models serve as fixtures: one mesh with several materials, made in
-        // Blender, and (where this checkout has them: they are not published) a Mixamo
-        // character split into two meshes and one split into four, merged and exported
-        // by Blender.
-        for file in ["knight.fbx", "sword_and_shield_run.fbx", "paladin.fbx"] {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("assets/models/hero")
-                .join(file);
-            if !path.is_file() {
-                eprintln!("skipped: {} is not in this checkout", path.display());
-                continue;
+        let path = post();
+        let model = load(&path).unwrap();
+        let scene = ufbx::load_memory(&std::fs::read(&path).unwrap(), load_options()).unwrap();
+        let joints = super::super::Animator::new(&model)
+            .joint_matrices(&model)
+            .to_vec();
+        let mut weighted = 0;
+        for mesh in scene
+            .meshes
+            .iter()
+            .filter(|mesh| !mesh.skin_deformers.is_empty())
+        {
+            // Geometry-space sample points (file units), compared in meters.
+            let points: Vec<Vec3> = mesh.vertices.iter().step_by(97).map(vec3).collect();
+            let clusters = mesh.skin_deformers[0].clusters.iter();
+            for cluster in clusters.filter(|cluster| cluster.num_weights > 0) {
+                weighted += 1;
+                let bone = cluster.bone_node.as_ref().unwrap().element.name.to_string();
+                let expected = matrix(&cluster.geometry_to_world);
+                let found = model.joints().iter().zip(&joints).any(|(joint, actual)| {
+                    model.nodes()[joint.node].name == bone
+                        && points.iter().all(|&point| {
+                            actual
+                                .transform_point3(point)
+                                .abs_diff_eq(expected.transform_point3(point), 1e-3)
+                        })
+                });
+                assert!(found, "no joint binds {bone} like the file");
             }
-            let model = load(&path).unwrap();
-            let scene = ufbx::load_memory(&std::fs::read(&path).unwrap(), load_options()).unwrap();
-            let joints = super::super::Animator::new(&model)
-                .joint_matrices(&model)
-                .to_vec();
-            let mut weighted = 0;
-            for mesh in scene
-                .meshes
-                .iter()
-                .filter(|mesh| !mesh.skin_deformers.is_empty())
-            {
-                // Geometry-space sample points (file units), compared in meters.
-                let points: Vec<Vec3> = mesh.vertices.iter().step_by(97).map(vec3).collect();
-                let clusters = mesh.skin_deformers[0].clusters.iter();
-                for cluster in clusters.filter(|cluster| cluster.num_weights > 0) {
-                    weighted += 1;
-                    let bone = cluster.bone_node.as_ref().unwrap().element.name.to_string();
-                    let expected = matrix(&cluster.geometry_to_world);
-                    let found = model.joints().iter().zip(&joints).any(|(joint, actual)| {
-                        model.nodes()[joint.node].name == bone
-                            && points.iter().all(|&point| {
-                                actual
-                                    .transform_point3(point)
-                                    .abs_diff_eq(expected.transform_point3(point), 1e-3)
-                            })
-                    });
-                    assert!(found, "{file}: no joint binds {bone} like the file");
-                }
-            }
-            assert!(
-                (1..=weighted).contains(&model.joints().len()),
-                "{file}: {} joints for {weighted} weighted clusters",
-                model.joints().len()
-            );
         }
+        assert!(
+            (1..=weighted).contains(&model.joints().len()),
+            "{} joints for {weighted} weighted clusters",
+            model.joints().len()
+        );
     }
 
-    /// Posed by their clips, the Mixamo characters' joints move vertices where ufbx's own
-    /// evaluation of the animated scene does: the run as Mixamo wrote it, and the merged
-    /// paladin's attack as Blender exported it. Checked at sample times, so
-    /// interpolation cannot differ.
+    /// Posed by its clip, the post's joints move vertices where ufbx's own evaluation of
+    /// the animated scene does. Checked at sample times, so interpolation cannot differ.
     #[test]
     fn animated_joints_match_the_files_animation() {
-        for (file, stack, clip) in [
-            (
-                "sword_and_shield_run.fbx",
-                MIXAMO_STACK,
-                "sword_and_shield_run",
-            ),
-            ("paladin.fbx", "Armature|Attack", "Attack"),
-        ] {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("assets/models/hero")
-                .join(file);
-            // The Mixamo characters are not published; checkouts without them skip this.
-            if !path.is_file() {
-                eprintln!("skipped: {} is not in this checkout", path.display());
-                continue;
-            }
-            assert_animated_joints_match(&path, stack, clip);
-        }
-    }
-
-    fn assert_animated_joints_match(path: &Path, stack_name: &str, clip: &str) {
-        let model = load(path).unwrap();
-        let scene = ufbx::load_memory(&std::fs::read(path).unwrap(), load_options()).unwrap();
+        let path = post();
+        let model = load(&path).unwrap();
+        let scene = ufbx::load_memory(&std::fs::read(&path).unwrap(), load_options()).unwrap();
         let stack = scene
             .anim_stacks
             .iter()
-            .find(|stack| &*stack.element.name == stack_name)
-            .unwrap_or_else(|| panic!("{}: no stack {stack_name}", path.display()));
-        let clip = model.find_clip(clip).unwrap();
+            .find(|stack| &*stack.element.name == "Armature|Bend")
+            .unwrap();
+        let clip = model.find_clip("Bend").unwrap();
         for frame in [0u8, 4, 11, 17] {
             let offset = f32::from(frame) / SAMPLE_RATE;
             let mut animator = super::super::Animator::new(&model);

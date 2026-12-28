@@ -59,6 +59,8 @@ const PANEL_WIDTH: f32 = 780.0;
 /// Shown while a game opens (a few seconds the window cannot answer), on the middle of
 /// the screen: its height and text size (reference pixels).
 const LOADING: &str = "Loading…";
+/// What the new game's choice asks.
+const NEW_GAME_MESSAGE: &str = "Who plays the Ash Forge?";
 const LOADING_HEIGHT: f32 = 64.0;
 const LOADING_TEXT_SIZE: f32 = 46.0;
 /// The Update button's gap to the screen's bottom edge and to its right edge (the
@@ -127,8 +129,11 @@ const MAIN_BUTTONS: [ButtonSpec; 5] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuEvent {
     Exit,
-    /// "New game": the menu has faded out; open the world map.
-    NewGame,
+    /// "New game": the menu has faded out; open the world map, for two players at one
+    /// computer (`hotseat`) or against the computer.
+    NewGame {
+        hotseat: bool,
+    },
     /// A save was chosen on the Load screen: the menu has faded out; go on with it.
     LoadGame(PathBuf),
     /// An update was installed: start the new version and quit.
@@ -149,6 +154,8 @@ const EXIT_DIALOG_ID: usize = 100;
 const UPDATE_ID: usize = MAIN_BUTTONS.len();
 /// Hit id base of the update confirmation's buttons.
 const UPDATE_DIALOG_ID: usize = 110;
+/// Hit id base of the new game's choice: against the computer, or two players.
+const NEW_GAME_DIALOG_ID: usize = 120;
 
 pub struct MainMenu {
     /// Shared with the world map's interface (one upload of the widget art).
@@ -175,6 +182,11 @@ pub struct MainMenu {
     /// "Install the update?" confirmation.
     update_dialog: Dialog,
     update_dialog_open: bool,
+    /// "New game" asks who plays the rival: the computer or a second player.
+    new_game_dialog: Dialog,
+    new_game_dialog_open: bool,
+    /// The new game chosen is for two players at one computer.
+    hotseat: bool,
     /// The restart after an installed update was requested (only once).
     restart_requested: bool,
     flow: ScreenFlow<Screen>,
@@ -229,6 +241,11 @@ impl MainMenu {
         let exit_dialog = Dialog::new(renderer, "Exit the game?", ["Exit", "Cancel"]);
         let update_button = FlatButton::new(renderer);
         let update_dialog = Dialog::new(renderer, "Install the update?", ["Update", "Cancel"]);
+        let new_game_dialog = Dialog::new(
+            renderer,
+            "New game",
+            ["Against the computer", "Two players"],
+        );
         let update_state = updater.state();
         let loading_label = renderer.create_label(LOADING, TextStyle::CENTERED);
 
@@ -249,6 +266,9 @@ impl MainMenu {
             update_button,
             update_dialog,
             update_dialog_open: false,
+            new_game_dialog,
+            new_game_dialog_open: false,
+            hotseat: false,
             restart_requested: false,
             flow: ScreenFlow::new(Screen::Main),
             router: PointerRouter::default(),
@@ -305,6 +325,8 @@ impl MainMenu {
             self.viewport,
         ));
         self.update_dialog
+            .layout(self.scale, self.viewport, &self.kit);
+        self.new_game_dialog
             .layout(self.scale, self.viewport, &self.kit);
         self.refresh_hover();
     }
@@ -423,6 +445,19 @@ impl MainMenu {
                         }
                         _ => {}
                     }
+                } else if self.new_game_dialog_open {
+                    // Either button starts the game: against the computer, or for two.
+                    let hotseat = match id.checked_sub(NEW_GAME_DIALOG_ID) {
+                        Some(DIALOG_CONFIRM) => false,
+                        Some(DIALOG_CANCEL) => true,
+                        _ => return,
+                    };
+                    self.new_game_dialog_open = false;
+                    self.focus = None;
+                    self.hotseat = hotseat;
+                    self.starting_game = true;
+                    tracing::info!(hotseat, "new game chosen");
+                    self.flow.request(Transition::Exit);
                 } else if id == UPDATE_ID {
                     // Installing asks first; its buttons take the focus.
                     if update_button_text(&self.update_state, Language::English).1 {
@@ -445,9 +480,11 @@ impl MainMenu {
                             self.focus = Some(EXIT_DIALOG_ID + DIALOG_CONFIRM);
                             tracing::debug!("exit confirmation requested");
                         }
+                        // A new game asks who plays the rival first.
                         Some(Command::NewGame) => {
-                            self.starting_game = true;
-                            self.flow.request(Transition::Exit);
+                            self.new_game_dialog_open = true;
+                            self.new_game_dialog.show();
+                            self.focus = Some(NEW_GAME_DIALOG_ID + DIALOG_CONFIRM);
                         }
                         Some(Command::LoadGame) => self.flow.request(Transition::To(Screen::Load)),
                         None => {}
@@ -531,6 +568,12 @@ impl MainMenu {
                         UPDATE_DIALOG_ID + DIALOG_CANCEL,
                     ];
                 }
+                if self.new_game_dialog_open {
+                    return vec![
+                        NEW_GAME_DIALOG_ID + DIALOG_CONFIRM,
+                        NEW_GAME_DIALOG_ID + DIALOG_CANCEL,
+                    ];
+                }
                 let mut stops: Vec<usize> = (0..MAIN_BUTTONS.len())
                     .filter(|&index| self.main_buttons[index].is_interactive())
                     .collect();
@@ -572,6 +615,8 @@ impl MainMenu {
     /// Back from a game: show the main screen again, fading in like at startup.
     pub fn resume(&mut self) {
         self.starting_game = false;
+        self.hotseat = false;
+        self.new_game_dialog_open = false;
         self.game_loading = false;
         self.loading = None;
         self.refresh_saves();
@@ -597,9 +642,10 @@ impl MainMenu {
         match self.flow.current() {
             // The exit dialog closes on Escape; the main screen has nothing to leave.
             Screen::Main => {
-                if self.exit_dialog_open || self.update_dialog_open {
+                if self.exit_dialog_open || self.update_dialog_open || self.new_game_dialog_open {
                     self.exit_dialog_open = false;
                     self.update_dialog_open = false;
+                    self.new_game_dialog_open = false;
                     self.focus = None;
                     self.router.reset();
                     self.refresh_hover();
@@ -666,7 +712,9 @@ impl MainMenu {
                 self.game_loading = self.starting_game;
                 return Some(match (self.starting_game, self.loading.take()) {
                     (true, Some(path)) => MenuEvent::LoadGame(path),
-                    (true, None) => MenuEvent::NewGame,
+                    (true, None) => MenuEvent::NewGame {
+                        hotseat: self.hotseat,
+                    },
                     (false, _) => MenuEvent::Exit,
                 });
             }
@@ -694,7 +742,8 @@ impl MainMenu {
         let pressed = self.router.pressed_visual();
         match self.flow.current() {
             Screen::Main => {
-                let modal = self.exit_dialog_open || self.update_dialog_open;
+                let modal =
+                    self.exit_dialog_open || self.update_dialog_open || self.new_game_dialog_open;
                 for (index, button) in self.main_buttons.iter_mut().enumerate() {
                     button.animate(
                         !modal && hovered == Some(index),
@@ -714,6 +763,10 @@ impl MainMenu {
                 if self.update_dialog_open {
                     self.update_dialog
                         .animate(hovered, pressed, UPDATE_DIALOG_ID, dt);
+                }
+                if self.new_game_dialog_open {
+                    self.new_game_dialog
+                        .animate(hovered, pressed, NEW_GAME_DIALOG_ID, dt);
                 }
             }
             Screen::Settings => {
@@ -769,6 +822,11 @@ impl MainMenu {
                     }
                     self.update_dialog.draw(frame, &self.kit);
                 }
+                if self.new_game_dialog_open {
+                    self.new_game_dialog
+                        .set_message(renderer, language.tr(NEW_GAME_MESSAGE));
+                    self.new_game_dialog.draw(frame, &self.kit);
+                }
             }
             Screen::Settings => {
                 widgets::push_flat(&mut frame.group_sprites, &self.kit, full, palette::OVERLAY);
@@ -814,6 +872,7 @@ impl MainMenu {
         self.load.relabel(renderer, language);
         self.exit_dialog.relabel(renderer, language);
         self.update_dialog.relabel(renderer, language);
+        self.new_game_dialog.relabel(renderer, language);
         renderer.set_label_text(self.loading_label, language.tr(LOADING));
         self.shown_language = Some(language);
         tracing::info!(?language, "interface language set");
@@ -830,6 +889,11 @@ impl MainMenu {
                     return self
                         .update_dialog
                         .hit_test(x, y, &self.kit, UPDATE_DIALOG_ID);
+                }
+                if self.new_game_dialog_open {
+                    return self
+                        .new_game_dialog
+                        .hit_test(x, y, &self.kit, NEW_GAME_DIALOG_ID);
                 }
                 let update = self.update_button.hit_target(UPDATE_ID);
                 topmost_hit(
@@ -1040,6 +1104,7 @@ mod tests {
         assert!(EXIT_DIALOG_ID >= MAIN_BUTTONS.len());
         const { assert!(UPDATE_ID < EXIT_DIALOG_ID) };
         const { assert!(UPDATE_DIALOG_ID >= EXIT_DIALOG_ID + 2) };
+        const { assert!(NEW_GAME_DIALOG_ID >= UPDATE_DIALOG_ID + 2) };
     }
 
     #[test]
@@ -1117,5 +1182,17 @@ mod tests {
     #[test]
     fn exit_dialog_is_translated() {
         assert!(crate::game::locale::is_translated("Exit the game?"));
+    }
+
+    #[test]
+    fn new_game_choice_is_translated() {
+        for text in [
+            "New game",
+            NEW_GAME_MESSAGE,
+            "Against the computer",
+            "Two players",
+        ] {
+            assert!(crate::game::locale::is_translated(text), "{text}");
+        }
     }
 }

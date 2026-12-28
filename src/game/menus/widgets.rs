@@ -502,6 +502,9 @@ pub struct StoneButton {
     pub selected: bool,
     /// Secondary style: darker stone.
     pub dark: bool,
+    /// 0..1: how far its crystals light up without a pointer over it (it is what to
+    /// click next).
+    pub beckon: f32,
     hover: Tween,
     press: Tween,
 }
@@ -517,6 +520,7 @@ impl StoneButton {
             enabled,
             selected: false,
             dark: false,
+            beckon: 0.0,
             hover: Tween::new(0.0),
             press: Tween::new(0.0),
         }
@@ -598,7 +602,7 @@ impl StoneButton {
         let hover_amount = if self.selected {
             0.0
         } else {
-            self.hover.value()
+            self.hover.value().max(self.beckon)
         };
         sprites.push(Sprite {
             textures: art.textures,
@@ -959,6 +963,8 @@ pub const DIALOG_CANCEL: usize = 1;
 /// Wide enough for two default-size stone buttons and the gap between them.
 const DIALOG_PANEL: [f32; 4] = [560.0, 380.0, 800.0, 320.0];
 const DIALOG_BUTTON_GAP: f32 = 40.0;
+/// A dialog with more buttons sets them two to a row, this far apart, and grows.
+const DIALOG_ROW_GAP: f32 = 20.0;
 const _: () = assert!(2.0 * STONE_BUTTON_SIZE[0] + DIALOG_BUTTON_GAP < DIALOG_PANEL[2]);
 const DIALOG_FADE: f32 = 0.15;
 /// Backdrop that dims everything behind a dialog.
@@ -967,14 +973,15 @@ const DIALOG_FRAME: [u8; 4] = [120, 88, 52, 255];
 const DIALOG_FILL: [u8; 4] = [16, 13, 11, 250];
 
 /// A modal dialog on the overlay layer: dimmed backdrop, framed panel, title, message,
-/// and two stone buttons (confirm on the left, cancel on the right).
-pub struct Dialog {
+/// and `N` stone buttons, two to a row (with two, confirm on the left, cancel on the
+/// right).
+pub struct Dialog<const N: usize = 2> {
     title: LabelId,
     /// English title: the translation key for [`Self::relabel`].
     title_text: &'static str,
     message: LabelId,
     message_text: Option<String>,
-    buttons: [StoneButton; 2],
+    buttons: [StoneButton; N],
     panel: Rect,
     title_rect: Rect,
     divider: Rect,
@@ -984,8 +991,8 @@ pub struct Dialog {
     opacity: Tween,
 }
 
-impl Dialog {
-    pub fn new(renderer: &mut UiRenderer, title: &'static str, buttons: [&'static str; 2]) -> Self {
+impl<const N: usize> Dialog<N> {
+    pub fn new(renderer: &mut UiRenderer, title: &'static str, buttons: [&'static str; N]) -> Self {
         let empty = Rect::new(0.0, 0.0, 0.0, 0.0);
         let bold = TextStyle {
             bold: true,
@@ -1007,22 +1014,41 @@ impl Dialog {
         }
     }
 
-    /// Centers the panel in the viewport (the reference layout is centered itself).
+    /// Centers the panel in the viewport (the reference layout is centered itself). A
+    /// row of two buttons sits at the panel's foot; each further row grows the panel
+    /// by a button's height and keeps it centered.
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2], kit: &UiKit) {
         self.scale = scale;
         self.viewport = viewport;
         let origin = canvas_origin(scale, viewport);
         let at = |x, y, w, h| canvas_scaled(scale, origin, x, y, w, h);
         let [x, y, w, h] = DIALOG_PANEL;
+        let rows = N.div_ceil(2).max(1);
+        let row_height = STONE_BUTTON_SIZE[1] + DIALOG_ROW_GAP;
+        let grown = row_height * (rows - 1) as f32;
+        let (y, h) = (y - grown / 2.0, h + grown);
         self.panel = at(x, y, w, h);
         self.title_rect = at(x, y + 34.0, w, 48.0);
         self.divider = at(x + w / 2.0 - 150.0, y + 88.0, 300.0, 22.0);
         self.message_rect = at(x, y + 122.0, w, 40.0);
-        let sizes = self.buttons.each_ref().map(|button| button.size);
-        let mut bx = x + (w - sizes[0][0] - sizes[1][0] - DIALOG_BUTTON_GAP) / 2.0;
-        for (button, [bw, bh]) in self.buttons.iter_mut().zip(sizes) {
-            button.place(at(bx, y + h - bh - 36.0, bw, bh), &kit.button);
-            bx += bw + DIALOG_BUTTON_GAP;
+        let first_row = y + h - 36.0 - STONE_BUTTON_SIZE[1] - grown;
+        for (row, pair) in self.buttons.chunks_mut(2).enumerate() {
+            let widths: f32 = pair.iter().map(|button| button.size[0]).sum();
+            let gaps = DIALOG_BUTTON_GAP * (pair.len() - 1) as f32;
+            let mut bx = x + (w - widths - gaps) / 2.0;
+            let top = first_row + row_height * row as f32;
+            for button in pair {
+                let [bw, bh] = button.size;
+                button.place(at(bx, top, bw, bh), &kit.button);
+                bx += bw + DIALOG_BUTTON_GAP;
+            }
+        }
+    }
+
+    /// Lets button `index` be pressed or grays it out.
+    pub fn set_enabled(&mut self, index: usize, enabled: bool) {
+        if let Some(button) = self.buttons.get_mut(index) {
+            button.enabled = enabled;
         }
     }
 
@@ -1051,7 +1077,8 @@ impl Dialog {
         }
     }
 
-    /// Hit test for the two buttons; ids are `base_id + DIALOG_CONFIRM / DIALOG_CANCEL`.
+    /// Hit test for the buttons; ids are `base_id` + the button's index (with two,
+    /// `DIALOG_CONFIRM / DIALOG_CANCEL`).
     /// Everything behind the dialog is blocked by the caller.
     pub fn hit_test(&self, x: f32, y: f32, kit: &UiKit, base_id: usize) -> Hit {
         let targets = self

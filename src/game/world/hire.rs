@@ -3,12 +3,10 @@
 //! capital's tile while nobody stands on it, each for its gold. The capital hires the
 //! first kind of each of its faction's branches and its heroes; the later kinds of a
 //! branch come only with experience (see [`super::experience`]).
-//!
-//! The kinds and prices are starting values (*defaults*).
 
 use super::economy::Treasury;
 use super::experience::Rank;
-use super::figure::{AEGIS_KNIGHT, FigureKind, PALADIN};
+use super::figure::FigureKind;
 use super::squad::{Cell, Garrison, Squad, SquadError};
 
 /// A kind the capital hires, for its price in gold.
@@ -18,18 +16,15 @@ pub struct Offer {
     pub price: u32,
 }
 
-/// *Default:* the fighters the Order of Dawn's capital hires: the first kind of its
-/// one branch so far.
-pub static FIGHTERS: [Offer; 1] = [Offer {
-    kind: &AEGIS_KNIGHT,
-    price: 80,
-}];
-
-/// *Default:* the heroes it hires.
-pub static HEROES: [Offer; 1] = [Offer {
-    kind: &PALADIN,
-    price: 200,
-}];
+/// The fighters the capital hires, the first kind of each of its faction's branches, and
+/// the heroes it hires. *None yet:* they come with the new units (see
+/// [`super::figure::kind_named`]); the tests hire the first ones.
+#[cfg(not(test))]
+pub static FIGHTERS: [Offer; 0] = [];
+#[cfg(not(test))]
+pub static HEROES: [Offer; 0] = [];
+#[cfg(test)]
+pub use super::sample_kinds::{FIGHTERS, HEROES};
 
 /// Whether an offer can be hired now, as the hiring window tells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +120,7 @@ pub fn hero_standing(offer: &Offer, gold: u32, occupied: bool) -> Standing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::world::figure::{self, GILDED_AEGIS};
+    use crate::game::world::figure::{self, GILDED_AEGIS, PALADIN};
     use crate::game::world::squad::{Line, START_LEADERSHIP};
 
     const FRONT_TOP: Cell = Cell {

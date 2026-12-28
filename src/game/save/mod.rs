@@ -6,9 +6,9 @@
 //! A save is written to a temporary file that is then renamed over the target, so a
 //! crash never leaves a half-written save.
 //!
-//! A save holds the map, the day, the player's gold and mana, every figure still standing (kind,
-//! tile, side, facing, health, level and experience, movement points, skills, items, its
-//! squad), the player's capital with its garrison and buildings, what the player has seen and where
+//! A save holds the map, the day, the player's and the rival's gold and mana, every figure still
+//! standing (kind, tile, side, whether neutral, facing, health, level and experience, movement
+//! points, skills, items, its squad), the player's capital with its garrison and buildings, what the player has seen and where
 //! the camera looks. Not saved: a planned way (the next order shows it again), a battle (there is
 //! no saving during one) and land changes made with the keys 1-9 (a developer tool).
 //!
@@ -36,6 +36,31 @@
 //!   An older save loads with all of the map's still lying.
 //! - 12: the spells the player's faction knows (`spells`, by name) and whether one was
 //!   learned this turn (`spell_learned_this_turn`). An older save loads with none known.
+//! - 13: the spells cast this turn (`spells_cast`, by name) and a figure's spell `ward`
+//!   (percent). An older save loads with none cast and nobody warded.
+//! - 14: every merchant's wares left (`merchants`, by tile, the wares by name). An older
+//!   save loads with each one's wares as the map gives them.
+//! - 15: the spells known (`spells`) may name neutral spells, bought at a wizard's tower.
+//!   Nothing else changed: an older save loads as it is.
+//! - 16: every mercenary camp's mercenaries left this week (`camps`, by tile, each by
+//!   kind and level). An older save loads with each camp's mercenaries as the map gives
+//!   them.
+//! - 17: every resource market's mana left (`markets`, by tile, the mana by kind). An
+//!   older save loads with each market's stock as the map gives it.
+//! - 18: every ruin of the map (`ruins`, by tile): whether it was looted and the units
+//!   guarding it, wounds and all. An older save loads with the ruins as the map places
+//!   them.
+//! - 19: neutral figures (`neutral`), and the rival's treasury (`rival_gold`,
+//!   `rival_mana`). In an older save no figure but the player's had ever moved: one
+//!   stands where the map places it, and is neutral if the map's figure there is. The
+//!   rival's treasury starts empty.
+//! - 20: two players at one computer (`hotseat`): whose turn it was (`side`, 0 the
+//!   Order of Dawn's, 1 the Ash Forge's) and what the Ash Forge's player has seen
+//!   (`rival_seen`, as `seen` is the Order of Dawn's). An older save is a game against
+//!   the computer, saved in the player's turn.
+//! - 21: diplomacy between the two sides (`diplomacy`): war, peace or an alliance and
+//!   the day it began, war declared and by whom, an offer waiting for its answer and
+//!   the news a side is yet to learn. An older save loads at war, nothing under way.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -45,7 +70,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Current format version, written on save.
-pub const SAVE_VERSION: u32 = 12;
+pub const SAVE_VERSION: u32 = 21;
 const AUTOSAVE: &str = "autosave.toml";
 const PREFIX: &str = "save-";
 const EXTENSION: &str = "toml";
@@ -69,13 +94,32 @@ pub struct SaveGame {
     /// The selected figure, an index into `figures`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<usize>,
-    /// What the player has seen of the map: a line a row, `#` seen and `.` not.
+    /// What the player (the Order of Dawn's) has seen of the map: a line a row, `#` seen
+    /// and `.` not.
     pub seen: Vec<String>,
     pub figures: Vec<SavedFigure>,
     /// The player's mana: each kind's amount by its name (`dawn`, `ash`), kinds with
     /// none left out.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mana: BTreeMap<String, u32>,
+    /// The rival's treasury: its gold, and its mana as the player's is kept.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rival_gold: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rival_mana: BTreeMap<String, u32>,
+    /// Two players at one computer: a person plays the rival's side too.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hotseat: bool,
+    /// The side whose turn it was (0 the player's, 1 the rival's; a game against the
+    /// computer is saved in the player's).
+    #[serde(default, skip_serializing_if = "is_zero_side")]
+    pub side: usize,
+    /// What the rival's player has seen, as `seen` (two players only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rival_seen: Vec<String>,
+    /// How the two sides stand; none: at war, with nothing under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diplomacy: Option<SavedDiplomacy>,
     /// The player's capital, if the map has one (`None` in a save from before capitals:
     /// the map's own is used).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +141,71 @@ pub struct SaveGame {
     /// A spell was learned this turn: no other may be until the next.
     #[serde(default, skip_serializing_if = "is_false")]
     pub spell_learned_this_turn: bool,
+    /// The spells cast this turn, by name: each waits for the next.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spells_cast: Vec<String>,
+    /// Every merchant of the map and the wares it has left (a map's merchant missing
+    /// here keeps the wares the map gives it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merchants: Vec<SavedMerchant>,
+    /// Every mercenary camp of the map and the mercenaries it has left this week (a
+    /// map's camp missing here has all the map gives it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub camps: Vec<SavedCamp>,
+    /// Every resource market of the map and the mana it has left (a map's market
+    /// missing here has the stock the map gives it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markets: Vec<SavedMarket>,
+    /// Every ruin of the map, looted or not, and its guard (a map's ruin missing here
+    /// stands as the map places it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ruins: Vec<SavedRuin>,
+}
+
+/// A ruin of the map, by its tile: whether someone looted it, and the units guarding
+/// it (none once beaten).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedRuin {
+    pub tile: [usize; 2],
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub looted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard: Vec<SavedUnit>,
+}
+
+/// A resource market of the map, by its tile, and the mana it has left: each kind it
+/// trades by its name (`dawn`, `ash`), none left as 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMarket {
+    pub tile: [usize; 2],
+    #[serde(default)]
+    pub mana: BTreeMap<String, u32>,
+}
+
+/// A mercenary camp of the map, by its tile, and the mercenaries it has left this week
+/// (none when all are hired).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCamp {
+    pub tile: [usize; 2],
+    #[serde(default)]
+    pub mercenaries: Vec<SavedMercenary>,
+}
+
+/// A mercenary left in a camp: its kind by name (see `game::world::figure::kind_named`)
+/// and its level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMercenary {
+    pub kind: String,
+    pub level: u32,
+}
+
+/// A merchant of the map, by its tile, and the wares it has left, by name (none when it
+/// sold out).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMerchant {
+    pub tile: [usize; 2],
+    #[serde(default)]
+    pub wares: Vec<String>,
 }
 
 /// A city of the map, by its tile: the side holding it (0: the player's; `None`:
@@ -109,6 +218,32 @@ pub struct SavedCity {
     pub level: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub garrison: Vec<SavedUnit>,
+}
+
+/// How the two sides stand (see `docs/design.md` "Diplomacy"). Sides are 0 (the Order of
+/// Dawn) and 1 (the Ash Forge); stances are `war`, `peace` and `alliance`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDiplomacy {
+    pub stance: String,
+    /// The day the stance began (0: at the start).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub since: u32,
+    /// The side that declared war: it begins as that side's next turn begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub war_declared_by: Option<usize>,
+    /// An offer waiting for its answer: the side that made it, and the stance offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_from: Option<usize>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub offer: String,
+    /// News a side learns as its turn begins: the side, what it is told (`accepted`,
+    /// `refused` or `war_declared`) and about which stance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub news_to: Option<usize>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub news: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub news_stance: String,
 }
 
 /// A gold mine or mana source of the map, by its tile, and the side holding it (0: the
@@ -140,6 +275,10 @@ pub struct SavedFigure {
     pub kind: String,
     pub tile: [usize; 2],
     pub player: bool,
+    /// Nobody's: a guard that never leaves its tile (a figure neither the player's nor
+    /// neutral is the rival's).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub neutral: bool,
     /// Turn about +Y, radians.
     pub facing: f32,
     pub health: u32,
@@ -161,6 +300,10 @@ pub struct SavedFigure {
     /// Levels it has gained without choosing a skill yet.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skill_picks: u32,
+    /// A spell's ward on its squad (percent of damage not taken), until its side's next
+    /// turn.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ward: u32,
     /// The items it wears, by their save names (e.g. "warding_stone"), in the order of
     /// its places (see `game::world::items::PLACES`), and those it carries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -185,6 +328,10 @@ impl SavedFigure {
 }
 
 fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_zero_side(value: &usize) -> bool {
     *value == 0
 }
 
@@ -403,13 +550,68 @@ mod tests {
             selected: Some(0),
             seen: vec!["#..".into(), ".##".into()],
             mana: BTreeMap::from([("dawn".to_owned(), 30)]),
+            rival_gold: 85,
+            rival_mana: BTreeMap::from([("ash".to_owned(), 12)]),
+            hotseat: true,
+            side: 1,
+            rival_seen: vec!["..#".into(), "#..".into()],
+            diplomacy: Some(SavedDiplomacy {
+                stance: "peace".into(),
+                since: 4,
+                war_declared_by: None,
+                offer_from: Some(1),
+                offer: "alliance".into(),
+                news_to: Some(1),
+                news: "accepted".into(),
+                news_stance: "peace".into(),
+            }),
             sites: vec![SavedSite {
-                tile: [29, 21],
+                tile: [29, 23],
                 holder: 0,
             }],
-            treasures_taken: vec![[25, 22], [26, 23]],
+            treasures_taken: vec![[24, 22], [27, 23]],
             spells: vec!["sunlance".into(), "morning_clarity".into()],
             spell_learned_this_turn: true,
+            spells_cast: vec!["sunlance".into()],
+            merchants: vec![
+                SavedMerchant {
+                    tile: [21, 26],
+                    wares: vec!["healing_draught".into(), "warding_stone".into()],
+                },
+                SavedMerchant {
+                    tile: [30, 30],
+                    wares: Vec::new(),
+                },
+            ],
+            camps: vec![SavedCamp {
+                tile: [30, 26],
+                mercenaries: vec![SavedMercenary {
+                    kind: "underdark_blade_dancer".into(),
+                    level: 2,
+                }],
+            }],
+            markets: vec![SavedMarket {
+                tile: [22, 22],
+                mana: BTreeMap::from([("dawn".to_owned(), 0), ("ash".to_owned(), 45)]),
+            }],
+            ruins: vec![
+                SavedRuin {
+                    tile: [32, 21],
+                    looted: false,
+                    guard: vec![SavedUnit {
+                        kind: "crimson_harbinger".into(),
+                        cell: "back middle".into(),
+                        health: 12,
+                        level: 1,
+                        experience: 0,
+                    }],
+                },
+                SavedRuin {
+                    tile: [5, 6],
+                    looted: true,
+                    guard: Vec::new(),
+                },
+            ],
             cities: vec![
                 SavedCity {
                     tile: [29, 29],
@@ -447,6 +649,7 @@ mod tests {
                     kind: "paladin".into(),
                     tile: [24, 24],
                     player: true,
+                    neutral: false,
                     facing: 1.5,
                     health: 72,
                     level: 2,
@@ -455,6 +658,7 @@ mod tests {
                     leader_cell: Some("front middle".into()),
                     skills: vec!["might".into(), "pathfinder".into()],
                     skill_picks: 1,
+                    ward: 25,
                     worn: vec!["tempered_sword".into(), "seal_of_command".into()],
                     bag: vec!["warding_stone".into()],
                     units: vec![
@@ -478,6 +682,7 @@ mod tests {
                     kind: "aegis_knight".into(),
                     tile: [30, 22],
                     player: false,
+                    neutral: true,
                     facing: -0.5,
                     health: 100,
                     level: 1,
@@ -487,6 +692,7 @@ mod tests {
                     units: Vec::new(),
                     skills: Vec::new(),
                     skill_picks: 0,
+                    ward: 0,
                     worn: Vec::new(),
                     bag: Vec::new(),
                 },
@@ -596,6 +802,19 @@ health = 40
         assert!(save.cities.is_empty());
         assert!(save.treasures_taken.is_empty());
         assert!(save.spells.is_empty() && !save.spell_learned_this_turn);
+        assert!(save.spells_cast.is_empty() && save.figures[0].ward == 0);
+        assert!(save.merchants.is_empty(), "the map's wares are kept");
+        assert!(save.camps.is_empty(), "the map's mercenaries are kept");
+        assert!(save.markets.is_empty(), "the map's stock is kept");
+        assert!(
+            save.ruins.is_empty(),
+            "the map's ruins stand as it places them"
+        );
+        assert!(!save.figures[0].neutral);
+        assert_eq!(save.rival_gold, 0);
+        assert!(save.rival_mana.is_empty());
+        assert!(!save.hotseat && save.side == 0 && save.rival_seen.is_empty());
+        assert_eq!(save.diplomacy, None, "at war, nothing under way");
         assert_eq!(save.figures[0].owed_picks(save.version), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

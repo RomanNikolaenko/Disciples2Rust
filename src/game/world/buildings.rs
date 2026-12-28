@@ -9,12 +9,14 @@
 //! The buildings, their prices and names are starting values (*defaults*).
 
 use super::economy::Treasury;
-use super::figure::{AEGIS_KNIGHT, FigureKind};
+use super::figure::FigureKind;
 
 /// What a building opens once it stands.
 #[derive(Debug, Clone, Copy)]
 pub enum Opens {
     /// Fighters of this kind grow into its [`FigureKind::upgrade`].
+    // Waits for the new units' first branch (the tests cover it).
+    #[allow(dead_code)]
     Branch(&'static FigureKind),
     /// Spells of this level may be learned.
     Spells(u32),
@@ -61,15 +63,6 @@ impl PartialEq for Building {
 
 impl Eq for Building {}
 
-/// *Default:* opens the Aegis Knight's branch, into the Gilded Aegis.
-pub static GILDED_HALL: Building = Building {
-    key: "gilded_hall",
-    name: "Gilded Hall",
-    price: 400,
-    needs: None,
-    opens: Opens::Branch(&AEGIS_KNIGHT),
-};
-
 /// *Default:* opens the spells of the second level (docs/design.md "Spells").
 pub static MAGE_TOWER: Building = Building {
     key: "mage_tower",
@@ -79,10 +72,13 @@ pub static MAGE_TOWER: Building = Building {
     opens: Opens::Spells(2),
 };
 
-/// The Order of Dawn's buildings, each after the one it needs. The faction has one
-/// branch so far (docs/design.md "Experience") and two levels of spells; the tree grows
-/// with new kinds.
-pub static TREE: [&Building; 2] = [&GILDED_HALL, &MAGE_TOWER];
+/// The Order of Dawn's buildings, each after the one it needs: the faction has two levels
+/// of spells and no units yet, so no branch to open; the tree grows with new kinds. The
+/// tests build the Gilded Hall of the first units too.
+#[cfg(not(test))]
+pub static TREE: [&Building; 1] = [&MAGE_TOWER];
+#[cfg(test)]
+pub use super::sample_kinds::{GILDED_HALL, TREE};
 
 /// The building of [`TREE`] saves call `key`.
 pub fn named(key: &str) -> Option<&'static Building> {
@@ -226,7 +222,7 @@ impl Buildings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::world::figure::{GILDED_AEGIS, KNIGHT};
+    use crate::game::world::figure::{AEGIS_KNIGHT, GILDED_AEGIS, KNIGHT};
 
     /// A branch below the Gilded Hall, for the tree's rules (the game has none yet).
     static GILDED_SPIRE: Building = Building {

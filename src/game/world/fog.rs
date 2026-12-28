@@ -16,6 +16,8 @@ pub struct Fog {
     seen: Vec<bool>,
     /// The reveal not yet shown on the GPU.
     stale: bool,
+    /// Counts the reveals (see [`Self::version`]).
+    version: u32,
 }
 
 impl Fog {
@@ -26,6 +28,7 @@ impl Fog {
             height,
             seen: vec![false; width * height],
             stale: true,
+            version: 0,
         }
     }
 
@@ -79,21 +82,29 @@ impl Fog {
             }
         }
         self.stale |= revealed;
+        self.version = self.version.wrapping_add(u32::from(revealed));
         revealed
     }
 
-    /// One byte a tile for the GPU (255 seen, 0 hidden), if it changed since the last
-    /// call.
-    pub fn take_changes(&mut self) -> Option<Vec<u8>> {
-        if !std::mem::take(&mut self.stale) {
-            return None;
-        }
-        Some(
-            self.seen
-                .iter()
-                .map(|&seen| if seen { 255 } else { 0 })
-                .collect(),
-        )
+    /// Shows it on the GPU again at the next [`Self::take_changes`]: it took the place
+    /// of another side's fog on screen (two players at one computer).
+    pub fn show_again(&mut self) {
+        self.stale = true;
+    }
+
+    /// Another number whenever more was revealed.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Whether it changed since the last call.
+    pub fn take_changes(&mut self) -> bool {
+        std::mem::take(&mut self.stale)
+    }
+
+    /// Every tile, a row after another: whether it was seen.
+    pub fn tiles(&self) -> impl Iterator<Item = bool> + '_ {
+        self.seen.iter().copied()
     }
 }
 
@@ -130,7 +141,7 @@ mod tests {
         let mut back = Fog::from_rows(4, 3, &rows);
         assert_eq!(back.to_rows(), rows);
         // Read back, it still goes to the GPU once.
-        assert!(back.take_changes().is_some());
+        assert!(back.take_changes());
         // Short, long, missing and odd rows: only `#` within the map counts.
         let odd = Fog::from_rows(4, 3, &["##".into(), "x#####".into()]);
         assert_eq!(odd.to_rows(), ["##..", ".###", "...."]);
@@ -140,11 +151,16 @@ mod tests {
     fn changes_go_to_the_gpu_once() {
         let mut fog = Fog::new(3, 2);
         // The first upload covers the whole hidden map.
-        assert_eq!(fog.take_changes(), Some(vec![0; 6]));
-        assert_eq!(fog.take_changes(), None);
+        assert!(fog.take_changes() && !fog.take_changes());
+        let version = fog.version();
         fog.reveal((0, 1), 0.0);
-        assert_eq!(fog.take_changes(), Some(vec![0, 0, 0, 255, 0, 0]));
+        assert!(fog.take_changes());
+        assert_ne!(fog.version(), version);
+        let seen: Vec<bool> = fog.tiles().collect();
+        assert_eq!(seen, [false, false, false, true, false, false]);
+        let version = fog.version();
         fog.reveal((0, 1), 0.0);
-        assert_eq!(fog.take_changes(), None, "nothing new");
+        assert!(!fog.take_changes(), "nothing new");
+        assert_eq!(fog.version(), version);
     }
 }

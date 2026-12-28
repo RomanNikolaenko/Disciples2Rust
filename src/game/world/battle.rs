@@ -43,8 +43,9 @@ pub enum Side {
 /// Whom a fighter's attack reaches (see the module's notes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reach {
+    // The rules below that no kind uses yet wait for the new units (the tests cover them).
+    #[allow(dead_code)]
     Melee,
-    // No kind shoots yet: the rule waits for the first archer (its tests cover it).
     #[allow(dead_code)]
     Ranged,
     Magic,
@@ -55,6 +56,8 @@ pub enum Reach {
 pub enum Affliction {
     /// The fighter loses `damage` health as each of its next `turns` turns begins (a
     /// new poison takes the old one's place).
+    // Waits for the new units, like [`Reach::Melee`].
+    #[allow(dead_code)]
     Poison { damage: u32, turns: u32 },
     /// The fighter loses its next turn, `chance` times in 100.
     Paralysis { chance: u32 },
@@ -67,6 +70,8 @@ pub enum Aid {
     Heal(u32),
     /// Everyone standing on its side, itself too, strikes `percent` harder for their
     /// next `turns` turns.
+    // Waits for the new units, like [`Reach::Melee`].
+    #[allow(dead_code)]
     WarCry { percent: u32, turns: u32 },
 }
 
@@ -747,6 +752,38 @@ impl Battle {
         true
     }
 
+    /// Fights the battle out with every fighter doing what it would on its own (see
+    /// [`Self::choose`]), for at most `turns` turns; an order the rules refuse is taken
+    /// as defending, so each turn moves the battle on. Returns the supplies used up, by
+    /// whom (their heroes' bags lose them), oldest first. Nothing waits to be shown:
+    /// the ticks are dropped.
+    pub fn play_out(&mut self, turns: usize) -> Vec<(usize, Effect)> {
+        let mut used = Vec::new();
+        for _ in 0..turns {
+            if self.outcome.is_some() {
+                break;
+            }
+            let done = match self.choose() {
+                Order::Attack(target) => self.attack(target).is_some(),
+                Order::Aid(target) => self.aid(target).is_some(),
+                Order::Use { supply, target } => match self.use_supply(supply, target) {
+                    Some(usage) => {
+                        used.push((usage.user, usage.effect));
+                        true
+                    }
+                    None => false,
+                },
+                Order::Defend => self.defend(),
+                Order::Wait => self.wait(),
+            };
+            if !done {
+                self.defend();
+            }
+        }
+        self.ticks.clear();
+        used
+    }
+
     /// The player's squad leaves the battle, on the player's turn only.
     pub fn retreat(&mut self) -> bool {
         if self.outcome.is_some() || self.turn() != Side::Player {
@@ -1370,6 +1407,44 @@ mod tests {
             fighter.initiative = 10 + 30 * (count - at as u32);
         }
         Battle::new(fighters, 4)
+    }
+
+    #[test]
+    fn a_battle_out_of_sight_is_fought_to_its_end() {
+        // Three against one: the three win, and the same seed fights the same way.
+        let squads = || {
+            vec![
+                fighter(Side::Player, "front middle", 50, Reach::Melee),
+                fighter(Side::Enemy, "front top", 40, Reach::Melee),
+                fighter(Side::Enemy, "front middle", 30, Reach::Melee),
+                fighter(Side::Enemy, "front bottom", 20, Reach::Melee),
+            ]
+        };
+        let mut battle = Battle::new(squads(), 11);
+        assert!(battle.play_out(1000).is_empty(), "nobody has supplies");
+        assert_eq!(battle.outcome(), Some(Outcome::Defeat));
+        assert!(battle.take_ticks().is_empty());
+        let mut again = Battle::new(squads(), 11);
+        again.play_out(1000);
+        let health = |battle: &Battle| -> Vec<u32> {
+            battle
+                .fighters()
+                .iter()
+                .map(|fighter| fighter.health)
+                .collect()
+        };
+        assert_eq!(health(&battle), health(&again));
+
+        // An enemy hero uses up its supplies as it would in a shown battle.
+        let mut fighters = squads();
+        fighters[1].supplies = vec![Effect::Fire(30)];
+        let mut battle = Battle::new(fighters, 11);
+        assert_eq!(battle.play_out(1000), [(1, Effect::Fire(30))]);
+
+        // Too few turns: the battle is left undecided.
+        let mut battle = Battle::new(squads(), 11);
+        battle.play_out(2);
+        assert_eq!(battle.outcome(), None);
     }
 
     #[test]

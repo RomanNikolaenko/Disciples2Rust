@@ -38,6 +38,8 @@ pub const CITY_GUARD: u32 = 5;
 pub const CITY_PRICE: u32 = 200;
 /// *Default:* the capital heals as a city of the highest level.
 pub const CAPITAL_HEAL: u32 = CITY_HEAL * CITY_LEVELS;
+/// *Default:* the capital lends its garrison armor as a city of the highest level.
+pub const CAPITAL_GUARD: u32 = CITY_GUARD * CITY_LEVELS;
 
 impl Mana {
     pub const ALL: [Mana; MANA_KINDS] = [Mana::Dawn, Mana::Ash];

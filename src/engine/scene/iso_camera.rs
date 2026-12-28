@@ -20,7 +20,7 @@
 use std::f32::consts::FRAC_PI_4;
 
 use glam::camera::rh::{proj::directx, view};
-use glam::{Mat4, Vec2, Vec3, Vec4Swizzles as _};
+use glam::{Mat2, Mat4, Vec2, Vec3, Vec4Swizzles as _};
 
 /// Turn about +Y of the direction the camera looks from, as it starts: from the map's
 /// south-east.
@@ -191,10 +191,29 @@ impl IsoCamera {
 
     /// Moves the view so the ground follows a pointer drag of `delta` screen pixels.
     pub fn pan_screen(&mut self, delta: Vec2) {
-        let middle = self.viewport / 2.0;
-        let moved = self.screen_to_world(middle + delta) - self.screen_to_world(middle);
-        self.center -= moved;
+        self.center -= self.map_offset(delta);
         self.clamp_center();
+    }
+
+    /// How far apart on the map (at height 0) two points `delta` screen pixels apart lie.
+    pub fn map_offset(&self, delta: Vec2) -> Vec2 {
+        self.ground_axes().inverse() * delta / self.zoom.max(1e-3)
+    }
+
+    /// Where a unit step along the map's x (first column) and y (second) goes on screen:
+    /// the x right and y down, for a zoom of one pixel per world unit.
+    pub fn ground_axes(&self) -> Mat2 {
+        let rotation = self.view_rotation();
+        let axis = |step: Vec3| {
+            let across = rotation.transform_vector3(step);
+            Vec2::new(across.x, -across.y)
+        };
+        Mat2::from_cols(axis(Vec3::X), axis(Vec3::Z))
+    }
+
+    /// `point` moved to the nearest one on the map.
+    pub fn clamp_to_map(&self, point: Vec2) -> Vec2 {
+        point.clamp(Vec2::ZERO, self.map.max(Vec2::ZERO))
     }
 
     /// Sets the zoom while the map point under `anchor` (screen pixels) stays put, as
@@ -212,7 +231,7 @@ impl IsoCamera {
     }
 
     fn clamp_center(&mut self) {
-        self.center = self.center.clamp(Vec2::ZERO, self.map.max(Vec2::ZERO));
+        self.center = self.clamp_to_map(self.center);
     }
 }
 
@@ -297,6 +316,24 @@ mod tests {
         camera.zoom_at(anchor, 1000.0);
         assert_eq!(camera.zoom(), 96.0);
         assert_eq!(camera.clamp_zoom_value(f32::NAN), 20.0);
+    }
+
+    #[test]
+    fn the_ground_axes_tell_screen_steps_and_map_steps() {
+        let mut camera = camera();
+        for yaw in [START_YAW, 1.3, 4.0] {
+            camera.set_yaw(yaw);
+            let step = Vec2::new(3.0, -2.0);
+            let on_screen = camera.ground_axes() * step * camera.zoom();
+            let middle = MAP / 2.0;
+            let seen = camera.map_to_screen(middle + step) - camera.map_to_screen(middle);
+            assert!(seen.abs_diff_eq(on_screen, 1e-2), "{seen} {on_screen}");
+            assert!(camera.map_offset(on_screen).abs_diff_eq(step, 1e-3));
+        }
+        assert_eq!(
+            camera.clamp_to_map(Vec2::new(-3.0, 500.0)),
+            Vec2::new(0.0, 120.0)
+        );
     }
 
     #[test]

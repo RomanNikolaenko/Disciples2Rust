@@ -1,8 +1,10 @@
 //! The faction's spell book over the dimmed map, opened by "Spells" on the map. Each
 //! spell of the book (see [`super::spells`]) shows on a card, a row for each level: its
 //! name, its level and what a cast costs, what it does, and what learning it costs or
-//! why it cannot be learned now; "Learn" under the card learns it for its mana. "Back"
-//! or Esc returns to the map.
+//! why it cannot be learned now; "Learn" under the card learns it for its mana. Under a
+//! learned spell "Cast" closes the book to aim it at a tile on the map (see
+//! [`super::spells::aim_at`]). Spells from outside the book bought at a wizard's tower
+//! join their level's row once known. "Back" or Esc returns to the map.
 //!
 //! UI coordinates are 1920x1080 reference pixels on the centered canvas (see
 //! [`widgets::canvas_origin`]).
@@ -11,7 +13,7 @@ use super::battle_view::draw_frame;
 use super::buildings::Buildings;
 use super::economy::Mana;
 use super::economy::Treasury;
-use super::spells::{BOOK, Spell, Spellbook, Standing};
+use super::spells::{BOOK, Casting, NEUTRAL, Spell, Spellbook, Standing, every_spell};
 use crate::engine::render::ui_renderer::{LabelId, TextAlign, TextStyle, UiFrame, UiRenderer};
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, topmost_hit};
@@ -20,19 +22,26 @@ use crate::game::menus::widgets::{
     self, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette, push_flat,
 };
 
-/// Pointer ids from the base: "Back", then each spell's "Learn" in [`BOOK`] order.
+/// Pointer ids from the base: "Back", then each spell's "Learn" or "Cast" (whichever its
+/// card shows) in [`every_spell`] order.
 const BACK: usize = 0;
-const FIRST_LEARN: usize = 1;
+const FIRST_ACTION: usize = 1;
+/// Every spell of the game: the book's, then the neutral ones.
+const SPELLS: usize = BOOK.len() + NEUTRAL.len();
 /// How many pointer ids the book takes from its base.
-pub const IDS: usize = FIRST_LEARN + BOOK.len();
+pub const IDS: usize = FIRST_ACTION + SPELLS;
 
 const TITLE: &str = "SPELLS";
-const HINT: &str = "One spell a turn, learned with mana; the Mage Tower opens level 2";
+const HINT: &str = "Learn one spell a turn; cast each learned spell once a turn";
 const LEARN_TEXT: &str = "Learn";
+const CAST_TEXT: &str = "Cast";
 const BACK_TEXT: &str = "Back";
 const KNOWN: &str = "Learned";
+const CAST_THIS_TURN: &str = "Learned · cast this turn";
+const CAST_TOO_DEAR: &str = "Learned · not enough mana";
 const NEXT_TURN: &str = "One spell a turn";
 const TOO_DEAR: &str = "Not enough mana";
+const ELSEWHERE: &str = "Sold at wizard's towers";
 
 // Reference layout, centered on x = 960.
 const CENTER_X: f32 = 960.0;
@@ -44,6 +53,8 @@ const HINT_ROW: [f32; 3] = [268.0, 30.0, 20.0];
 /// next row) and the first row's top.
 const CARD: [f32; 2] = [460.0, 160.0];
 const CARD_GAP: [f32; 2] = [40.0, 30.0];
+/// The widest a row of cards gets: more cards in a row are narrower.
+const ROW_WIDTH: f32 = 1840.0;
 const CARDS_TOP: f32 = 330.0;
 /// Within a card: top, height and text size of the name, the level with a cast's price,
 /// what it does and what learning costs or why it cannot be learned.
@@ -64,6 +75,8 @@ const REFUSED: [u8; 4] = [226, 120, 96, 255];
 pub enum SpellsEvent {
     Back,
     Learn(&'static Spell),
+    /// Aim the spell at a tile on the map.
+    Cast(&'static Spell),
 }
 
 pub struct SpellsView {
@@ -75,16 +88,25 @@ pub struct SpellsView {
     title: LabelId,
     mana_label: LabelId,
     hint: LabelId,
-    /// Per spell of [`BOOK`]: its name, level and cast, effect, and learning or state.
+    /// Every spell of the game, in [`every_spell`] order; per spell below.
+    spells: Vec<&'static Spell>,
+    /// The spells the book shows, by index into `spells`: the book's own, then those
+    /// known from elsewhere. Set by [`Self::refresh`], placed by [`Self::layout`].
+    cards: Vec<usize>,
+    /// Per spell: its name, level and cast, effect, and learning or state.
     names: Vec<LabelId>,
     infos: Vec<LabelId>,
     effects: Vec<LabelId>,
     states: Vec<LabelId>,
-    /// Where each spell stands, as last refreshed.
+    /// Where each spell stands, and whether it can be cast, as last refreshed.
     standings: Vec<Standing>,
+    castings: Vec<Casting>,
     /// Texts the labels show now: the mana, then the states (the rest never change).
     shown: Vec<String>,
+    /// Per card, "Learn" under a spell not learned yet and "Cast" under a learned one, in
+    /// the same place.
     learns: Vec<StoneButton>,
+    casts: Vec<StoneButton>,
     back: StoneButton,
     scale: f32,
     origin: [f32; 2],
@@ -102,35 +124,43 @@ impl SpellsView {
         };
         let back = StoneButton::new(renderer, BACK_TEXT, true);
         back.relabel(renderer, language);
-        let learns = BOOK
-            .iter()
-            .map(|_| {
-                let button = StoneButton::new(renderer, LEARN_TEXT, false);
-                button.relabel(renderer, language);
-                button
-            })
-            .collect();
+        let spells: Vec<&'static Spell> = every_spell().collect();
+        let mut buttons = |text| -> Vec<StoneButton> {
+            spells
+                .iter()
+                .map(|_| {
+                    let button = StoneButton::new(renderer, text, false);
+                    button.relabel(renderer, language);
+                    button
+                })
+                .collect()
+        };
+        let learns = buttons(LEARN_TEXT);
+        let casts = buttons(CAST_TEXT);
         let label =
             |renderer: &mut UiRenderer, text: &str, style| renderer.create_label(text, style);
-        let names = BOOK
+        let names = spells
             .iter()
             .map(|spell| label(renderer, language.tr(spell.name), bold))
             .collect();
-        let infos = BOOK
+        let infos = spells
             .iter()
             .map(|spell| {
                 label(
                     renderer,
-                    &language.spell_info(spell.level, spell.mana, spell.cast),
+                    &language.spell_info(spell.level, spell.mana_for(mana), spell.cast),
                     centered,
                 )
             })
             .collect();
-        let effects = BOOK
+        let effects = spells
             .iter()
             .map(|spell| label(renderer, &language.spell_effect(spell.effect), centered))
             .collect();
-        let states = BOOK.iter().map(|_| label(renderer, "", centered)).collect();
+        let states = spells
+            .iter()
+            .map(|_| label(renderer, "", centered))
+            .collect();
         Self {
             open: false,
             base,
@@ -143,9 +173,13 @@ impl SpellsView {
             infos,
             effects,
             states,
-            standings: vec![Standing::Known; BOOK.len()],
-            shown: vec![String::new(); 1 + BOOK.len()],
+            standings: vec![Standing::Known; spells.len()],
+            castings: vec![Casting::Unknown; spells.len()],
+            shown: vec![String::new(); 1 + spells.len()],
+            cards: Vec::new(),
+            spells,
             learns,
+            casts,
             back,
             scale: 1.0,
             origin: [0.0; 2],
@@ -161,7 +195,7 @@ impl SpellsView {
     pub fn open(&mut self) {
         self.open = true;
         self.back.reset_animation();
-        for button in &mut self.learns {
+        for button in self.learns.iter_mut().chain(&mut self.casts) {
             button.reset_animation();
         }
     }
@@ -171,12 +205,29 @@ impl SpellsView {
     }
 
     /// Where each spell stands for the faction's `book`, with the capital's `buildings`
-    /// and `treasury`: "Learn" is open for those that can be learned now.
+    /// and `treasury`: "Learn" is open for those that can be learned now, "Cast" for
+    /// those that can be cast. Also which cards show: the book's own and those known
+    /// from elsewhere (only a tower adds one, while the book is closed); lay the book out
+    /// after a refresh that changes them.
     pub fn refresh(&mut self, book: &Spellbook, buildings: &Buildings, treasury: &Treasury) {
-        for ((standing, button), spell) in self.standings.iter_mut().zip(&mut self.learns).zip(BOOK)
-        {
-            *standing = book.standing(spell, buildings, treasury);
-            button.enabled = *standing == Standing::Ready;
+        self.cards.clear();
+        for (index, spell) in self.spells.iter().copied().enumerate() {
+            self.standings[index] = book.standing(spell, buildings, treasury);
+            self.castings[index] = book.casting(spell, treasury);
+            self.learns[index].enabled = self.standings[index] == Standing::Ready;
+            self.casts[index].enabled = self.castings[index] == Casting::Ready;
+            if self.standings[index] != Standing::Elsewhere {
+                self.cards.push(index);
+            }
+        }
+    }
+
+    /// The button card `index` shows: "Cast" once the spell is learned, "Learn" before.
+    fn action(&self, index: usize) -> &StoneButton {
+        if self.standings[index] == Standing::Known {
+            &self.casts[index]
+        } else {
+            &self.learns[index]
         }
     }
 
@@ -187,32 +238,32 @@ impl SpellsView {
         let [w, h] = STONE_BUTTON_SIZE;
         let rect = self.at(CENTER_X - w / 2.0, BACK_TOP, w, h);
         self.back.place(rect, &kit.button);
-        for index in 0..self.learns.len() {
-            let card = card_spot(index);
-            let rect = self.at(
-                card[0] + (CARD[0] - w) / 2.0,
-                card[1] + CARD[1] + LEARN_GAP,
-                w,
-                h,
-            );
+        for place in 0..self.cards.len() {
+            let [x, y, card_w] = card_spot(&self.levels(), place);
+            let rect = self.at(x + (card_w - w) / 2.0, y + CARD[1] + LEARN_GAP, w, h);
+            let index = self.cards[place];
             self.learns[index].place(rect, &kit.button);
+            self.casts[index].place(rect, &kit.button);
         }
     }
 
-    /// "Back" and each spell's "Learn", from the id base given to [`Self::new`].
+    /// The levels of the cards shown, in order.
+    fn levels(&self) -> Vec<u32> {
+        self.cards
+            .iter()
+            .map(|&index| self.spells[index].level)
+            .collect()
+    }
+
+    /// "Back" and each spell's "Learn" or "Cast", from the id base given to
+    /// [`Self::new`].
     pub fn hit_test(&self, x: f32, y: f32, kit: &UiKit) -> Hit {
         let back = self.back.hit_target(self.base + BACK, &kit.button);
-        // A known spell's "Learn" is not drawn, and takes no clicks.
-        let learns = self
-            .learns
-            .iter()
-            .zip(&self.standings)
-            .enumerate()
-            .filter(|(_, (_, standing))| **standing != Standing::Known)
-            .map(|(index, (button, _))| {
-                button.hit_target(self.base + FIRST_LEARN + index, &kit.button)
-            });
-        topmost_hit(std::iter::once(back).chain(learns), x, y)
+        let actions = self.cards.iter().map(|&index| {
+            self.action(index)
+                .hit_target(self.base + FIRST_ACTION + index, &kit.button)
+        });
+        topmost_hit(std::iter::once(back).chain(actions), x, y)
     }
 
     /// What a click on `id` (from [`Self::hit_test`]) asks for, if anything.
@@ -221,19 +272,29 @@ impl SpellsView {
         if local == BACK {
             return Some(SpellsEvent::Back);
         }
-        let index = local.checked_sub(FIRST_LEARN)?;
-        let spell = BOOK.get(index)?;
-        self.learns[index]
-            .enabled
-            .then_some(SpellsEvent::Learn(spell))
+        let index = local.checked_sub(FIRST_ACTION)?;
+        if !self.cards.contains(&index) {
+            return None;
+        }
+        let spell = *self.spells.get(index)?;
+        let event = if self.standings[index] == Standing::Known {
+            SpellsEvent::Cast(spell)
+        } else {
+            SpellsEvent::Learn(spell)
+        };
+        self.action(index).enabled.then_some(event)
     }
 
     pub fn animate(&mut self, hovered: Option<usize>, pressed: Option<usize>, dt: f32) {
         let back = Some(self.base + BACK);
         self.back.animate(hovered == back, pressed == back, dt);
-        for (index, button) in self.learns.iter_mut().enumerate() {
-            let id = Some(self.base + FIRST_LEARN + index);
-            button.animate(hovered == id, pressed == id, dt);
+        for index in 0..self.spells.len() {
+            let id = Some(self.base + FIRST_ACTION + index);
+            let (hover, press) = (hovered == id, pressed == id);
+            // Only the button shown lights up.
+            let known = self.standings[index] == Standing::Known;
+            self.learns[index].animate(hover && !known, press && !known, dt);
+            self.casts[index].animate(hover && known, press && known, dt);
         }
     }
 
@@ -258,9 +319,12 @@ impl SpellsView {
         let mana = self.mana;
         let mut texts = vec![language.resource(language.tr(mana.name()), treasury.mana(mana), 0)];
         texts.extend(
-            BOOK.iter()
-                .zip(&self.standings)
-                .map(|(spell, standing)| state_text(spell, *standing, language)),
+            self.spells
+                .iter()
+                .zip(self.standings.iter().zip(&self.castings))
+                .map(|(spell, (standing, casting))| {
+                    state_text(spell, mana, *standing, *casting, language)
+                }),
         );
         let labels = std::iter::once(self.mana_label).chain(self.states.iter().copied());
         for ((label, text), shown) in labels.zip(&texts).zip(&mut self.shown) {
@@ -280,9 +344,11 @@ impl SpellsView {
             widgets::push_label(frame, label, row(line), text_size(line[2]), color, true);
         }
 
-        for (index, standing) in self.standings.iter().enumerate() {
-            let [x, y] = card_spot(index);
-            let rect = self.at(x, y, CARD[0], CARD[1]);
+        let levels = self.levels();
+        for (place, &index) in self.cards.iter().enumerate() {
+            let standing = &self.standings[index];
+            let [x, y, w] = card_spot(&levels, place);
+            let rect = self.at(x, y, w, CARD[1]);
             let border = if *standing == Standing::Known {
                 KNOWN_BORDER
             } else {
@@ -298,10 +364,13 @@ impl SpellsView {
                 )
             };
             let state_color = match standing {
+                Standing::Known if self.castings[index] == Casting::TooDear => REFUSED,
                 Standing::Known => KNOWN_BORDER,
                 Standing::Ready => palette::TEXT,
                 Standing::TooDear => REFUSED,
-                Standing::Needs(_) | Standing::NextTurn => palette::TEXT_DISABLED,
+                Standing::Needs(_) | Standing::NextTurn | Standing::Elsewhere => {
+                    palette::TEXT_DISABLED
+                }
             };
             for (label, line, color) in [
                 (self.names[index], NAME_ROW, palette::HEADING),
@@ -311,9 +380,7 @@ impl SpellsView {
             ] {
                 widgets::push_label(frame, label, inner(line), text_size(line[2]), color, true);
             }
-            if *standing != Standing::Known {
-                self.learns[index].draw(frame, &kit.button, scale);
-            }
+            self.action(index).draw(frame, &kit.button, scale);
         }
         self.back.draw(frame, &kit.button, scale);
     }
@@ -323,31 +390,47 @@ impl SpellsView {
     }
 }
 
-/// The top left of spell `index`'s card (reference px): a row for each level, the cards
-/// of a row centered.
-fn card_spot(index: usize) -> [f32; 2] {
-    let level = BOOK[index].level;
-    let in_row = |other: &&&Spell| other.level == level;
-    let count = BOOK.iter().filter(in_row).count().max(1) as f32;
-    let place = BOOK[..index].iter().filter(in_row).count() as f32;
-    let [w, h] = CARD;
+/// The top left and width of the card at `place` among cards of `levels` (reference
+/// px): a row for each level, the cards of a row centered, narrower when more than
+/// [`ROW_WIDTH`] holds at full width.
+fn card_spot(levels: &[u32], place: usize) -> [f32; 3] {
+    let level = levels[place];
+    let in_row = |other: &&u32| **other == level;
+    let count = levels.iter().filter(in_row).count().max(1) as f32;
+    let before = levels[..place].iter().filter(in_row).count() as f32;
+    let w = CARD[0].min((ROW_WIDTH - (count - 1.0) * CARD_GAP[0]) / count);
     let row_width = count * w + (count - 1.0) * CARD_GAP[0];
-    let step = h + LEARN_GAP + STONE_BUTTON_SIZE[1] + CARD_GAP[1];
+    let step = CARD[1] + LEARN_GAP + STONE_BUTTON_SIZE[1] + CARD_GAP[1];
     [
-        CENTER_X - row_width / 2.0 + place * (w + CARD_GAP[0]),
+        CENTER_X - row_width / 2.0 + before * (w + CARD_GAP[0]),
         CARDS_TOP + (level - 1) as f32 * step,
+        w,
     ]
 }
 
-/// What learning a spell costs, or why it cannot be learned now.
-fn state_text(spell: &Spell, standing: Standing, language: Language) -> String {
-    let price = language.mana_amount(spell.mana, spell.learn);
+/// What learning a spell costs (in the faction's `mana`), or why it cannot be learned
+/// now; once learned, why it cannot be cast now, if it cannot.
+fn state_text(
+    spell: &Spell,
+    mana: Mana,
+    standing: Standing,
+    casting: Casting,
+    language: Language,
+) -> String {
+    let price = language.mana_amount(spell.mana_for(mana), spell.learn);
     match standing {
-        Standing::Known => language.tr(KNOWN).to_owned(),
+        Standing::Known => language
+            .tr(match casting {
+                Casting::CastThisTurn => CAST_THIS_TURN,
+                Casting::TooDear => CAST_TOO_DEAR,
+                Casting::Ready | Casting::Unknown => KNOWN,
+            })
+            .to_owned(),
         Standing::Ready => language.learning_price(&price),
         Standing::Needs(building) => language.needs_building(language.tr(building.name)),
         Standing::NextTurn => format!("{price} · {}", language.tr(NEXT_TURN)),
         Standing::TooDear => format!("{price} · {}", language.tr(TOO_DEAR)),
+        Standing::Elsewhere => language.tr(ELSEWHERE).to_owned(),
     }
 }
 
@@ -360,7 +443,17 @@ mod tests {
     #[test]
     fn every_text_is_translated() {
         for text in [
-            TITLE, HINT, LEARN_TEXT, BACK_TEXT, KNOWN, NEXT_TURN, TOO_DEAR,
+            TITLE,
+            HINT,
+            LEARN_TEXT,
+            CAST_TEXT,
+            BACK_TEXT,
+            KNOWN,
+            CAST_THIS_TURN,
+            CAST_TOO_DEAR,
+            NEXT_TURN,
+            TOO_DEAR,
+            ELSEWHERE,
         ] {
             assert_ne!(Language::Ukrainian.tr(text), text, "{text}");
         }
@@ -370,43 +463,114 @@ mod tests {
     fn a_card_tells_the_price_or_why_not() {
         let english = Language::English;
         assert_eq!(
-            state_text(&SUNLANCE, Standing::Ready, english),
+            state_text(
+                &SUNLANCE,
+                Mana::Dawn,
+                Standing::Ready,
+                Casting::Unknown,
+                english
+            ),
             "Learning costs 20 Dawn mana"
         );
-        assert_eq!(state_text(&SUNLANCE, Standing::Known, english), "Learned");
         assert_eq!(
-            state_text(&SUNLANCE, Standing::TooDear, english),
+            state_text(
+                &SUNLANCE,
+                Mana::Dawn,
+                Standing::Known,
+                Casting::Ready,
+                english
+            ),
+            "Learned"
+        );
+        assert_eq!(
+            state_text(
+                &SUNLANCE,
+                Mana::Dawn,
+                Standing::TooDear,
+                Casting::Unknown,
+                english
+            ),
             "20 Dawn mana · Not enough mana"
         );
         assert_eq!(
-            state_text(&RADIANT_JUDGEMENT, Standing::Needs(&MAGE_TOWER), english),
+            state_text(
+                &RADIANT_JUDGEMENT,
+                Mana::Dawn,
+                Standing::Needs(&MAGE_TOWER),
+                Casting::Unknown,
+                english
+            ),
             "Needs the Mage Tower first"
         );
         let ukrainian = Language::Ukrainian;
         assert_eq!(
-            state_text(&SUNLANCE, Standing::NextTurn, ukrainian),
+            state_text(
+                &SUNLANCE,
+                Mana::Dawn,
+                Standing::NextTurn,
+                Casting::Unknown,
+                ukrainian
+            ),
             "20 мани Світанку · Одне заклинання за хід"
         );
         assert_eq!(
-            state_text(&SUNLANCE, Standing::Ready, ukrainian),
+            state_text(
+                &SUNLANCE,
+                Mana::Dawn,
+                Standing::Ready,
+                Casting::Unknown,
+                ukrainian
+            ),
             "Вивчення: 20 мани Світанку"
+        );
+        assert_eq!(
+            state_text(
+                &SUNLANCE,
+                Mana::Dawn,
+                Standing::Known,
+                Casting::CastThisTurn,
+                ukrainian
+            ),
+            "Вивчено · уже чаровано цього ходу"
+        );
+        assert_eq!(
+            state_text(
+                &SUNLANCE,
+                Mana::Dawn,
+                Standing::Known,
+                Casting::TooDear,
+                english
+            ),
+            "Learned · not enough mana"
         );
     }
 
     #[test]
     fn the_cards_of_a_level_share_a_row_and_fit_the_screen() {
-        let mut rows = Vec::new();
-        for (index, spell) in BOOK.iter().enumerate() {
-            let [x, y] = card_spot(index);
-            assert!(x >= 0.0 && x + CARD[0] <= 1920.0, "card {index} across");
-            let learn_bottom = y + CARD[1] + LEARN_GAP + STONE_BUTTON_SIZE[1];
-            assert!(learn_bottom < BACK_TOP, "card {index} above Back");
-            rows.push((spell.level, y));
-        }
-        for (level, y) in &rows {
-            for (other, other_y) in &rows {
-                assert_eq!(level == other, y == other_y);
+        // The book alone, and with every spell from elsewhere known.
+        let book: Vec<u32> = BOOK.iter().map(|spell| spell.level).collect();
+        let all: Vec<u32> = every_spell().map(|spell| spell.level).collect();
+        for levels in [book, all] {
+            let mut rows = Vec::new();
+            for place in 0..levels.len() {
+                let [x, y, w] = card_spot(&levels, place);
+                assert!(x >= 0.0 && x + w <= 1920.0, "card {place} across");
+                assert!(w >= STONE_BUTTON_SIZE[0], "card {place} holds its button");
+                if place > 0 && levels[place - 1] == levels[place] {
+                    let [before, _, _] = card_spot(&levels, place - 1);
+                    assert!(before + w < x, "card {place} clear of the one before");
+                }
+                let learn_bottom = y + CARD[1] + LEARN_GAP + STONE_BUTTON_SIZE[1];
+                assert!(learn_bottom < BACK_TOP, "card {place} above Back");
+                rows.push((levels[place], y));
+            }
+            for (level, y) in &rows {
+                for (other, other_y) in &rows {
+                    assert_eq!(level == other, y == other_y);
+                }
             }
         }
+        // The book alone keeps its full width.
+        assert_eq!(card_spot(&[1, 1, 1, 2, 2], 0)[2], CARD[0]);
     }
 }

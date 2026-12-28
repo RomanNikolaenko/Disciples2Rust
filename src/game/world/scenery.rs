@@ -2,24 +2,20 @@
 //! they stand on, and the frame around the tile under the pointer.
 //!
 //! What stands where is data, in the map's `scenery.toml` (see [`SceneryConfig`]):
-//! - **kinds**: a model each, with its size, contact shadow, and whether it is drawn as
-//!   a baked sprite (trees: thousands of them would otherwise cost millions of triangles
-//!   a frame), always drawn however far the camera zooms out (buildings), or turned to
-//!   face a road beside it. A kind may instead come as sprites baked beforehand
-//!   ([`BakedSprites`], made by the game's `--bake-sprites` tool): models too heavy to
-//!   ship or to load are drawn exactly as if baked when the map loads. Such a kind can
-//!   have a look for each land (`by_land`): every prop shows the look of the land it
-//!   stands in, so the lands' trees differ as their ground does, on the same spots, and
-//!   change with it when the land is converted;
+//! - **kinds**: a 3D model each, with its size, how deep it sits in the ground, its contact
+//!   shadow, and whether it is always
+//!   drawn however far the camera zooms out (buildings), or turned to face a road beside
+//!   it; it may have a simpler model for when the camera is far;
 //! - **rules**: on which terrain a kind stands, how often, how many per tile, how big,
 //!   and whether in patches (a share of the terrain in noise-shaped patches: forests
 //!   with clearings); a hash of each tile's position decides the rest, so a map always
-//!   looks the same;
-//! - **ground**: optional photographed surfaces (grass, soil, sand…) for the ground, each
-//!   on its terrains in patches of a given share and size, lit by the sun, and the lands
+//!   looks the same. A rule may name the land its props grow on: they and their shadows
+//!   come and go with it as tiles change hands;
+//! - **ground**: optional surfaces (grass, snow, crust, mud…) with real depth for the ground,
+//!   each on its terrains in patches of a given share and size, lit by the sun, and the lands
 //!   sharing out the map (see [`LandMap`]), each with surfaces of its own. Converting
-//!   tiles to another land ([`Scenery::convert_land`]) repaints the ground around them
-//!   and changes the props' looks there, the change spreading out from its middle;
+//!   tiles to another land ([`Scenery::convert_land`]) repaints the ground around
+//!   them, the change spreading out from its middle;
 //! - **heights**: optional relief, hills raised from a landscape height map (see
 //!   [`Relief`]); the ground, the props and the figures stand on it;
 //! - **figures**: animated figures (see `super::figure`) standing on given tiles.
@@ -29,14 +25,14 @@
 //! Scale: model meters become tiles at [`METERS_PER_TILE`], and every kind has a size of
 //! its own on top (maps show buildings and crags larger than life).
 //!
-//! The ground is a flat grid over the map: its photographed surfaces where the map has
+//! The ground is a grid over the map: its surfaces where the map has
 //! them, otherwise its painted terrain shown unlit (its light is painted in), either way
 //! with soft contact shadows baked under the props, away from the sun. All of it is drawn
 //! instanced by the 3D layer; copies off screen are skipped each frame, and as
 //! the camera zooms out the ordinary props thin out (always the same ones, so nothing
 //! flickers).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use glam::{Mat4, Vec2, Vec3, Vec4Swizzles as _};
@@ -51,17 +47,17 @@ use crate::engine::model::{
     Joint, MeshPart, ModelTexture, NodeTransform, SkeletonNode, SkinnedModel, SkinnedVertex,
 };
 use crate::engine::render::scene_renderer::{
-    AtlasCell, GroundDetail, GroundLayer, GroundRing, GroundSquare, MAX_GROUND_LAYERS, ModelId,
-    PropInstance, SceneFrame, SceneLight, SceneRenderer, SceneView,
+    GroundDetail, GroundLayer, GroundRing, GroundSquare, MAX_GROUND_LAYERS, ModelId, PropInstance,
+    SceneCamera, SceneFrame, SceneRenderer, SceneView,
 };
-use crate::engine::scene::iso_camera::{IsoCamera, PITCH, START_YAW};
+use crate::engine::scene::iso_camera::IsoCamera;
 
 /// Model meters per map tile.
 pub(crate) const METERS_PER_TILE: f32 = 6.0;
 /// World units over which the map fades to black at its edges.
 const EDGE_FADE: f32 = 3.0;
 /// Most props one rule stands on a tile.
-const MAX_PER_TILE: usize = 8;
+const MAX_PER_TILE: usize = 25;
 /// Props stand at least this far (tiles) inside the map: nearer, where the map fades to
 /// black, they would loom over the dark around it.
 const PROP_EDGE_MARGIN: f32 = 1.0;
@@ -73,23 +69,22 @@ const SPREAD_SPEED: f32 = 6.0;
 const SPREAD_BAND: f32 = 1.5;
 /// Ambient light of the map: low, for a darker, more dramatic look.
 const AMBIENT: f32 = 0.3;
-/// Turns each sprite kind is baked at (copies take the nearest), the sprite atlas's
-/// side in texels and cells per row, its texture key, and how far sprites stand out
-/// towards the camera (world units) so the ground does not clip their base.
-const SPRITE_TURNS: usize = 6;
-const ATLAS_SIZE: u32 = 2048;
-const ATLAS_COLUMNS: u32 = 10;
-const SPRITE_ATLAS_KEY: &str = "scenery sprites";
-const SPRITE_LIFT: f32 = 0.3;
 /// Zoom (screen pixels per world unit) from which every prop is drawn, and the share
 /// still drawn at [`THIN_ZOOM_FAR`] and below.
 const FULL_ZOOM: f32 = 38.0;
 const THIN_ZOOM_FAR: f32 = 22.0;
 const THIN_SHARE: f32 = 0.4;
-/// The hovered tile's frame: width (tiles), height above the ground, color (linear).
+/// The share of its own land a plant needs in the ground under it.
+const GROWING_SHARE: f32 = 0.6;
+/// The hovered tile's frame: width (tiles), height above the ground.
 const OUTLINE_WIDTH: f32 = 0.05;
 const OUTLINE_LIFT: f32 = 0.03;
-const OUTLINE_COLOR: [f32; 3] = [0.85, 0.6, 0.25];
+/// The picture of the whole map (see [`Scenery::picture`]): texels a side of each tile
+/// (they divide [`WEIGHT_TEXELS`]), how bright its colors are, and where its light comes
+/// from (the map's north-west), so that the relief shows.
+const PICTURE_TEXELS: usize = 4;
+const PICTURE_LIGHT: f32 = 2.2;
+const PICTURE_SUN: Vec3 = Vec3::new(-0.55, 0.75, -0.35);
 const SCENERY_VERSION: u32 = 1;
 /// The wind (for kinds that sway; its gusts and puffs drift across the map in
 /// shaders/props.wgsl): the unit world (x, z) direction it blows towards (+x: from the
@@ -131,6 +126,32 @@ struct SceneryFile {
     treasures: Vec<TreasureFile>,
     #[serde(default)]
     bags: Vec<BagFile>,
+    #[serde(default)]
+    merchants: Vec<MerchantFile>,
+    #[serde(default)]
+    towers: Vec<TowerFile>,
+    #[serde(default)]
+    camps: Vec<CampFile>,
+    #[serde(default)]
+    training_camps: Vec<TrainingCampFile>,
+    #[serde(default)]
+    markets: Vec<MarketFile>,
+    #[serde(default)]
+    ruins: Vec<RuinFile>,
+}
+
+/// Ruins: their tile, the gold and the items inside (by name, see `super::items`) and
+/// the squad guarding them, places as in a squad.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuinFile {
+    at: [usize; 2],
+    #[serde(default)]
+    gold: u32,
+    #[serde(default)]
+    items: Vec<String>,
+    #[serde(default)]
+    guard: Vec<UnitFile>,
 }
 
 /// A city: its tile, its level and the garrison that guards it at the start.
@@ -166,6 +187,75 @@ struct TreasureFile {
     gold: u32,
     #[serde(default)]
     mana: BTreeMap<String, u32>,
+}
+
+/// A merchant: its tile and the wares it sells, by name (see `super::items`), one of
+/// each listed.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MerchantFile {
+    at: [usize; 2],
+    #[serde(default)]
+    wares: Vec<String>,
+}
+
+/// A mercenary camp: its tile and its mercenaries.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CampFile {
+    at: [usize; 2],
+    #[serde(default)]
+    mercenaries: Vec<MercenaryFile>,
+}
+
+/// A training camp: its tile.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrainingCampFile {
+    at: [usize; 2],
+}
+
+/// A resource market: its tile and what it does with each kind of mana it trades.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarketFile {
+    at: [usize; 2],
+    #[serde(default)]
+    mana: Vec<RateFile>,
+}
+
+/// What a market does with a kind of mana (`dawn`, `ash`): the gold the player pays for
+/// a unit (`buy`, none sold when 0 or not given), the gold the player gets for a unit
+/// (`sell`, none bought when 0 or not given) and the mana it has each week (`stock`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RateFile {
+    kind: String,
+    #[serde(default)]
+    buy: u32,
+    #[serde(default)]
+    sell: u32,
+    #[serde(default)]
+    stock: u32,
+}
+
+/// A camp's mercenary: its kind by name (see `super::figure::kind_named`) and the
+/// level it comes at (the first if not given).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MercenaryFile {
+    kind: String,
+    #[serde(default = "first_level")]
+    level: u32,
+}
+
+/// A wizard's tower: its tile and the spells it sells, by name (see `super::spells`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TowerFile {
+    at: [usize; 2],
+    #[serde(default)]
+    spells: Vec<String>,
 }
 
 /// A bag of goods: its tile and the items in it, by name (see `super::items`).
@@ -209,9 +299,13 @@ struct FigureFile {
     kind: String,
     /// Its tile.
     at: [usize; 2],
-    /// The player commands it (others are enemies).
+    /// The player commands it (others are the rival's, or neutrals).
     #[serde(default)]
     player: bool,
+    /// Nobody's: it guards its tile and never leaves it (others not the player's are the
+    /// rival's, see `super::ai`).
+    #[serde(default)]
+    neutral: bool,
     /// Where it stands in its squad, e.g. "front middle" (see `super::squad::Cell`);
     /// the front line's middle when not given.
     #[serde(default)]
@@ -240,6 +334,8 @@ pub struct FigurePlacement {
     pub kind: String,
     pub tile: (usize, usize),
     pub player: bool,
+    /// A neutral guard (never the player's).
+    pub neutral: bool,
     /// Where it stands in its squad; `None`: the front line's middle.
     pub cell: Option<String>,
     pub squad: Vec<UnitPlacement>,
@@ -261,6 +357,65 @@ pub struct SitePlacement {
 pub struct TreasurePlacement {
     pub tile: (usize, usize),
     pub hoard: HoardPlacement,
+}
+
+/// A merchant the map places: its tile and its wares' names, as the map gives them (see
+/// `super::merchants`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MerchantPlacement {
+    pub tile: (usize, usize),
+    pub wares: Vec<String>,
+}
+
+/// A wizard's tower the map places: its tile and its spells' names, as the map gives
+/// them (see `super::towers`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TowerPlacement {
+    pub tile: (usize, usize),
+    pub spells: Vec<String>,
+}
+
+/// A mercenary camp the map places: its tile and its mercenaries, as the map gives
+/// them (see `super::camps`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CampPlacement {
+    pub tile: (usize, usize),
+    pub mercenaries: Vec<MercenaryPlacement>,
+}
+
+/// A resource market the map places: its tile and its rates, as the map gives them
+/// (see `super::markets`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketPlacement {
+    pub tile: (usize, usize),
+    pub rates: Vec<RatePlacement>,
+}
+
+/// Ruins the map places: their tile, the gold and the items' names inside and the units
+/// guarding them, as the map gives them (see `super::ruins`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuinPlacement {
+    pub tile: (usize, usize),
+    pub gold: u32,
+    pub items: Vec<String>,
+    pub guard: Vec<UnitPlacement>,
+}
+
+/// A market's rate for a kind of mana as the map names it: the kind's key, the gold a
+/// unit costs and brings, and the weekly stock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatePlacement {
+    pub kind: String,
+    pub buy: u32,
+    pub sell: u32,
+    pub stock: u32,
+}
+
+/// A camp's mercenary as the map names it: its kind and level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MercenaryPlacement {
+    pub kind: String,
+    pub level: u32,
 }
 
 /// What a treasure or a bag of goods holds, as the map names it.
@@ -308,6 +463,10 @@ struct GroundFile {
     /// Scales the slopes of the surfaces' normal maps.
     #[serde(default = "one")]
     relief: f32,
+    /// Two textures that sharpen the layers from close by (see their `blades` and
+    /// `grain`): blades of grass, and the grain of soil and stone.
+    #[serde(default)]
+    fine: Option<[String; 2]>,
     /// Points (tiles) the map is shared out among: each place belongs to the nearest
     /// one's land, the borders wandering a little. Layers naming a land lie in it only.
     #[serde(default)]
@@ -390,46 +549,68 @@ struct GroundLayerFile {
     /// Multiplies the color (linear), to match surfaces photographed apart.
     #[serde(default = "white")]
     tint: [f32; 3],
-    /// Light given off by its lowest places, its cracks (linear color, may exceed 1):
-    /// lava. Unlit by the sun.
+    /// Tiles from its lowest place to its highest (as `examples/make_land_surfaces.rs`
+    /// prints it); 0: flat as a picture.
     #[serde(default)]
-    glow: [f32; 3],
-    /// 0..1: up to which height the cracks glow (more: wider veins).
-    #[serde(default = "default_glow_depth")]
-    glow_depth: f32,
+    depth: f32,
+    /// 0..1: how far its tiling may turn it about; less for surfaces with a direction.
+    #[serde(default = "one")]
+    turn: f32,
+    /// How strongly it shines where its color texture's alpha says so (lava); 0: not.
+    #[serde(default)]
+    glow: f32,
+    /// 0..1: how much snow the wind blows over it, and how much mist lies on it.
+    #[serde(default)]
+    drift: f32,
+    #[serde(default)]
+    mist: f32,
+    /// Tiles one repeat of the fine blades covers on its grass (0: none), and how strongly
+    /// (0..1) the fine grain shows on the rest of it.
+    #[serde(default)]
+    blades: f32,
+    #[serde(default)]
+    grain: f32,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KindFile {
     name: String,
-    /// FBX, relative to the assets directory; or else
+    /// An FBX model, relative to the assets directory.
+    model: String,
+    /// Simpler ones drawn in its place as the camera draws back.
     #[serde(default)]
-    model: Option<String>,
-    /// sprites baked beforehand: their description (see [`BakedSprites`]), relative to
-    /// the assets directory.
-    #[serde(default)]
-    baked: Option<String>,
-    /// Baked sprites for each land, in the order of `[ground] lands` (with `baked`
-    /// only): a prop shows the look of the land it stands in; lands past the list, and
-    /// maps without lands, show `baked`.
-    #[serde(default)]
-    by_land: Vec<String>,
+    far: Vec<FarFile>,
     #[serde(default = "one")]
     size: f32,
+    /// How much of its foot the ground hides, model units: a tuft whose outer blades begin
+    /// above its lowest one would seem to float otherwise.
+    #[serde(default)]
+    sink: f32,
     /// Contact shadow radius at size 1, tiles.
     #[serde(default)]
     shadow: f32,
-    #[serde(default)]
-    sprite: bool,
     #[serde(default)]
     always_drawn: bool,
     #[serde(default)]
     faces_road: bool,
     /// How far the wind bends it: the share of its height its top moves at full gust
-    /// (0: still). 3D models only.
+    /// (0: still).
     #[serde(default)]
     sway: f32,
+    /// Whether it bends like grass, each blade from its own root; a bush, without it,
+    /// sways as one crown.
+    #[serde(default)]
+    blades: bool,
+}
+
+/// A simpler model of a kind.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FarFile {
+    model: String,
+    /// Drawn while the zoom (screen pixels per tile) is below this.
+    below: f32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -437,12 +618,19 @@ struct KindFile {
 struct RuleFile {
     /// A terrain name: "plains", "forest", "hills", "mountains", …
     terrain: String,
+    /// The land (1: the first) its props grow on: they come and go as tiles change hands
+    /// (none: every land), their contact shadows with them.
+    land: Option<usize>,
     /// Kind names, one picked per prop.
     kinds: Vec<String>,
     /// 0..1: the share of the terrain's tiles that get props.
     chance: f32,
     #[serde(default = "one_count")]
     per_tile: usize,
+    /// Whether they cover the tile evenly, like a lawn, in rows and columns shaken by
+    /// `spread` (`per_tile` then rounds to a square number: 4, 9, 16, 25).
+    #[serde(default)]
+    even: bool,
     /// How far from the tile's middle a prop may stand (tiles).
     #[serde(default = "default_spread")]
     spread: f32,
@@ -455,6 +643,10 @@ struct RuleFile {
     /// Brightness range.
     #[serde(default = "one_range")]
     tint: [f32; 2],
+    /// Multiplies the models' colors (linear red, green, blue), to match the ground they
+    /// grow on.
+    #[serde(default = "white")]
+    color: [f32; 3],
     /// 0..1: the share of the terrain's area it covers, in patches (1: everywhere):
     /// within them `chance` holds, outside nothing stands.
     #[serde(default = "one")]
@@ -475,9 +667,6 @@ fn default_edge() -> f32 {
 }
 fn default_border() -> f32 {
     1.5
-}
-fn default_glow_depth() -> f32 {
-    0.35
 }
 fn default_floor() -> f32 {
     0.15
@@ -504,41 +693,40 @@ fn one_range() -> [f32; 2] {
     [1.0, 1.0]
 }
 
-/// Where a kind's looks come from.
-#[derive(Debug, Clone, PartialEq)]
-enum KindSource {
-    /// An FBX model (relative to the assets directory).
-    Model(String),
-    /// Sprites baked beforehand: their description (see [`BakedSprites`]).
-    Baked(String),
-}
-
 /// A kind of prop: its model and how it stands and is drawn.
 #[derive(Debug, Clone, PartialEq)]
 struct PropKind {
-    source: KindSource,
-    /// Baked sprites per land (see [`KindFile::by_land`]).
-    looks: Vec<String>,
+    /// Its FBX model, relative to the assets directory.
+    model: String,
+    /// See [`KindFile::far`]: its simpler models, each with the zoom below which it is
+    /// drawn, the farthest first.
+    far: Vec<(String, f32)>,
     size: f32,
+    /// See [`KindFile::sink`].
+    sink: f32,
     shadow: f32,
-    sprite: bool,
     always_drawn: bool,
     faces_road: bool,
-    /// See [`KindFile::sway`].
+    /// See [`KindFile::sway`] and [`KindFile::blades`].
     sway: f32,
+    blades: bool,
 }
 
 /// A placement rule (see [`RuleFile`]), with names resolved.
 #[derive(Debug, Clone, PartialEq)]
 struct Rule {
     terrain: Terrain,
+    /// 0-based (see [`RuleFile::land`]).
+    land: Option<usize>,
     kinds: Vec<usize>,
     chance: f32,
     per_tile: usize,
+    even: bool,
     spread: f32,
     size: [f32; 2],
     stretch: [f32; 2],
     tint: [f32; 2],
+    color: [f32; 3],
     cover: f32,
     patch: f32,
     edge: f32,
@@ -560,8 +748,13 @@ struct GroundLayerConfig {
     land: Option<usize>,
     saturation: f32,
     tint: [f32; 3],
-    glow: [f32; 3],
-    glow_depth: f32,
+    depth: f32,
+    turn: f32,
+    glow: f32,
+    drift: f32,
+    mist: f32,
+    blades: f32,
+    grain: f32,
 }
 
 /// The ground's surfaces (see [`GroundFile`]); at least one.
@@ -569,6 +762,7 @@ struct GroundLayerConfig {
 struct GroundConfig {
     brightness: f32,
     relief: f32,
+    fine: Option<[String; 2]>,
     lands: Vec<Vec2>,
     border: f32,
     layers: Vec<GroundLayerConfig>,
@@ -598,6 +792,13 @@ pub struct SceneryConfig {
     cities: Vec<CityPlacement>,
     /// Its treasures, then its bags of goods.
     treasures: Vec<TreasurePlacement>,
+    merchants: Vec<MerchantPlacement>,
+    towers: Vec<TowerPlacement>,
+    camps: Vec<CampPlacement>,
+    /// The tiles of its training camps.
+    training_camps: Vec<(usize, usize)>,
+    markets: Vec<MarketPlacement>,
+    ruins: Vec<RuinPlacement>,
 }
 
 impl SceneryConfig {
@@ -624,6 +825,36 @@ impl SceneryConfig {
     /// The treasures the map places, then its bags of goods, each in the file's order.
     pub fn treasures(&self) -> &[TreasurePlacement] {
         &self.treasures
+    }
+
+    /// The merchants the map places, in the file's order.
+    pub fn merchants(&self) -> &[MerchantPlacement] {
+        &self.merchants
+    }
+
+    /// The wizard's towers the map places, in the file's order.
+    pub fn towers(&self) -> &[TowerPlacement] {
+        &self.towers
+    }
+
+    /// The mercenary camps the map places, in the file's order.
+    pub fn camps(&self) -> &[CampPlacement] {
+        &self.camps
+    }
+
+    /// The tiles of the training camps the map places, in the file's order.
+    pub fn training_camps(&self) -> &[(usize, usize)] {
+        &self.training_camps
+    }
+
+    /// The resource markets the map places, in the file's order.
+    pub fn markets(&self) -> &[MarketPlacement] {
+        &self.markets
+    }
+
+    /// The ruins the map places, in the file's order.
+    pub fn ruins(&self) -> &[RuinPlacement] {
+        &self.ruins
     }
 
     /// The map points the props placed by hand stand on (figures walk round them).
@@ -655,53 +886,42 @@ impl SceneryConfig {
         let kinds: Vec<PropKind> = file
             .kinds
             .iter()
-            .map(|kind| {
-                let source = match (&kind.model, &kind.baked) {
-                    (Some(model), None) => KindSource::Model(model.clone()),
-                    (None, Some(baked)) => KindSource::Baked(baked.clone()),
-                    _ => {
-                        return Err(format!(
-                            "kind {:?} needs a model or baked sprites, not both",
-                            kind.name
-                        ));
-                    }
-                };
-                if !kind.by_land.is_empty() && !matches!(source, KindSource::Baked(_)) {
-                    return Err(format!(
-                        "kind {:?}: looks by land need baked sprites",
-                        kind.name
-                    ));
-                }
-                // Baked sprites are sprites.
-                let sprite = kind.sprite || matches!(source, KindSource::Baked(_));
-                if kind.sway > 0.0 && sprite {
-                    return Err(format!(
-                        "kind {:?}: only 3D models sway in the wind, not sprites",
-                        kind.name
-                    ));
-                }
-                Ok(PropKind {
-                    sprite,
-                    source,
-                    looks: kind.by_land.clone(),
-                    size: kind.size.max(0.0),
-                    shadow: kind.shadow.max(0.0),
-                    always_drawn: kind.always_drawn,
-                    faces_road: kind.faces_road,
-                    sway: if kind.sway.is_finite() {
-                        kind.sway.clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    },
-                })
+            .map(|kind| PropKind {
+                model: kind.model.clone(),
+                far: {
+                    let mut far: Vec<(String, f32)> = (kind.far.iter())
+                        .map(|far| (far.model.clone(), far.below.max(0.0)))
+                        .collect();
+                    far.sort_by(|a, b| a.1.total_cmp(&b.1));
+                    far
+                },
+                size: kind.size.max(0.0),
+                sink: if kind.sink.is_finite() {
+                    kind.sink.max(0.0)
+                } else {
+                    0.0
+                },
+                shadow: kind.shadow.max(0.0),
+                always_drawn: kind.always_drawn,
+                faces_road: kind.faces_road,
+                sway: if kind.sway.is_finite() {
+                    kind.sway.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+                blades: kind.blades,
             })
-            .collect::<Result<Vec<PropKind>, String>>()?;
+            .collect();
         let kind_named = |name: &str| {
             file.kinds
                 .iter()
                 .position(|kind| kind.name == name)
                 .ok_or_else(|| format!("unknown kind {name:?}"))
         };
+        let lands = file
+            .ground
+            .as_ref()
+            .map_or(0, |ground| ground.lands.len().max(1));
         let rules = file
             .rules
             .iter()
@@ -715,15 +935,24 @@ impl SceneryConfig {
                 if kind_indices.is_empty() {
                     return Err(format!("a rule for {:?} names no kinds", rule.terrain));
                 }
+                if let Some(land) = rule.land.filter(|land| !(1..=lands).contains(land)) {
+                    return Err(format!(
+                        "a rule for {:?} names land {land} of {lands}",
+                        rule.terrain
+                    ));
+                }
                 Ok(Rule {
                     terrain,
+                    land: rule.land.map(|land| land - 1),
                     kinds: kind_indices,
                     chance: rule.chance.clamp(0.0, 1.0),
                     per_tile: rule.per_tile.clamp(1, MAX_PER_TILE),
+                    even: rule.even,
                     spread: rule.spread.clamp(0.0, 0.5),
                     size: rule.size,
                     stretch: rule.stretch,
                     tint: rule.tint,
+                    color: rule.color.map(|c| c.max(0.0)),
                     cover: rule.cover.clamp(0.0, 1.0),
                     patch: rule.patch.max(0.25),
                     edge: rule.edge.clamp(0.0, 1.0),
@@ -748,6 +977,7 @@ impl SceneryConfig {
                     turn: prop.turn.to_radians(),
                     scale: Vec2::splat(prop.size.max(0.0)),
                     tint: [1.0; 3],
+                    land: None,
                 })
             })
             .collect::<Result<Vec<Placement>, String>>()?;
@@ -786,8 +1016,13 @@ impl SceneryConfig {
                             land,
                             saturation: layer.saturation.max(0.0),
                             tint: layer.tint.map(|c| c.max(0.0)),
-                            glow: layer.glow.map(|c| c.max(0.0)),
-                            glow_depth: layer.glow_depth.clamp(0.01, 1.0),
+                            depth: layer.depth.max(0.0),
+                            turn: layer.turn.clamp(0.0, 1.0),
+                            glow: layer.glow.max(0.0),
+                            drift: layer.drift.clamp(0.0, 1.0),
+                            mist: layer.mist.clamp(0.0, 1.0),
+                            blades: layer.blades.max(0.0),
+                            grain: layer.grain.clamp(0.0, 1.0),
                             terrains: layer
                                 .terrain
                                 .iter()
@@ -805,6 +1040,7 @@ impl SceneryConfig {
                 Some(GroundConfig {
                     brightness: ground.brightness.max(0.0),
                     relief: ground.relief.max(0.0),
+                    fine: ground.fine,
                     lands: ground.lands.iter().map(|&at| Vec2::from(at)).collect(),
                     border: ground.border.max(0.05),
                     layers,
@@ -859,6 +1095,7 @@ impl SceneryConfig {
                 kind: figure.kind.clone(),
                 tile: (figure.at[0], figure.at[1]),
                 player: figure.player,
+                neutral: figure.neutral && !figure.player,
                 cell: figure.cell.clone(),
                 squad: units(&figure.squad),
                 items: figure.items.clone(),
@@ -897,6 +1134,69 @@ impl SceneryConfig {
             hoard: HoardPlacement::Goods(bag.items.clone()),
         });
         let treasures = riches.chain(goods).collect();
+        let merchants = file
+            .merchants
+            .iter()
+            .map(|merchant| MerchantPlacement {
+                tile: (merchant.at[0], merchant.at[1]),
+                wares: merchant.wares.clone(),
+            })
+            .collect();
+        let towers = file
+            .towers
+            .iter()
+            .map(|tower| TowerPlacement {
+                tile: (tower.at[0], tower.at[1]),
+                spells: tower.spells.clone(),
+            })
+            .collect();
+        let camps = file
+            .camps
+            .iter()
+            .map(|camp| CampPlacement {
+                tile: (camp.at[0], camp.at[1]),
+                mercenaries: camp
+                    .mercenaries
+                    .iter()
+                    .map(|mercenary| MercenaryPlacement {
+                        kind: mercenary.kind.clone(),
+                        level: mercenary.level,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let training_camps = file
+            .training_camps
+            .iter()
+            .map(|camp| (camp.at[0], camp.at[1]))
+            .collect();
+        let markets = file
+            .markets
+            .iter()
+            .map(|market| MarketPlacement {
+                tile: (market.at[0], market.at[1]),
+                rates: market
+                    .mana
+                    .iter()
+                    .map(|rate| RatePlacement {
+                        kind: rate.kind.clone(),
+                        buy: rate.buy,
+                        sell: rate.sell,
+                        stock: rate.stock,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let ruins = file
+            .ruins
+            .iter()
+            .map(|ruin| RuinPlacement {
+                tile: (ruin.at[0], ruin.at[1]),
+                gold: ruin.gold,
+                items: ruin.items.clone(),
+                guard: units(&ruin.guard),
+            })
+            .collect();
         Ok(Self {
             kinds,
             rules,
@@ -908,6 +1208,12 @@ impl SceneryConfig {
             sites,
             cities,
             treasures,
+            merchants,
+            towers,
+            camps,
+            training_camps,
+            markets,
+            ruins,
         })
     }
 }
@@ -972,6 +1278,8 @@ struct Placement {
     scale: Vec2,
     /// Color multiplier.
     tint: [f32; 3],
+    /// The land it grows on (see [`RuleFile::land`]); `None`: any.
+    land: Option<usize>,
 }
 
 impl Placement {
@@ -982,20 +1290,98 @@ impl Placement {
     }
 
     fn world_from_model(&self, kinds: &[PropKind], relief: &Relief) -> Mat4 {
-        let size = kinds[self.kind].size / METERS_PER_TILE;
+        let kind = &kinds[self.kind];
+        let size = kind.size / METERS_PER_TILE;
         Mat4::from_translation(self.base(relief))
             * Mat4::from_rotation_y(self.turn)
             * Mat4::from_scale(Vec3::new(self.scale.x, self.scale.y, self.scale.x) * size)
+            * Mat4::from_translation(Vec3::NEG_Y * kind.sink)
     }
 
-    /// The instance tint: its color, and how unlit (0 lit, 1 as baked).
-    fn tint4(&self, unlit: f32) -> [f32; 4] {
-        [self.tint[0], self.tint[1], self.tint[2], unlit]
+    /// The contact shadow it casts while it stands.
+    fn shadow(&self, kinds: &[PropKind]) -> Shadow {
+        let kind = &kinds[self.kind];
+        Shadow {
+            at: self.position,
+            radius: kind.shadow * kind.size * self.scale.x,
+        }
+    }
+}
+
+/// A soft contact shadow on the ground.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Shadow {
+    /// The map point of what casts it.
+    at: Vec2,
+    /// Tiles; 0: none.
+    radius: f32,
+}
+
+impl Shadow {
+    /// The disc it darkens, shifted away from the sun: its middle and radius in the
+    /// texels of an image with `texels` of them a tile.
+    fn disc(&self, texels: f32) -> (Vec2, f32) {
+        let away = -Vec2::new(sun().x, sun().z).normalize_or_zero();
+        (
+            (self.at + away * self.radius * 0.45) * texels,
+            self.radius * texels,
+        )
     }
 
-    /// Contact shadow radius, tiles.
-    fn shadow(&self, kinds: &[PropKind]) -> f32 {
-        kinds[self.kind].shadow * kinds[self.kind].size * self.scale.x
+    /// The texels of a `width` x `height` image it may darken.
+    fn area(&self, texels: f32, width: usize, height: usize) -> TileRect {
+        let (center, reach) = self.disc(texels);
+        let clamp = |value: f32, most: usize| value.clamp(0.0, most as f32) as usize;
+        TileRect {
+            x0: clamp((center.x - reach).floor(), width),
+            y0: clamp((center.y - reach).floor(), height),
+            x1: clamp((center.x + reach).ceil(), width),
+            y1: clamp((center.y + reach).ceil(), height),
+        }
+    }
+}
+
+/// The contact shadows on the ground's surfaces: a white image over the whole map,
+/// darkened under every prop that stands.
+struct Shade {
+    image: RgbaImage,
+    /// Texels per tile.
+    texels: f32,
+    /// What changed since the last upload.
+    stale: Option<TileRect>,
+}
+
+impl Shade {
+    fn new(width: u32, height: u32, map_size: Vec2, shadows: &[Shadow]) -> Self {
+        let mut image = RgbaImage::solid(width, height, [255; 4]);
+        let texels = width as f32 / map_size.x.max(1.0);
+        bake_shadows(&mut image, texels, shadows);
+        Self {
+            image,
+            texels,
+            stale: None,
+        }
+    }
+
+    /// Bakes the texels of `changed` anew from `shadows`, all that lie on the map now.
+    fn refresh(&mut self, changed: TileRect, shadows: impl Iterator<Item = Shadow>) {
+        let (width, height) = (self.image.width as usize, self.image.height as usize);
+        let area = TileRect {
+            x0: changed.x0.min(width),
+            y0: changed.y0.min(height),
+            x1: changed.x1.min(width),
+            y1: changed.y1.min(height),
+        };
+        if area.x0 >= area.x1 || area.y0 >= area.y1 {
+            return;
+        }
+        for y in area.y0..area.y1 {
+            self.image.pixels[(y * width + area.x0) * 4..(y * width + area.x1) * 4].fill(255);
+        }
+        for shadow in shadows {
+            bake_shadow(&mut self.image, self.texels, shadow, area);
+        }
+        self.stale = Some(self.stale.map_or(area, |stale| stale.union(area)));
     }
 }
 
@@ -1004,89 +1390,55 @@ impl Placement {
 struct Prop {
     position: Vec3,
     instance: PropInstance,
+    /// The ball around all of it: its middle, and its radius in tiles.
+    middle: Vec3,
+    extent: f32,
     /// 0 for props always drawn; otherwise drawn while the zoom's share is above it.
     rank: f32,
+    /// The land it grows on (see [`RuleFile::land`]); `None`: any.
+    land: Option<usize>,
+    /// What it casts while it stands.
+    shadow: Shadow,
+    /// Whether it stands now, and whether it will once a change of land has reached it.
+    stands: bool,
+    will_stand: bool,
 }
 
-/// Copies of one drawable: a 3D model, or one baked view of one (a sprite).
+impl Prop {
+    /// The map point it stands on.
+    fn ground_point(&self) -> Vec2 {
+        Vec2::new(self.position.x, self.position.z)
+    }
+}
+
+/// Copies of one kind.
 struct Batch {
     model: ModelId,
+    /// See [`PropKind::far`].
+    far: Vec<(ModelId, f32)>,
     props: Vec<Prop>,
 }
 
-/// A copy of a sprite kind: drawn with the quad of its look (see [`PropKind::looks`])
-/// at the turn it shows the camera (see [`group_sprites`]).
-#[derive(Debug, Clone, Copy)]
-struct SpriteProp {
-    kind: usize,
-    /// Its own turn about +Y (radians), as a 3D copy would stand.
-    turn: f32,
-    /// Map point of its base: the land there decides its look.
-    position: Vec2,
-    /// 0: the kind's own; then one per land.
-    look: usize,
-    /// Its base on the ground (world).
-    base: Vec3,
-    /// Its quad's size (world units): across, and up.
-    size: Vec2,
-    tint: [f32; 4],
-    /// See [`Prop::rank`].
-    rank: f32,
-}
-
-impl SpriteProp {
-    /// The baked turn (0..[`SPRITE_TURNS`]) that shows it as a camera at `yaw` sees it:
-    /// the sprites were baked from [`START_YAW`], and turning the camera by some angle
-    /// shows a copy as if it had turned the other way.
-    fn shown_turn(&self, yaw: f32) -> usize {
-        nearest_turn(self.turn - (yaw - START_YAW))
-    }
-
-    /// Its quad, standing towards a camera at `yaw` (and a little out towards it, so the
-    /// ground does not clip its base).
-    fn instance(&self, yaw: f32) -> PropInstance {
-        let back_to_world = IsoCamera::rotation_at(yaw).transpose();
-        let lifted = self.base + IsoCamera::eye_direction_at(yaw) * SPRITE_LIFT;
-        let world_from_sprite = Mat4::from_translation(lifted)
-            * back_to_world
-            * Mat4::from_scale(Vec3::new(self.size.x, self.size.y, self.size.x));
-        PropInstance::new(world_from_sprite, self.tint)
+impl Batch {
+    /// The model drawn at `zoom`.
+    fn model_at(&self, zoom: f32) -> ModelId {
+        (self.far.iter())
+            .find(|(_, below)| zoom < *below)
+            .map_or(self.model, |(far, _)| *far)
     }
 }
 
-/// The look a prop of a kind with `land_looks` looks per land shows in `land`: that
-/// land's, or the kind's own (0) for lands past them and maps without lands.
-fn look_for(land_looks: usize, land: Option<usize>) -> usize {
-    land.filter(|&land| land < land_looks)
-        .map_or(0, |land| land + 1)
-}
-
-/// `props` as a camera at `yaw` sees them, in batches by kind, look and the turn they
-/// show it, each drawn with its quad in `looks` (per kind: per look, one quad per turn).
-fn group_sprites(
-    props: &[SpriteProp],
-    looks: &[Option<Vec<Vec<ModelId>>>],
-    yaw: f32,
-) -> Vec<Batch> {
-    let mut groups: std::collections::BTreeMap<(usize, usize, usize), Vec<Prop>> =
-        std::collections::BTreeMap::new();
-    for prop in props {
-        groups
-            .entry((prop.kind, prop.look, prop.shown_turn(yaw)))
-            .or_default()
-            .push(Prop {
-                position: prop.base,
-                instance: prop.instance(yaw),
-                rank: prop.rank,
-            });
-    }
-    groups
-        .into_iter()
-        .filter_map(|((kind, look, turn), props)| {
-            let model = *looks.get(kind)?.as_ref()?.get(look)?.get(turn)?;
-            Some(Batch { model, props })
-        })
-        .collect()
+/// Whether something that grows on `land` finds enough of it at map point `at`: most of
+/// the ground there, as it shows (its borders stray off the tiles).
+fn grows_at(lands: Option<&LandMap>, land: Option<usize>, at: Vec2) -> bool {
+    let (Some(land), Some(lands)) = (land, lands) else {
+        return true;
+    };
+    let mut shares = [0.0; MAX_LANDS];
+    lands.shares(at, &mut shares);
+    shares
+        .get(land)
+        .is_some_and(|share| *share >= GROWING_SHARE)
 }
 
 /// The map's lands, and the ground's weights following them.
@@ -1099,8 +1451,7 @@ struct Lands {
 }
 
 /// A change of land spreading out from its middle: the ground turns from what it showed
-/// to the new weights behind a front moving out at [`SPREAD_SPEED`], and each prop takes
-/// its new look as the front passes it.
+/// to the new weights behind a front moving out at [`SPREAD_SPEED`].
 struct Spread {
     /// Map point it spreads from.
     center: Vec2,
@@ -1111,52 +1462,35 @@ struct Spread {
     elapsed: f32,
     /// What the ground showed when it started (with ground surfaces).
     from: Option<[RgbaImage; 2]>,
-    /// Sprite props still to change: index, new look, and distance from `center`.
-    pending: Vec<(usize, usize, f32)>,
-}
-
-/// How one kind's sprites were framed in the atlas (model units, in the view frame):
-/// the cell's half side, and the height of its center above the model's base; and how
-/// much taller than that the quad is drawn (1: as baked).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SpriteFrame {
-    half: f32,
-    center_y: f32,
-    stretch: f32,
 }
 
 pub struct Scenery {
     /// The 3D models drawn instanced, each with its copies.
     batches: Vec<Batch>,
-    /// The sprite kinds' copies, and their batches (see [`group_sprites`]) as a camera
-    /// at `sprite_yaw` sees them, regrouped when looks change or the camera turns.
-    sprite_props: Vec<SpriteProp>,
-    sprite_batches: Vec<Batch>,
-    sprite_yaw: f32,
-    /// Each sprite kind's looks (per look, one quad per turn); `None` for other kinds.
-    looks: Vec<Option<Vec<Vec<ModelId>>>>,
-    /// Each kind's looks per land (see [`PropKind::looks`]).
-    land_looks: Vec<usize>,
     /// `None` for maps without ground.
     lands: Option<Lands>,
     /// Every model uploaded, to free on leaving.
     uploaded: Vec<ModelId>,
     ground: Option<ModelId>,
+    /// The shadows on the ground's surfaces; `None` without them.
+    shade: Option<Shade>,
     /// Whether the ground has its surfaces (then it draws the hovered tile's frame
     /// itself, following the relief).
     detailed: bool,
     outline: Option<ModelId>,
     map_size: Vec2,
     relief: Relief,
+    /// The painted terrain, small: [`Self::picture`]'s size.
+    painted: RgbaImage,
     /// Seconds the wind has blown, starting over every [`WIND_CYCLE`].
     wind_time: f32,
 }
 
 impl Scenery {
     /// Places `config`'s props on `map` (keeping `reserved` tiles clear for figures),
-    /// loads and uploads their models, bakes the sprite kinds, and lays the ground under
-    /// them: `config`'s surfaces, over `ground` (the painted terrain covering the whole
-    /// map) where they leave it bare.
+    /// loads and uploads their models, and lays the ground under them: `config`'s
+    /// surfaces, over `ground` (the painted terrain covering the whole map) where they
+    /// leave it bare.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         map: &TerrainMap,
@@ -1179,8 +1513,6 @@ impl Scenery {
         });
         placements.sort_by_key(|placement| placement.kind);
         let relief = build_relief(config.heights.as_ref(), map, assets_dir);
-        bake_shadows(&mut ground, map_size, &placements, kinds);
-        // The lands, and the ground's surfaces following them.
         let land_map = config.ground.as_ref().map(|ground_config| {
             LandMap::from_points(
                 map.width(),
@@ -1189,25 +1521,6 @@ impl Scenery {
                 ground_config.border,
             )
         });
-        let mut weights = None;
-        if let (Some(ground_config), Some(land_map)) = (&config.ground, &land_map) {
-            // The surfaces' shade: the same contact shadows, alone.
-            let mut shade = RgbaImage::solid(ground.width, ground.height, [255; 4]);
-            bake_shadows(&mut shade, map_size, &placements, kinds);
-            let built = GroundWeights::new(map, ground_config, land_map);
-            if set_ground_surfaces(
-                ground_config,
-                &built.images,
-                &shade,
-                assets_dir,
-                device,
-                queue,
-                scene,
-            ) {
-                weights = Some(built);
-            }
-        }
-        let detailed = weights.is_some();
 
         // Models that share textures decode each once.
         let cache = TextureCache::default();
@@ -1215,206 +1528,120 @@ impl Scenery {
             cache: Some(&cache),
             ..LoadOptions::default()
         };
-        let loaded: Vec<Option<(SkinnedModel, ModelId)>> = kinds
-            .iter()
-            .enumerate()
-            .map(|(index, kind)| {
-                if !placements.iter().any(|placement| placement.kind == index) {
-                    return None;
+        let mut uploaded: Vec<ModelId> = Vec::new();
+        let mut load =
+            |file: &str, blades: bool| match fbx::load_with(&assets_dir.join(file), options) {
+                Ok(model) => {
+                    let id = if blades {
+                        scene.create_plant_model(device, queue, &model)
+                    } else {
+                        scene.create_static_model(device, queue, &model)
+                    };
+                    uploaded.push(id);
+                    Some((model, id))
                 }
-                let KindSource::Model(path) = &kind.source else {
-                    return None;
-                };
-                match fbx::load_with(&assets_dir.join(path), options) {
-                    Ok(model) => {
-                        let id = scene.create_static_model(device, queue, &model);
-                        Some((model, id))
-                    }
-                    Err(error) => {
-                        tracing::error!("scenery model missing: {error}");
-                        None
-                    }
+                Err(error) => {
+                    tracing::error!("scenery model missing: {error}");
+                    None
                 }
-            })
-            .collect();
-        let mut uploaded: Vec<ModelId> = loaded.iter().flatten().map(|(_, id)| *id).collect();
+            };
 
-        // Sprites: bake each sprite kind seen from the camera at a few turns.
-        let rotation = IsoCamera::rotation_at(START_YAW);
-        let sprite_kinds: Vec<(usize, SpriteFrame)> = loaded
-            .iter()
-            .enumerate()
-            .filter(|(kind, _)| kinds[*kind].sprite)
-            .filter_map(|(kind, model)| {
-                let (model, _) = model.as_ref()?;
-                Some((kind, sprite_frame(model, rotation)))
-            })
-            .collect();
-        let cells: Vec<AtlasCell> = sprite_kinds
-            .iter()
-            .flat_map(|&(kind, frame)| {
-                let model = loaded[kind].as_ref().map(|(_, id)| *id);
-                (0..SPRITE_TURNS).filter_map(move |turn| {
-                    Some(AtlasCell {
-                        model: model?,
-                        cell_from_model: cell_from_model(frame, rotation, turn),
+        let mut batches: Vec<Batch> = Vec::new();
+        for (kind, config) in kinds.iter().enumerate() {
+            if !placements.iter().any(|placement| placement.kind == kind) {
+                continue;
+            }
+            let Some((model, id)) = load(&config.model, config.blades) else {
+                continue;
+            };
+            let far = config
+                .far
+                .iter()
+                .filter_map(|(file, below)| load(file, config.blades).map(|(_, id)| (id, *below)))
+                .collect();
+            // Swaying kinds bend about their base, the model standing on its origin;
+            // their top's height (model units) scales the bend.
+            let bounds = model.bounds();
+            let top = bounds.max.y;
+            let middle = (bounds.min + bounds.max) / 2.0;
+            let farthest = (model.rest_pose_vertices().iter())
+                .map(|vertex| Vec3::from(vertex.position).distance(middle))
+                .fold(0.0, f32::max);
+            let size = kinds[kind].size / METERS_PER_TILE;
+            let of_kind = placements.iter().filter(|placement| placement.kind == kind);
+            batches.push(Batch {
+                model: id,
+                far,
+                props: of_kind
+                    .map(|placement| {
+                        let stands =
+                            grows_at(land_map.as_ref(), placement.land, placement.position);
+                        let reach = kinds[kind].sway * top * size * placement.scale.y;
+                        let largest = placement.scale.max_element();
+                        let [r, g, b] = placement.tint;
+                        let world_from_model = placement.world_from_model(kinds, &relief);
+                        let instance = PropInstance::new(world_from_model, [r, g, b, 0.0]).swaying(
+                            reach,
+                            wind_phase(placement.position),
+                            top,
+                        );
+                        Prop {
+                            position: placement.base(&relief),
+                            instance: if config.blades {
+                                instance.by_blades()
+                            } else {
+                                instance
+                            },
+                            middle: world_from_model.transform_point3(middle),
+                            extent: farthest * size * largest + reach,
+                            rank: thinning_rank(placement, kinds),
+                            land: placement.land,
+                            shadow: placement.shadow(kinds),
+                            stands,
+                            will_stand: stands,
+                        }
                     })
-                })
-            })
+                    .collect(),
+            });
+        }
+
+        // The painted ground keeps the shadows of what never moves; its surfaces, whose
+        // shade follows the lands, those of all that stands.
+        let props = || batches.iter().flat_map(|batch| &batch.props);
+        let lasting: Vec<Shadow> = (props().filter(|prop| prop.land.is_none()))
+            .map(|prop| prop.shadow)
             .collect();
-        // Each sprite kind's looks (the first its own, then one per land with
-        // `by_land`), each look's quads one per turn.
-        let mut sprites: Vec<Option<Vec<Vec<ModelId>>>> = vec![None; kinds.len()];
-        if !cells.is_empty() {
-            match scene.bake_atlas(
+        let texels = ground.width as f32 / map_size.x.max(1.0);
+        bake_shadows(&mut ground, texels, &lasting);
+        let painted = shrunk(
+            &ground,
+            map.width() * PICTURE_TEXELS,
+            map.height() * PICTURE_TEXELS,
+        );
+        // The ground's surfaces, following the lands.
+        let mut weights = None;
+        let mut shade = None;
+        if let (Some(ground_config), Some(land_map)) = (&config.ground, &land_map) {
+            let standing: Vec<Shadow> = (props().filter(|prop| prop.stands))
+                .map(|prop| prop.shadow)
+                .collect();
+            let cast = Shade::new(ground.width, ground.height, map_size, &standing);
+            let mut built = GroundWeights::new(map, ground_config, land_map);
+            if let Some(colors) = set_ground_surfaces(
+                ground_config,
+                &built.images,
+                &cast.image,
+                assets_dir,
                 device,
                 queue,
-                ATLAS_SIZE,
-                ATLAS_COLUMNS,
-                &sprite_light(rotation),
-                &cells,
+                scene,
             ) {
-                Ok(atlas) => {
-                    let layout = AtlasLayout {
-                        size: ATLAS_SIZE,
-                        columns: ATLAS_COLUMNS,
-                        turns: SPRITE_TURNS as u32,
-                    };
-                    let mut atlas = Some(atlas);
-                    for (slot, &(kind, frame)) in sprite_kinds.iter().enumerate() {
-                        let first = (slot * SPRITE_TURNS) as u32;
-                        sprites[kind] = Some(vec![sprite_quads(
-                            frame,
-                            layout,
-                            first,
-                            atlas.take(),
-                            SPRITE_ATLAS_KEY,
-                            device,
-                            queue,
-                            scene,
-                            &mut uploaded,
-                        )]);
-                    }
-                }
-                Err(problem) => {
-                    tracing::error!(
-                        "sprite kinds stay 3D, their sprites cannot be baked: {problem}"
-                    );
-                }
+                built.colors = colors;
+                weights = Some(built);
+                shade = Some(cast);
             }
         }
-        // Once baked, the sprite kinds' own models are no longer drawn.
-        for &(kind, _) in &sprite_kinds {
-            if sprites[kind].is_some()
-                && let Some((_, id)) = &loaded[kind]
-            {
-                scene.release_model(*id);
-                uploaded.retain(|model| model != id);
-            }
-        }
-        // Sprites baked beforehand, each file once however many kinds or lands use it.
-        let mut baked_looks: HashMap<String, Option<Vec<ModelId>>> = HashMap::new();
-        for (index, kind) in kinds.iter().enumerate() {
-            let KindSource::Baked(own) = &kind.source else {
-                continue;
-            };
-            if !placements.iter().any(|placement| placement.kind == index) {
-                continue;
-            }
-            let mut look = |path: &String| -> Option<Vec<ModelId>> {
-                if let Some(known) = baked_looks.get(path) {
-                    return known.clone();
-                }
-                let loaded = match BakedSprites::load(&assets_dir.join(path)) {
-                    Ok((baked, atlas)) => Some(sprite_quads(
-                        baked.frame(),
-                        baked.layout(),
-                        0,
-                        Some(atlas),
-                        path,
-                        device,
-                        queue,
-                        scene,
-                        &mut uploaded,
-                    )),
-                    Err(problem) => {
-                        tracing::error!("baked sprites missing: {problem}");
-                        None
-                    }
-                };
-                baked_looks.insert(path.clone(), loaded.clone());
-                loaded
-            };
-            let Some(own_quads) = look(own) else {
-                continue;
-            };
-            // A land whose look is missing shows the kind's own.
-            let mut looks = vec![own_quads.clone()];
-            for path in &kind.looks {
-                looks.push(look(path).unwrap_or_else(|| own_quads.clone()));
-            }
-            sprites[index] = Some(looks);
-        }
-        // The land a prop stands in, for its look.
-        let land_of = |position: Vec2| land_map.as_ref().map(|lands| lands.land_at(position));
-        let land_looks: Vec<usize> = kinds.iter().map(|kind| kind.looks.len()).collect();
-
-        // Batches of the 3D models; the sprites' copies, batched by look and turn below.
-        let mut batches: Vec<Batch> = Vec::new();
-        let mut sprite_props: Vec<SpriteProp> = Vec::new();
-        for kind in 0..kinds.len() {
-            let of_kind = placements.iter().filter(|placement| placement.kind == kind);
-            match &sprites[kind] {
-                None => {
-                    let Some((model, id)) = &loaded[kind] else {
-                        continue;
-                    };
-                    // Swaying kinds bend about their base, the model standing on its
-                    // origin; their top's height (model units) scales the bend.
-                    let top = model.bounds().max.y;
-                    let size = kinds[kind].size / METERS_PER_TILE;
-                    batches.push(Batch {
-                        model: *id,
-                        props: of_kind
-                            .map(|placement| {
-                                let reach = kinds[kind].sway * top * size * placement.scale.y;
-                                Prop {
-                                    position: placement.base(&relief),
-                                    instance: PropInstance::new(
-                                        placement.world_from_model(kinds, &relief),
-                                        placement.tint4(0.0),
-                                    )
-                                    .swaying(
-                                        reach,
-                                        wind_phase(placement.position),
-                                        top,
-                                    ),
-                                    rank: thinning_rank(placement, kinds),
-                                }
-                            })
-                            .collect(),
-                    });
-                }
-                Some(_) => {
-                    for placement in of_kind {
-                        let size = kinds[kind].size / METERS_PER_TILE * placement.scale.x;
-                        // The rule's stretch draws the quad taller (in its own up).
-                        let tall = placement.scale.y / placement.scale.x.max(1e-3);
-                        sprite_props.push(SpriteProp {
-                            kind,
-                            turn: placement.turn,
-                            position: placement.position,
-                            look: look_for(land_looks[kind], land_of(placement.position)),
-                            base: placement.base(&relief),
-                            size: Vec2::new(size, size * tall),
-                            tint: placement.tint4(1.0),
-                            rank: thinning_rank(placement, kinds),
-                        });
-                    }
-                }
-            }
-        }
-        let sprite_batches = group_sprites(&sprite_props, &sprites, START_YAW);
+        let detailed = weights.is_some();
 
         let ground = match ground_model(&relief, map_size, ground) {
             Ok(model) => Some(scene.create_static_model(device, queue, &model)),
@@ -1432,17 +1659,11 @@ impl Scenery {
         };
         tracing::info!(
             props = placements.len(),
-            sprite_cells = cells.len(),
             ms = started.elapsed().as_millis(),
             "scenery placed"
         );
         Self {
             batches,
-            sprite_props,
-            sprite_batches,
-            sprite_yaw: START_YAW,
-            looks: sprites,
-            land_looks,
             lands: land_map.map(|map| Lands {
                 map,
                 weights,
@@ -1450,10 +1671,12 @@ impl Scenery {
             }),
             uploaded,
             ground,
+            shade,
             detailed,
             outline,
             map_size,
             relief,
+            painted,
             wind_time: 0.0,
         }
     }
@@ -1469,9 +1692,9 @@ impl Scenery {
     }
 
     /// Gives `land` (0-based) the tiles within `radius` tiles of `tile` (see
-    /// [`LandMap::convert`]): the ground around them and the props' looks there change
-    /// too, spreading out from `tile` over the next frames ([`Self::update`]). A change
-    /// still spreading goes on from what the ground shows. False if nothing changed.
+    /// [`LandMap::convert`]): the ground around them changes too, spreading out from
+    /// `tile` over the next frames ([`Self::update`]). A change still spreading goes on
+    /// from what the ground shows. False if nothing changed.
     pub fn convert_land(&mut self, tile: (usize, usize), radius: f32, land: usize) -> bool {
         let Some(lands) = &mut self.lands else {
             return false;
@@ -1490,6 +1713,9 @@ impl Scenery {
             weights.refresh(&lands.map, around);
             shown
         });
+        for prop in self.batches.iter_mut().flat_map(|batch| &mut batch.props) {
+            prop.will_stand = grows_at(Some(&lands.map), prop.land, prop.ground_point());
+        }
         let center = Vec2::new(tile.0 as f32, tile.1 as f32) + 0.5;
         // Far enough for the converted tiles and the ground their land spreads onto.
         let reach = [
@@ -1501,41 +1727,14 @@ impl Scenery {
         .into_iter()
         .map(|(x, y)| center.distance(Vec2::new(x as f32, y as f32)))
         .fold(0.0f32, f32::max);
-        let pending = self
-            .sprite_props
-            .iter()
-            .enumerate()
-            .filter(|(_, prop)| area.contains(prop.position))
-            .filter_map(|(index, prop)| {
-                let look = look_for(
-                    self.land_looks[prop.kind],
-                    Some(lands.map.land_at(prop.position)),
-                );
-                (look != prop.look).then(|| (index, look, center.distance(prop.position)))
-            })
-            .collect();
         lands.spread = Some(Spread {
             center,
             area,
             reach,
             elapsed: 0.0,
             from,
-            pending,
         });
         true
-    }
-
-    /// Turns the sprites towards a camera at `yaw`: their quads face it, each showing
-    /// the baked turn it sees (call before [`Self::draw`] with the same camera). Nothing
-    /// to do while the camera keeps its turn.
-    pub fn face_camera(&mut self, yaw: f32) {
-        if yaw == self.sprite_yaw {
-            return;
-        }
-        self.sprite_yaw = yaw;
-        if !self.sprite_props.is_empty() {
-            self.sprite_batches = group_sprites(&self.sprite_props, &self.looks, yaw);
-        }
     }
 
     /// Moves the wind and a change of land (see [`Self::convert_land`]) on by `dt`
@@ -1553,114 +1752,174 @@ impl Scenery {
         spread.elapsed += dt.max(0.0);
         let front = spread.elapsed * SPREAD_SPEED;
         let done = front >= spread.reach + SPREAD_BAND;
-        // Each prop takes its new look as the middle of the front passes it.
-        let waiting = spread.pending.len();
-        let props = &mut self.sprite_props;
-        spread.pending.retain(|&(index, look, distance)| {
-            let passed = done || distance <= front - SPREAD_BAND * 0.5;
-            if passed {
-                props[index].look = look;
-            }
-            !passed
-        });
-        if spread.pending.len() != waiting {
-            self.sprite_batches = group_sprites(&self.sprite_props, &self.looks, self.sprite_yaw);
-        }
         if let (Some(weights), Some(from)) = (&mut lands.weights, &spread.from) {
             let progress = (!done).then_some((spread.center, front));
             weights.show_spread(from, spread.area, progress);
         }
+        // What grows there comes and goes as the front passes, its shadow with it.
+        let mut changed: Option<TileRect> = None;
+        for prop in self.batches.iter_mut().flat_map(|batch| &mut batch.props) {
+            let reached = done || prop.ground_point().distance(spread.center) <= front;
+            if !reached || prop.stands == prop.will_stand {
+                continue;
+            }
+            prop.stands = prop.will_stand;
+            if let Some(shade) = self.shade.as_ref().filter(|_| prop.shadow.radius > 0.0) {
+                let (width, height) = (shade.image.width as usize, shade.image.height as usize);
+                let area = prop.shadow.area(shade.texels, width, height);
+                changed = Some(changed.map_or(area, |changed| changed.union(area)));
+            }
+        }
         if done {
             lands.spread = None;
         }
+        if let (Some(shade), Some(changed)) = (&mut self.shade, changed) {
+            let standing = (self.batches.iter().flat_map(|batch| &batch.props))
+                .filter(|prop| prop.stands)
+                .map(|prop| prop.shadow);
+            shade.refresh(changed, standing);
+        }
     }
 
-    /// Uploads what the ground shows if it changed since the last upload.
-    pub fn upload(&mut self, queue: &wgpu::Queue, scene: &mut SceneRenderer) {
+    /// Whether a change of land is still spreading (see [`Self::convert_land`]).
+    pub fn is_changing(&self) -> bool {
+        self.lands
+            .as_ref()
+            .is_some_and(|lands| lands.spread.is_some())
+    }
+
+    /// The whole map seen from above as a small picture (opaque sRGB, its rows from the
+    /// north): the ground's colors as the lands lie now, lit so that the relief shows.
+    pub fn picture(&self) -> RgbaImage {
+        let mut picture = self.painted.clone();
+        let sun = PICTURE_SUN.normalize();
+        let weights = self.lands.as_ref().and_then(|lands| lands.weights.as_ref());
+        let width = picture.width as usize;
+        for (index, pixel) in picture.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (index % width, index / width);
+            let at = (Vec2::new(x as f32, y as f32) + 0.5) / PICTURE_TEXELS as f32;
+            let painted = Vec3::from_array(
+                [0, 1, 2].map(|c| assets::srgb_to_linear(f32::from(pixel[c]) / 255.0)),
+            );
+            let color = weights.map_or(painted, |weights| weights.color_at(at, painted));
+            // Flat ground keeps its color.
+            let light = self.relief.normal(at.x, at.y).dot(sun) / sun.y;
+            let lit = color * PICTURE_LIGHT * light.clamp(0.3, 1.8);
+            for (channel, value) in pixel.iter_mut().zip(lit.to_array()) {
+                *channel = (assets::linear_to_srgb(value.clamp(0.0, 1.0)) * 255.0).round() as u8;
+            }
+            pixel[3] = 255;
+        }
+        picture
+    }
+
+    /// Uploads what the ground shows if it changed since the last upload; true if it did.
+    pub fn upload(&mut self, queue: &wgpu::Queue, scene: &mut SceneRenderer) -> bool {
+        if let Some(shade) = &mut self.shade
+            && let Some(TileRect { x0, y0, x1, y1 }) = shade.stale.take()
+            && let Err(problem) = scene.update_ground_shade(queue, &shade.image, [x0, y0], [x1, y1])
+        {
+            tracing::error!("the shadows cannot follow the lands: {problem}");
+        }
         let Some(weights) = self
             .lands
             .as_mut()
             .and_then(|lands| lands.weights.as_mut())
             .filter(|weights| weights.stale)
         else {
-            return;
+            return false;
         };
         weights.stale = false;
         let [low, high] = &weights.shown;
         if let Err(problem) = scene.update_ground_weights(queue, [low, high]) {
             tracing::error!("the ground cannot follow the lands: {problem}");
         }
+        true
+    }
+
+    /// What the frame's view and light owe to `camera`.
+    pub fn seen_by(camera: &IsoCamera) -> SceneCamera {
+        let light_from_world = camera.view_rotation();
+        let eye = camera.eye_direction();
+        SceneCamera {
+            clip_from_world: camera.clip_from_world(),
+            light_from_world,
+            sight_slant: Vec2::new(eye.x, eye.z) / eye.y,
+            light_direction: light_from_world.transform_vector3(sun()),
+        }
     }
 
     /// Sets the frame's view and light for `camera` and queues the ground, the frame
-    /// around `hovered`, `ring` (the ground with surfaces paints it) and the props on
-    /// screen.
+    /// around `hovered` in its color (linear), `ring` (the ground with surfaces paints
+    /// it) and the props on screen.
     pub fn draw(
         &self,
         camera: &IsoCamera,
-        hovered: Option<(usize, usize)>,
+        hovered: Option<((usize, usize), [f32; 3])>,
         ring: Option<GroundRing>,
         frame: &mut SceneFrame,
     ) {
-        let clip_from_world = camera.clip_from_world();
-        let light_from_world = camera.view_rotation();
+        let seen = Self::seen_by(camera);
+        let clip_from_world = seen.clip_from_world;
         // The ground with surfaces draws the hovered tile's frame over itself, flat at
         // the height of the tile's middle, as the outline model below lies.
         let square = hovered
             .filter(|_| self.detailed)
-            .map(|(x, y)| GroundSquare {
+            .map(|((x, y), color)| GroundSquare {
                 corner: Vec2::new(x as f32, y as f32),
                 height: self.relief.height(x as f32 + 0.5, y as f32 + 0.5),
                 side: 1.0,
                 width: OUTLINE_WIDTH,
-                color: OUTLINE_COLOR,
+                color,
             });
-        let eye = camera.eye_direction();
         frame.view = SceneView {
             clip_from_world,
-            light_from_world,
+            light_from_world: seen.light_from_world,
             map_size: self.map_size,
             edge_fade: EDGE_FADE,
-            sight_slant: Vec2::new(eye.x, eye.z) / eye.y,
+            sight_slant: seen.sight_slant,
             ground_square: square,
             ground_ring: ring.filter(|_| self.detailed),
             wind: WIND,
             wind_time: self.wind_time,
-            // The screen that keeps the fog of war turns it on.
+            // The screen that keeps the fog of war and the reach turns them on.
             fog: false,
+            reach: false,
         };
-        frame.light.direction = light_from_world.transform_vector3(sun());
+        frame.light.direction = seen.light_direction;
         frame.light.ambient = AMBIENT;
 
         let unlit = [1.0, 1.0, 1.0, 1.0];
         if let Some(ground) = self.ground {
             frame.push_ground(ground, PropInstance::new(Mat4::IDENTITY, unlit));
         }
-        if let (Some(outline), Some((x, y)), false) = (self.outline, hovered, self.detailed) {
+        if let (Some(outline), Some(((x, y), [r, g, b])), false) =
+            (self.outline, hovered, self.detailed)
+        {
             // A flat frame, at the height of the tile's middle.
             let ground = self.relief.height(x as f32 + 0.5, y as f32 + 0.5);
             let at = Mat4::from_translation(Vec3::new(x as f32, ground + OUTLINE_LIFT, y as f32));
-            frame.push_props(outline, [PropInstance::new(at, unlit)]);
+            frame.push_props(outline, [PropInstance::new(at, [r, g, b, 1.0])]);
         }
 
-        // On screen, with a margin of two tiles' worth of pixels for the props' height.
-        let margin = 2.0 * camera.zoom();
+        // On screen, any of it.
         let viewport = camera.viewport();
-        let visible = |position: Vec3| {
-            let clip = clip_from_world * position.extend(1.0);
+        let visible = |prop: &Prop| {
+            let clip = clip_from_world * prop.middle.extend(1.0);
             let ndc = clip.xy() / clip.w;
             let x = (ndc.x + 1.0) / 2.0 * viewport.x;
             let y = (1.0 - ndc.y) / 2.0 * viewport.y;
-            x > -margin && x < viewport.x + margin && y > -margin && y < viewport.y + margin * 2.0
+            let margin = prop.extent * camera.zoom() + 1.0;
+            x > -margin && x < viewport.x + margin && y > -margin && y < viewport.y + margin
         };
         let share = thinning_share(camera.zoom());
-        for batch in self.batches.iter().chain(&self.sprite_batches) {
+        for batch in &self.batches {
             frame.push_props(
-                batch.model,
+                batch.model_at(camera.zoom()),
                 batch
                     .props
                     .iter()
-                    .filter(|prop| prop.rank < share && visible(prop.position))
+                    .filter(|prop| prop.stands && prop.rank < share && visible(prop))
                     .map(|prop| prop.instance),
             );
         }
@@ -1743,17 +2002,27 @@ fn place(
                     continue;
                 }
                 let middle = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-                for copy in 0..rule.per_tile as u32 {
+                let rows = (rule.per_tile as f32).sqrt().round().max(1.0) as u32;
+                let copies = if rule.even {
+                    rows * rows
+                } else {
+                    rule.per_tile as u32
+                };
+                for copy in 0..copies {
                     let n = 10 + copy * 10;
-                    // Copies of one tile spread around its middle, then jitter.
-                    let around = if rule.per_tile > 1 {
+                    let shake = Vec2::new(h(n) - 0.5, h(n + 1) - 0.5) * rule.spread;
+                    let from_middle = if rule.even {
+                        // Its own cell of the tile, shaken within it.
+                        let cell = Vec2::new((copy % rows) as f32, (copy / rows) as f32);
+                        (cell + 0.5 + shake * 2.0) / rows as f32 - 0.5
+                    } else if rule.per_tile > 1 {
+                        // Spread around the tile's middle, then shaken.
                         let angle =
                             std::f32::consts::TAU * (copy as f32 / rule.per_tile as f32 + h(1));
-                        Vec2::new(angle.cos(), angle.sin()) * rule.spread * 0.6
+                        Vec2::new(angle.cos(), angle.sin()) * rule.spread * 0.6 + shake
                     } else {
-                        Vec2::ZERO
+                        shake
                     };
-                    let jitter = Vec2::new(h(n) - 0.5, h(n + 1) - 0.5) * 2.0 * rule.spread * 0.5;
                     let kind = rule.kinds
                         [((h(n + 2) * rule.kinds.len() as f32) as usize).min(rule.kinds.len() - 1)];
                     let turn = match kinds.get(kind) {
@@ -1767,10 +2036,11 @@ fn place(
                     let bright = lerp(rule.tint, h(n + 6));
                     out.push(Placement {
                         kind,
-                        position: middle + around + jitter,
+                        position: middle + from_middle,
                         turn,
                         scale: Vec2::new(across, up),
-                        tint: [bright; 3],
+                        tint: rule.color.map(|c| c * bright),
+                        land: rule.land,
                     });
                 }
             }
@@ -1838,336 +2108,6 @@ fn facing_road(map: &TerrainMap, x: usize, y: usize) -> Option<f32> {
     })
 }
 
-/// The sprite turn (0..SPRITE_TURNS) nearest a prop's turn.
-fn nearest_turn(turn: f32) -> usize {
-    let step = std::f32::consts::TAU / SPRITE_TURNS as f32;
-    ((turn / step).round() as i64).rem_euclid(SPRITE_TURNS as i64) as usize
-}
-
-fn turn_angle(turn: usize) -> f32 {
-    turn as f32 * std::f32::consts::TAU / SPRITE_TURNS as f32
-}
-
-/// The cell framing that fits `model` at every sprite turn, seen through `rotation`.
-fn sprite_frame(model: &SkinnedModel, rotation: Mat4) -> SpriteFrame {
-    let bounds = model.bounds();
-    let corners = (0..8).map(|i| {
-        Vec3::new(
-            if i & 1 == 0 {
-                bounds.min.x
-            } else {
-                bounds.max.x
-            },
-            if i & 2 == 0 {
-                bounds.min.y
-            } else {
-                bounds.max.y
-            },
-            if i & 4 == 0 {
-                bounds.min.z
-            } else {
-                bounds.max.z
-            },
-        )
-    });
-    let (mut half_width, mut low, mut high) = (0.0f32, f32::MAX, f32::MIN);
-    for turn in 0..SPRITE_TURNS {
-        let turned = rotation * Mat4::from_rotation_y(turn_angle(turn));
-        for corner in corners.clone() {
-            let p = turned.transform_point3(corner);
-            half_width = half_width.max(p.x.abs());
-            low = low.min(p.y);
-            high = high.max(p.y);
-        }
-    }
-    // A little room so mipmaps do not bleed between cells.
-    let half = (half_width.max((high - low) / 2.0) * 1.04).max(1e-3);
-    SpriteFrame {
-        half,
-        center_y: (low + high) / 2.0,
-        stretch: 1.0,
-    }
-}
-
-/// The light sprites are baked in: the map's sun and ambient, in the view frame
-/// `rotation` leads to. No rim light: on thin branches it outweighs their own color once
-/// a sprite is drawn small, turning a charred tree gray.
-fn sprite_light(rotation: Mat4) -> SceneLight {
-    SceneLight {
-        direction: rotation.transform_vector3(sun()),
-        ambient: AMBIENT,
-        rim: 0.0,
-    }
-}
-
-/// How an atlas is cut: `size` x `size` texels, `columns` x `columns` square cells
-/// (`size / columns` texels each), row by row from the top left; and how many cells one
-/// look takes: one per turn ([`SPRITE_TURNS`]), or one shown at every turn (a picture).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AtlasLayout {
-    size: u32,
-    columns: u32,
-    turns: u32,
-}
-
-impl AtlasLayout {
-    /// The cell of a look starting at cell `first` that turn `turn` shows.
-    fn cell(self, first: u32, turn: u32) -> u32 {
-        first + turn % self.turns.max(1)
-    }
-}
-
-/// Uploads the [`SPRITE_TURNS`] quads of one kind, cells `first..` of an atlas (see
-/// [`sprite_model`]): the first quad carries `atlas` (if given), the others share it by
-/// `key`. Quads that cannot be built are reported and left out.
-#[allow(clippy::too_many_arguments)]
-fn sprite_quads(
-    frame: SpriteFrame,
-    layout: AtlasLayout,
-    first: u32,
-    mut atlas: Option<RgbaImage>,
-    key: &str,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    scene: &mut SceneRenderer,
-    uploaded: &mut Vec<ModelId>,
-) -> Vec<ModelId> {
-    (0..SPRITE_TURNS as u32)
-        .filter_map(|turn| {
-            let image = atlas
-                .take()
-                .unwrap_or_else(|| RgbaImage::solid(1, 1, [0; 4]));
-            match sprite_model(frame, layout, layout.cell(first, turn), image, key) {
-                Ok(model) => {
-                    let id = scene.create_static_model(device, queue, &model);
-                    uploaded.push(id);
-                    Some(id)
-                }
-                Err(problem) => {
-                    tracing::error!("a sprite cannot be built: {problem}");
-                    None
-                }
-            }
-        })
-        .collect()
-}
-
-/// Bakes `model` (uploaded as `id`) into an atlas of its own, `cell` texels per sprite
-/// turn, the fewest square columns that hold them all, filled from the top left: lit and
-/// framed exactly as sprites baked when a map loads. For models too heavy to ship or
-/// load in the game (see [`BakedSprites`]); the description's `atlas` is left empty.
-#[cfg_attr(not(feature = "bake-tool"), allow(dead_code))]
-pub fn bake_sprites(
-    model: &SkinnedModel,
-    id: ModelId,
-    cell: u32,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    scene: &mut SceneRenderer,
-) -> Result<(RgbaImage, BakedSprites), String> {
-    let columns = (SPRITE_TURNS as f32).sqrt().ceil() as u32;
-    let size = cell.max(1) * columns;
-    let rotation = IsoCamera::rotation_at(START_YAW);
-    let frame = sprite_frame(model, rotation);
-    let cells: Vec<AtlasCell> = (0..SPRITE_TURNS)
-        .map(|turn| AtlasCell {
-            model: id,
-            cell_from_model: cell_from_model(frame, rotation, turn),
-        })
-        .collect();
-    let atlas = scene.bake_atlas(
-        device,
-        queue,
-        size,
-        columns,
-        &sprite_light(rotation),
-        &cells,
-    )?;
-    let baked = BakedSprites {
-        version: BAKED_VERSION,
-        atlas: String::new(),
-        size,
-        columns,
-        turns: SPRITE_TURNS,
-        half: frame.half,
-        center_y: frame.center_y,
-        scale: 1.0,
-        stretch: 1.0,
-    };
-    Ok((atlas, baked))
-}
-
-/// Sprites baked beforehand, described by a small TOML file beside their atlas:
-/// premultiplied RGBA (sRGB) in a lossless WebP, cut as [`AtlasLayout`] with one cell
-/// per sprite turn from the top left, or a single cell shown at every turn (`turns = 1`:
-/// a painted picture, made by the game's `--sprite-from-image` tool), and the framing of
-/// every cell (model units: the cell's half side and the height of its middle above the
-/// model's base).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BakedSprites {
-    pub version: u32,
-    /// The atlas image, relative to the description.
-    pub atlas: String,
-    pub size: u32,
-    pub columns: u32,
-    pub turns: usize,
-    pub half: f32,
-    pub center_y: f32,
-    /// Drawn this many times its model's size (so looks of one kind made from different
-    /// models match).
-    #[serde(default = "one")]
-    pub scale: f32,
-    /// Drawn this many times taller than wide (rocks drawn as spikes).
-    #[serde(default = "one")]
-    pub stretch: f32,
-}
-
-const BAKED_VERSION: u32 = 1;
-
-impl BakedSprites {
-    /// The description as TOML.
-    #[cfg_attr(not(any(test, feature = "bake-tool")), allow(dead_code))]
-    pub fn to_toml(&self) -> String {
-        format!(
-            "# Sprites made by `disciples2_rust --bake-sprites` or `--sprite-from-image`;\n\
-             # see src/game/world/scenery.rs.\n\
-             version = {}\natlas = {:?}\nsize = {}\ncolumns = {}\nturns = {}\nhalf = {:?}\n\
-             center_y = {:?}\nscale = {:?}\nstretch = {:?}\n",
-            self.version,
-            self.atlas,
-            self.size,
-            self.columns,
-            self.turns,
-            self.half,
-            self.center_y,
-            self.scale,
-            self.stretch
-        )
-    }
-
-    pub(crate) fn parse(text: &str) -> Result<Self, String> {
-        let baked: Self = toml::from_str(text).map_err(|error| error.to_string())?;
-        if baked.version != BAKED_VERSION {
-            return Err(format!("unsupported version {}", baked.version));
-        }
-        if baked.turns != SPRITE_TURNS && baked.turns != 1 {
-            return Err(format!(
-                "{} turns baked, the game draws {SPRITE_TURNS} (or one picture for all)",
-                baked.turns
-            ));
-        }
-        let cells = (baked.columns as usize).pow(2);
-        if baked.columns == 0 || cells < baked.turns || baked.size < baked.columns {
-            return Err(format!(
-                "{} turns do not fit {}x{} cells of a {} atlas",
-                baked.turns, baked.columns, baked.columns, baked.size
-            ));
-        }
-        let finite = [baked.half, baked.center_y, baked.scale, baked.stretch]
-            .iter()
-            .all(|value| value.is_finite());
-        if !(finite && baked.half > 0.0 && baked.scale > 0.0 && baked.stretch > 0.0) {
-            return Err("broken framing".into());
-        }
-        Ok(baked)
-    }
-
-    /// Reads the description at `path` and its atlas.
-    fn load(path: &Path) -> Result<(Self, RgbaImage), String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        let baked =
-            Self::parse(&text).map_err(|problem| format!("{}: {problem}", path.display()))?;
-        let image_path = path.parent().unwrap_or(Path::new("")).join(&baked.atlas);
-        let atlas = assets::load_rgba(&image_path).map_err(|error| error.to_string())?;
-        if (atlas.width, atlas.height) != (baked.size, baked.size) {
-            return Err(format!(
-                "{}: {}x{}, the description says {}",
-                image_path.display(),
-                atlas.width,
-                atlas.height,
-                baked.size
-            ));
-        }
-        Ok((baked, atlas))
-    }
-
-    fn frame(&self) -> SpriteFrame {
-        SpriteFrame {
-            half: self.half * self.scale,
-            center_y: self.center_y * self.scale,
-            stretch: self.stretch,
-        }
-    }
-
-    fn layout(&self) -> AtlasLayout {
-        AtlasLayout {
-            size: self.size,
-            columns: self.columns,
-            turns: self.turns as u32,
-        }
-    }
-}
-
-/// Model space → a cell's view frame (see `AtlasCell`): turned, seen through
-/// `rotation`, centered and scaled so the frame's square fills -1..1.
-fn cell_from_model(frame: SpriteFrame, rotation: Mat4, turn: usize) -> Mat4 {
-    Mat4::from_scale(Vec3::splat(1.0 / frame.half))
-        * Mat4::from_translation(Vec3::new(0.0, -frame.center_y, 0.0))
-        * rotation
-        * Mat4::from_rotation_y(turn_angle(turn))
-}
-
-/// The quad showing cell `cell` of a `layout` atlas (keyed `key`): in the view frame's
-/// plane (x right, y up, model units, the base at the origin), textured as a baked
-/// sprite. Cells are `size / columns` texels, as `SceneRenderer::bake_atlas` cuts them.
-fn sprite_model(
-    frame: SpriteFrame,
-    layout: AtlasLayout,
-    cell: u32,
-    atlas: RgbaImage,
-    key: &str,
-) -> Result<SkinnedModel, String> {
-    let columns = layout.columns.max(1);
-    let side = (layout.size / columns) as f32 / layout.size.max(1) as f32;
-    let (column, row) = ((cell % columns) as f32, (cell / columns) as f32);
-    let (u0, v0) = (column * side, row * side);
-    let (u1, v1) = (u0 + side, v0 + side);
-    let (left, right) = (-frame.half, frame.half);
-    // Stretched up from the base (y 0), which stays on the ground.
-    let (bottom, top) = (
-        (frame.center_y - frame.half) * frame.stretch,
-        (frame.center_y + frame.half) * frame.stretch,
-    );
-    // What a sprite shows below its base (the near side of a bush, painted lower on
-    // the screen than the point it stands on) would lie under the ground the quad
-    // stands up from, hidden by it: moved towards the viewer far enough to clear the
-    // flat ground. Along the view this changes the quad's depth only, not where it shows.
-    let lift = (-bottom).max(0.0) / PITCH.tan();
-    let corner = |x: f32, y: f32, u: f32, v: f32| SkinnedVertex {
-        position: [x, y, lift],
-        normal: [0.0, 0.0, 1.0],
-        color: [1.0; 3],
-        uv: [u, v],
-        // 2: a baked sprite (premultiplied texture).
-        texture_weight: 2.0,
-        joints: [0; 4],
-        weights: [1.0, 0.0, 0.0, 0.0],
-    };
-    let vertices = vec![
-        corner(left, top, u0, v0),
-        corner(right, top, u1, v0),
-        corner(left, bottom, u0, v1),
-        corner(right, bottom, u1, v1),
-    ];
-    let texture = ModelTexture {
-        key: key.into(),
-        image: atlas,
-    };
-    flat_model(vertices, vec![0, 2, 1, 1, 2, 3], Some(texture))
-}
-
 /// Loads the ground's surfaces and hands them to the 3D layer with where each lies; on
 /// failure the ground stays painted. True when the surfaces are in place.
 fn set_ground_surfaces(
@@ -2178,12 +2118,12 @@ fn set_ground_surfaces(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     scene: &mut SceneRenderer,
-) -> bool {
-    let images = match load_ground_images(config, assets_dir) {
+) -> Option<Vec<Vec3>> {
+    let (images, fine) = match load_ground_images(config, assets_dir) {
         Ok(images) => images,
         Err(problem) => {
             tracing::error!("the ground stays painted: {problem}");
-            return false;
+            return None;
         }
     };
     let layers: Vec<GroundLayer<'_>> = images
@@ -2193,57 +2133,123 @@ fn set_ground_surfaces(
             color,
             normal,
             size: layer.size,
+            depth: layer.depth,
+            turn: layer.turn,
             glow: layer.glow,
-            glow_depth: layer.glow_depth,
+            drift: layer.drift,
+            mist: layer.mist,
+            blades: layer.blades,
+            grain: layer.grain,
         })
         .collect();
     let [low, high] = weights;
     let detail = GroundDetail {
         layers: &layers,
+        fine: fine.as_ref().map(|[blades, grain]| [blades, grain]),
         weights: [low, high],
         shade,
         brightness: config.brightness,
         relief: config.relief,
     };
     match scene.set_ground_detail(device, queue, &detail) {
-        Ok(()) => true,
+        Ok(()) => Some(
+            layers
+                .iter()
+                .map(|layer| mean_color(layer.color) * config.brightness)
+                .collect(),
+        ),
         Err(problem) => {
             tracing::error!("the ground stays painted: {problem}");
-            false
+            None
         }
     }
 }
 
-/// Every surface's color and normal map, decoded side by side and brought to the first
-/// color map's size (the GPU keeps them in arrays of one size).
+/// An sRGB image's mean color, linear; every few pixels are enough for it.
+fn mean_color(image: &RgbaImage) -> Vec3 {
+    const STEP: usize = 97;
+    let mut sum = Vec3::ZERO;
+    let mut count = 0.0f32;
+    for pixel in image.pixels.as_chunks::<4>().0.iter().step_by(STEP) {
+        sum += Vec3::from_array(
+            [0, 1, 2].map(|c| assets::srgb_to_linear(f32::from(pixel[c]) / 255.0)),
+        );
+        count += 1.0;
+    }
+    sum / count.max(1.0)
+}
+
+/// `image` made smaller, `width` x `height`: each pixel the mean of those it covers (of
+/// one, where the image is no larger).
+fn shrunk(image: &RgbaImage, width: usize, height: usize) -> RgbaImage {
+    let (from_width, from_height) = (image.width as usize, image.height as usize);
+    // The pixels a new one covers: at least one, all on the image.
+    let covered = |at: usize, from: usize, to: usize| {
+        let start = (at * from / to).min(from.saturating_sub(1));
+        start..((at + 1) * from / to).clamp(start + 1, from.max(start + 1))
+    };
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0u32; 4];
+            let mut count = 0;
+            for row in covered(y, from_height, height) {
+                for column in covered(x, from_width, width) {
+                    let index = (row * from_width + column) * 4;
+                    for (sum, &value) in sum.iter_mut().zip(&image.pixels[index..index + 4]) {
+                        *sum += u32::from(value);
+                    }
+                    count += 1;
+                }
+            }
+            pixels.extend(sum.map(|sum| (sum / count) as u8));
+        }
+    }
+    RgbaImage {
+        width: width as u32,
+        height: height as u32,
+        pixels,
+    }
+}
+
+/// A ground surface's color and normal map.
+type Surface = (RgbaImage, RgbaImage);
+
+/// Every surface's color and normal map and the fine textures, decoded side by side and
+/// brought to the first color map's size (the GPU keeps them in arrays of one size).
 fn load_ground_images(
     config: &GroundConfig,
     assets_dir: &Path,
-) -> Result<Vec<(RgbaImage, RgbaImage)>, String> {
+) -> Result<(Vec<Surface>, Option<[RgbaImage; 2]>), String> {
     let started = std::time::Instant::now();
-    let loaded = std::thread::scope(|scope| {
+    let load = |path: &str| assets::load_rgba(&assets_dir.join(path)).map_err(|e| e.to_string());
+    let (loaded, fine) = std::thread::scope(|scope| {
+        let fine = (config.fine.as_ref())
+            .map(|paths| paths.each_ref().map(|path| scope.spawn(move || load(path))));
         let workers: Vec<_> = config
             .layers
             .iter()
             .map(|layer| {
-                scope.spawn(move || -> Result<(RgbaImage, RgbaImage), String> {
-                    let load = |path: &str| {
-                        assets::load_rgba(&assets_dir.join(path)).map_err(|e| e.to_string())
-                    };
+                scope.spawn(move || -> Result<Surface, String> {
                     let mut color = load(&layer.color)?;
                     adjust_color(&mut color, layer.saturation, layer.tint);
                     Ok((color, load(&layer.normal)?))
                 })
             })
             .collect();
-        workers
+        let failed = || "a ground texture failed to decode".to_string();
+        let loaded = workers
             .into_iter()
-            .map(|worker| {
-                worker
-                    .join()
-                    .unwrap_or_else(|_| Err("a ground texture failed to decode".into()))
-            })
-            .collect::<Result<Vec<_>, String>>()
+            .map(|worker| worker.join().unwrap_or_else(|_| Err(failed())))
+            .collect::<Result<Vec<_>, String>>()?;
+        let fine = match fine {
+            Some([blades, grain]) => Some([
+                blades.join().unwrap_or_else(|_| Err(failed()))?,
+                grain.join().unwrap_or_else(|_| Err(failed()))?,
+            ]),
+            None => None,
+        };
+        Ok::<_, String>((loaded, fine))
     })?;
     let Some((first, _)) = loaded.first() else {
         return Err("no ground layers".into());
@@ -2258,12 +2264,13 @@ fn load_ground_images(
         ms = started.elapsed().as_millis(),
         "ground surfaces decoded"
     );
-    Ok(fitted)
+    let fine = fine.map(|images| images.map(|image| fit(image, width, height)));
+    Ok((fitted, fine))
 }
 
 /// Changes an sRGB image's colors in linear light: towards gray by `saturation` (1
 /// keeps them, 0 is gray of the same brightness), then times `tint`. Alpha unchanged.
-pub(crate) fn adjust_color(image: &mut RgbaImage, saturation: f32, tint: [f32; 3]) {
+fn adjust_color(image: &mut RgbaImage, saturation: f32, tint: [f32; 3]) {
     if saturation == 1.0 && tint == [1.0; 3] {
         return;
     }
@@ -2344,6 +2351,8 @@ struct GroundWeights {
     /// spreads (see [`Spread`]); and whether it changed since it was uploaded.
     shown: [RgbaImage; 2],
     stale: bool,
+    /// Each layer's mean color, linear (see [`Self::color_at`]).
+    colors: Vec<Vec3>,
 }
 
 /// The middle of weight texel (`x`, `y`), in tiles.
@@ -2395,6 +2404,7 @@ impl GroundWeights {
             images: [empty.clone(), empty.clone()],
             shown: [empty.clone(), empty],
             stale: false,
+            colors: Vec::new(),
         };
         let whole = TileRect {
             x0: 0,
@@ -2442,6 +2452,24 @@ impl GroundWeights {
             }
         }
         self.soften([x0, y0, x1, y1]);
+    }
+
+    /// The ground's color (linear) around map point `at`: its layers' mean colors as they
+    /// lie there now, `bare` where none does.
+    fn color_at(&self, at: Vec2, bare: Vec3) -> Vec3 {
+        let texel = (at * WEIGHT_TEXELS as f32).max(Vec2::ZERO);
+        let x = (texel.x as usize).min(self.width.saturating_sub(1));
+        let y = (texel.y as usize).min(self.height.saturating_sub(1));
+        let index = (y * self.width + x) * 4;
+        let mut sum = Vec3::ZERO;
+        let mut whole = 0.0f32;
+        for (layer, &color) in self.colors.iter().enumerate() {
+            let weight = f32::from(self.shown[layer / 4].pixels[index + layer % 4]) / 255.0;
+            sum += color * weight;
+            whole += weight;
+        }
+        // Weights that do not fill the texel leave the rest bare.
+        sum / whole.max(1.0) + bare * (1.0 - whole).max(0.0)
     }
 
     /// Softens the raw weights into the images over `rect` (texels: x0, y0, x1, y1) and as
@@ -2626,46 +2654,38 @@ fn box_blur<const N: usize>(
     pass(&across, (0, 1))
 }
 
-/// Darkens the ground image under each prop with a soft disc, shifted away from the sun.
-fn bake_shadows(
-    ground: &mut RgbaImage,
-    map_size: Vec2,
-    placements: &[Placement],
-    kinds: &[PropKind],
-) {
-    if map_size.x <= 0.0 || ground.width == 0 || ground.height == 0 {
+/// Darkens `ground`, `texels` pixels a tile, with every shadow.
+fn bake_shadows(ground: &mut RgbaImage, texels: f32, shadows: &[Shadow]) {
+    let whole = TileRect {
+        x0: 0,
+        y0: 0,
+        x1: ground.width as usize,
+        y1: ground.height as usize,
+    };
+    for shadow in shadows {
+        bake_shadow(ground, texels, *shadow, whole);
+    }
+}
+
+/// Darkens the pixels of `within` (on the image) under `shadow` with its soft disc.
+fn bake_shadow(ground: &mut RgbaImage, texels: f32, shadow: Shadow, within: TileRect) {
+    if shadow.radius <= 0.0 {
         return;
     }
-    let texels = ground.width as f32 / map_size.x;
-    let away = -Vec2::new(sun().x, sun().z).normalize_or_zero();
-    let (width, height) = (ground.width as i64, ground.height as i64);
-    for placement in placements {
-        let radius = placement.shadow(kinds);
-        if radius <= 0.0 {
-            continue;
-        }
-        let center = (placement.position + away * radius * 0.45) * texels;
-        let reach = radius * texels;
-        let (x0, x1) = (
-            (center.x - reach).floor() as i64,
-            (center.x + reach).ceil() as i64,
-        );
-        let (y0, y1) = (
-            (center.y - reach).floor() as i64,
-            (center.y + reach).ceil() as i64,
-        );
-        for py in y0.max(0)..y1.min(height) {
-            for px in x0.max(0)..x1.min(width) {
-                let d = Vec2::new(px as f32 + 0.5, py as f32 + 0.5).distance(center) / reach;
-                if d >= 1.0 {
-                    continue;
-                }
-                let falloff = (1.0 - d * d) * (1.0 - d * d);
-                let keep = 1.0 - 0.42 * falloff;
-                let index = ((py * width + px) * 4) as usize;
-                for channel in &mut ground.pixels[index..index + 3] {
-                    *channel = (*channel as f32 * keep) as u8;
-                }
+    let (width, height) = (ground.width as usize, ground.height as usize);
+    let (center, reach) = shadow.disc(texels);
+    let area = shadow.area(texels, width, height);
+    for y in area.y0.max(within.y0)..area.y1.min(within.y1) {
+        for x in area.x0.max(within.x0)..area.x1.min(within.x1) {
+            let d = Vec2::new(x as f32 + 0.5, y as f32 + 0.5).distance(center) / reach;
+            if d >= 1.0 {
+                continue;
+            }
+            let falloff = (1.0 - d * d) * (1.0 - d * d);
+            let keep = 1.0 - 0.42 * falloff;
+            let index = (y * width + x) * 4;
+            for channel in &mut ground.pixels[index..index + 3] {
+                *channel = (*channel as f32 * keep) as u8;
             }
         }
     }
@@ -2723,9 +2743,14 @@ fn flat_vertex(
 }
 
 /// The ground: a grid over the whole map, one vertex per sample of `relief` at its
-/// height (with its normal), textured with `image`.
+/// height (with its normal), textured with `image`. Flat ground is a single square: it
+/// looks the same, and every triangle's edge costs its pixels a second time.
 fn ground_model(relief: &Relief, map_size: Vec2, image: RgbaImage) -> Result<SkinnedModel, String> {
-    let (columns, rows) = relief.grid();
+    let (columns, rows) = if relief.is_flat() {
+        (2, 2)
+    } else {
+        relief.grid()
+    };
     let mut vertices = Vec::with_capacity(columns * rows);
     for row in 0..rows {
         for column in 0..columns {
@@ -2762,7 +2787,7 @@ fn ground_model(relief: &Relief, map_size: Vec2, image: RgbaImage) -> Result<Ski
     flat_model(vertices, indices, Some(texture))
 }
 
-/// A square frame around one tile (0..1 on x and z), in its color.
+/// A white square frame around one tile (0..1 on x and z).
 fn outline_model() -> Result<SkinnedModel, String> {
     let w = OUTLINE_WIDTH;
     let bars = [
@@ -2776,12 +2801,7 @@ fn outline_model() -> Result<SkinnedModel, String> {
     for (x0, z0, x1, z1) in bars {
         let base = vertices.len() as u32;
         for (x, z) in [(x0, z0), (x1, z0), (x0, z1), (x1, z1)] {
-            vertices.push(flat_vertex(
-                Vec3::new(x, 0.0, z),
-                OUTLINE_COLOR,
-                [0.0; 2],
-                0.0,
-            ));
+            vertices.push(flat_vertex(Vec3::new(x, 0.0, z), [1.0; 3], [0.0; 2], 0.0));
         }
         indices.extend([base, base + 2, base + 1, base + 1, base + 2, base + 3]);
     }
@@ -2817,7 +2837,6 @@ patch = 2.0
 name = "oak"
 model = "models/oak.fbx"
 shadow = 0.4
-sprite = true
 
 [[kinds]]
 name = "house"
@@ -2853,7 +2872,7 @@ chance = 1.0
     fn scenery_reads_its_kinds_rules_and_ground() {
         let config = SceneryConfig::parse(SAMPLE).unwrap();
         assert_eq!(config.kinds.len(), 2);
-        assert!(config.kinds[0].sprite && !config.kinds[0].always_drawn);
+        assert!(!config.kinds[0].always_drawn);
         assert!(config.kinds[1].always_drawn && config.kinds[1].faces_road);
         assert_eq!(config.rules[0].terrain, Terrain::Plains);
         assert_eq!(config.rules[1].terrain, Terrain::Village);
@@ -2936,73 +2955,6 @@ chance = 1.0
         }
     }
 
-    /// A unit box standing on the origin, as a model.
-    fn box_model() -> SkinnedModel {
-        let corners: Vec<SkinnedVertex> = (0..8)
-            .map(|i| {
-                let p = Vec3::new(
-                    if i & 1 == 0 { -0.5 } else { 0.5 },
-                    if i & 2 == 0 { 0.0 } else { 2.0 },
-                    if i & 4 == 0 { -0.5 } else { 0.5 },
-                );
-                flat_vertex(p, [1.0; 3], [0.0; 2], 0.0)
-            })
-            .collect();
-        flat_model(corners, vec![0, 1, 2, 4, 5, 6, 3, 7, 2], None).unwrap()
-    }
-
-    #[test]
-    fn sprites_take_the_nearest_turn_and_fill_their_cells() {
-        assert_eq!(nearest_turn(0.0), 0);
-        assert_eq!(nearest_turn(std::f32::consts::TAU - 0.01), 0);
-        assert_eq!(nearest_turn(turn_angle(2) + 0.1), 2);
-        assert_eq!(nearest_turn(-turn_angle(1)), SPRITE_TURNS - 1);
-        let model = box_model();
-        let rotation = IsoCamera::rotation_at(START_YAW);
-        let frame = sprite_frame(&model, rotation);
-        let bounds = model.bounds();
-        for turn in 0..SPRITE_TURNS {
-            let cell = cell_from_model(frame, rotation, turn);
-            for i in 0..8 {
-                let corner = Vec3::new(
-                    if i & 1 == 0 {
-                        bounds.min.x
-                    } else {
-                        bounds.max.x
-                    },
-                    if i & 2 == 0 {
-                        bounds.min.y
-                    } else {
-                        bounds.max.y
-                    },
-                    if i & 4 == 0 {
-                        bounds.min.z
-                    } else {
-                        bounds.max.z
-                    },
-                );
-                let p = cell.transform_point3(corner);
-                assert!(p.x.abs() <= 1.0 && p.y.abs() <= 1.0, "{p}");
-                assert!(p.z.abs() <= 2.0, "{p}");
-            }
-        }
-        // The quad covers its own cell of the atlas, second row first.
-        let layout = AtlasLayout {
-            size: ATLAS_SIZE,
-            columns: ATLAS_COLUMNS,
-            turns: SPRITE_TURNS as u32,
-        };
-        let quad =
-            sprite_model(frame, layout, 11, RgbaImage::solid(1, 1, [0; 4]), "atlas").unwrap();
-        let side = (ATLAS_SIZE / ATLAS_COLUMNS) as f32 / ATLAS_SIZE as f32;
-        for vertex in quad.vertices() {
-            for c in vertex.uv {
-                assert!((side - 1e-5..=2.0 * side + 1e-5).contains(&c), "{c}");
-            }
-            assert_eq!(vertex.texture_weight, 2.0);
-        }
-    }
-
     #[test]
     fn shadows_darken_under_props_only() {
         let config = SceneryConfig::parse(SAMPLE).unwrap();
@@ -3013,8 +2965,9 @@ chance = 1.0
             turn: 0.0,
             scale: Vec2::ONE,
             tint: [1.0; 3],
+            land: None,
         };
-        bake_shadows(&mut ground, Vec2::new(10.0, 10.0), &[oak], &config.kinds);
+        bake_shadows(&mut ground, 4.0, &[oak.shadow(&config.kinds)]);
         let pixel = |x: usize, y: usize| ground.pixels[(y * 40 + x) * 4];
         // Four texels per tile: the oak stands at texel (20, 20); the shadow leans away
         // from the sun (+x), and far corners keep their color.
@@ -3160,7 +3113,9 @@ normal = \"n\"
 size = 1.0
 terrain = [\"plains\"]
 land = 2
-glow = [1.0, 0.2, 0.0]
+depth = 0.2
+glow = 1.5
+mist = 3.0
 ";
         let config = SceneryConfig::parse(text).unwrap();
         let ground = config.ground.as_ref().unwrap();
@@ -3169,7 +3124,10 @@ glow = [1.0, 0.2, 0.0]
             (ground.layers[0].land, ground.layers[1].land),
             (Some(0), Some(1))
         );
-        assert_eq!(ground.layers[1].glow, [1.0, 0.2, 0.0]);
+        let last = &ground.layers[1];
+        assert_eq!((last.depth, last.glow, last.mist), (0.2, 1.5, 1.0));
+        let first = &ground.layers[0];
+        assert_eq!((first.depth, first.turn, first.drift), (0.0, 1.0, 0.0));
         let map = TerrainMap::from_rows(&vec!["........................"; 24]);
         let [low, _] = ground_weights(&map, ground);
         let side = low.width as usize;
@@ -3205,140 +3163,18 @@ glow = [1.0, 0.2, 0.0]
         }
     }
 
-    #[test]
-    fn kinds_come_from_a_model_or_baked_sprites() {
-        let text = "version = 1
-[[kinds]]
-name = \"oak\"
-model = \"models/oak.fbx\"
-[[kinds]]
-name = \"tree\"
-baked = \"models/tree/tree_sprites.toml\"
-";
-        let config = SceneryConfig::parse(text).unwrap();
-        assert_eq!(
-            config.kinds[0].source,
-            KindSource::Model("models/oak.fbx".into())
-        );
-        assert!(!config.kinds[0].sprite);
-        assert_eq!(
-            config.kinds[1].source,
-            KindSource::Baked("models/tree/tree_sprites.toml".into())
-        );
-        assert!(config.kinds[1].sprite, "baked sprites are sprites");
-        for broken in [
-            "version = 1\n[[kinds]]\nname = \"x\"",
-            "version = 1\n[[kinds]]\nname = \"x\"\nmodel = \"a\"\nbaked = \"b\"",
-        ] {
-            assert!(SceneryConfig::parse(broken).is_err(), "{broken}");
-        }
-    }
-
-    #[test]
-    fn baked_sprite_descriptions_round_trip_and_are_checked() {
-        let baked = BakedSprites {
-            version: BAKED_VERSION,
-            atlas: "tree_sprites.webp".into(),
-            size: 1536,
-            columns: 3,
-            turns: SPRITE_TURNS,
-            half: 12.5,
-            center_y: 9.25,
-            scale: 1.0,
-            stretch: 1.0,
-        };
-        assert_eq!(BakedSprites::parse(&baked.to_toml()).unwrap(), baked);
-        // Scale and stretch size the quad: twice as big, half again as tall.
-        let big = BakedSprites {
-            scale: 2.0,
-            stretch: 1.5,
-            ..baked.clone()
-        };
-        let parsed = BakedSprites::parse(&big.to_toml()).unwrap();
-        assert_eq!(parsed, big);
-        let quad = sprite_model(
-            parsed.frame(),
-            parsed.layout(),
-            0,
-            RgbaImage::solid(1, 1, [0; 4]),
-            "k",
-        )
-        .unwrap();
-        let top = quad
-            .vertices()
-            .iter()
-            .map(|v| v.position[1])
-            .fold(f32::MIN, f32::max);
-        let right = quad
-            .vertices()
-            .iter()
-            .map(|v| v.position[0])
-            .fold(f32::MIN, f32::max);
-        assert!((right - 25.0).abs() < 1e-4, "{right}");
-        assert!((top - (9.25 + 12.5) * 2.0 * 1.5).abs() < 1e-3, "{top}");
-        let layout = baked.layout();
-        assert_eq!((layout.size, layout.columns), (1536, 3));
-        // Cell 4 of 3x3: the middle; its quad covers a third of the atlas each way.
-        let quad = sprite_model(
-            baked.frame(),
-            layout,
-            4,
-            RgbaImage::solid(1, 1, [0; 4]),
-            "k",
-        )
-        .unwrap();
-        for vertex in quad.vertices() {
-            for c in vertex.uv {
-                assert!((1.0 / 3.0 - 1e-5..=2.0 / 3.0 + 1e-5).contains(&c), "{c}");
-            }
-        }
-        for broken in [
-            baked.to_toml().replace("turns = 6", "turns = 4"),
-            baked.to_toml().replace("columns = 3", "columns = 2"),
-            baked.to_toml().replace("half = 12.5", "half = 0.0"),
-        ] {
-            assert!(BakedSprites::parse(&broken).is_err(), "{broken}");
-        }
-        // One picture for every turn: each turn shows the look's first cell.
-        let picture =
-            BakedSprites::parse(&baked.to_toml().replace("turns = 6", "turns = 1")).unwrap();
-        let cells: Vec<u32> = (0..SPRITE_TURNS as u32)
-            .map(|turn| picture.layout().cell(0, turn))
-            .collect();
-        assert_eq!(cells, [0; SPRITE_TURNS]);
-        assert_eq!(layout.cell(6, 4), 10);
-        // A sprite reaching below its base stands out towards the viewer, enough that
-        // its bottom clears flat ground; one that does not stays in its plane.
-        for (center_y, lift) in [(0.5, 0.5 / PITCH.tan()), (1.5, 0.0)] {
-            let frame = SpriteFrame {
-                half: 1.0,
-                center_y,
-                stretch: 1.0,
-            };
-            let quad = sprite_model(frame, layout, 0, RgbaImage::solid(1, 1, [0; 4]), "k").unwrap();
-            for vertex in quad.vertices() {
-                assert!((vertex.position[2] - lift).abs() < 1e-5, "{center_y}");
-            }
-        }
-    }
-
     /// The plain map's scenery parses; what it places by hand stands on the map, clear
-    /// of its edges, and its swaying kinds are 3D models.
+    /// of its edges.
     #[test]
     fn the_plain_maps_props_stand_on_the_map() {
         let maps = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/maps/plain");
-        let config =
-            SceneryConfig::parse(&std::fs::read_to_string(maps.join("scenery.toml")).unwrap())
-                .unwrap();
+        let config = full_map();
         let map = TerrainMap::load(&maps.join("map.toml")).unwrap();
         let size = Vec2::new(map.width() as f32, map.height() as f32);
         assert!(!config.props.is_empty());
         for prop in &config.props {
             let inside = prop.position.min(size - prop.position);
             assert!(inside.min_element() >= PROP_EDGE_MARGIN, "{prop:?}");
-        }
-        for kind in config.kinds.iter().filter(|kind| kind.sway > 0.0) {
-            assert!(matches!(kind.source, KindSource::Model(_)) && !kind.sprite);
         }
     }
 
@@ -3362,10 +3198,37 @@ size = 2.0
         assert_eq!(prop.position, Vec2::new(3.5, 4.5));
         assert!((prop.turn - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
         assert_eq!(prop.scale, Vec2::splat(2.0));
-        // Props of unknown kinds, and sprites that sway, are refused.
+        // Props of unknown kinds are refused, and so are kinds that are no 3D models.
         assert!(SceneryConfig::parse(&text.replace("kind = \"bush\"", "kind = \"oak\"")).is_err());
-        let sprite = text.replace("sway = 0.1", "sway = 0.1\nsprite = true");
-        assert!(SceneryConfig::parse(&sprite).is_err());
+        let picture = text.replace("model = \"b.fbx\"", "sprite = \"b.webp\"");
+        assert!(SceneryConfig::parse(&picture).is_err());
+    }
+
+    /// What a kind sinks grows with the copy, and is what the flat ground cuts off.
+    #[test]
+    fn a_kind_sinks_into_the_ground() {
+        let text = "version = 1
+[[kinds]]
+name = \"tuft\"
+model = \"t.fbx\"
+size = 3.0
+sink = 0.25
+[[props]]
+kind = \"tuft\"
+at = [3.5, 4.5]
+turn = 40
+size = 2.0
+";
+        let config = SceneryConfig::parse(text).unwrap();
+        let place = config.props[0].world_from_model(&config.kinds, &Relief::flat(8, 8));
+        let cut = place.transform_point3(Vec3::Y * 0.25);
+        assert!(cut.distance(Vec3::new(3.5, 0.0, 4.5)) < 1e-5, "{cut}");
+        let foot = place.transform_point3(Vec3::ZERO);
+        let expected = -0.25 * 2.0 * 3.0 / METERS_PER_TILE;
+        assert!((foot.y - expected).abs() < 1e-5, "{foot}");
+        // Without it a model stands on its lowest point.
+        let config = SceneryConfig::parse(&text.replace("sink = 0.25\n", "")).unwrap();
+        assert_eq!(config.kinds[0].sink, 0.0);
     }
 
     /// Neighbouring props sway in phases of their own, always the same for a place.
@@ -3458,125 +3321,216 @@ land = 2
         assert_eq!(weights.shown, weights.images);
     }
 
-    /// Props take their land's look, and a look per land only where the kind has one.
+    /// A map of two lands side by side, meeting at x = 12, whose rule grows a bush with
+    /// a contact shadow on every tile of the second.
+    const TWO_LANDS: &str = r#"
+version = 1
+[ground]
+lands = [[6.0, 12.0], [18.0, 12.0]]
+border = 1.2
+[[kinds]]
+name = "bush"
+model = "bush.fbx"
+far = [{ model = "bush_far.fbx", below = 90 }, { model = "bush_dot.fbx", below = 30 }]
+shadow = 0.4
+[[kinds]]
+name = "stone"
+model = "stone.fbx"
+shadow = 0.4
+[[rules]]
+terrain = "plains"
+kinds = ["bush"]
+chance = 1.0
+land = 2
+[[rules]]
+terrain = "plains"
+kinds = ["stone"]
+chance = 1.0
+"#;
+
     #[test]
-    fn props_show_their_lands_look_in_batches_by_look_and_turn() {
-        assert_eq!(look_for(0, Some(2)), 0);
-        assert_eq!(look_for(3, None), 0);
-        assert_eq!(look_for(3, Some(0)), 1);
-        assert_eq!(look_for(3, Some(2)), 3);
-        assert_eq!(look_for(3, Some(3)), 0);
-        let prop = |kind: usize, look: usize, turn: usize| SpriteProp {
-            kind,
-            turn: turn_angle(turn),
-            position: Vec2::ZERO,
-            look,
-            base: Vec3::ZERO,
-            size: Vec2::ONE,
-            tint: [1.0; 4],
-            rank: 0.0,
+    fn a_kind_may_have_a_simpler_model_for_when_the_camera_is_far() {
+        let config = SceneryConfig::parse(TWO_LANDS).unwrap();
+        // Listed in any order, kept the farthest first.
+        let levels = [("bush_dot.fbx".into(), 30.0), ("bush_far.fbx".into(), 90.0)];
+        assert_eq!(config.kinds[0].far, levels);
+        assert!(config.kinds[1].far.is_empty());
+        let [near, far, dot] = [0, 1, 2].map(ModelId::for_test);
+        let mut batch = Batch {
+            model: near,
+            far: vec![(dot, 30.0), (far, 90.0)],
+            props: Vec::new(),
         };
-        let looks = vec![
-            None,
-            Some(vec![
-                vec![ModelId::unloaded(10), ModelId::unloaded(11)],
-                vec![ModelId::unloaded(20), ModelId::unloaded(21)],
-            ]),
-        ];
-        let props = [prop(1, 1, 0), prop(1, 0, 1), prop(1, 1, 0), prop(0, 0, 0)];
-        let batches = group_sprites(&props, &looks, START_YAW);
-        let summary: Vec<(ModelId, usize)> = batches
-            .iter()
-            .map(|batch| (batch.model, batch.props.len()))
-            .collect();
-        // Kind 0 has no sprites: its copies are left out.
-        assert_eq!(
-            summary,
-            [(ModelId::unloaded(11), 1), (ModelId::unloaded(20), 2)]
+        assert_eq!(batch.model_at(29.0), dot);
+        assert_eq!(batch.model_at(30.0), far);
+        assert_eq!(batch.model_at(89.0), far);
+        assert_eq!(batch.model_at(90.0), near);
+        batch.far.clear();
+        assert_eq!(batch.model_at(1.0), near);
+    }
+
+    #[test]
+    fn a_rule_names_a_land_the_map_has() {
+        let config = SceneryConfig::parse(TWO_LANDS).unwrap();
+        assert_eq!(config.rules[0].land, Some(1));
+        assert_eq!(config.rules[1].land, None);
+        for wrong in ["land = 0", "land = 3"] {
+            let text = TWO_LANDS.replace("land = 2", wrong);
+            assert!(SceneryConfig::parse(&text).is_err(), "{wrong}");
+        }
+    }
+
+    /// Plants stand on their own land only, and when tiles change hands they come and go
+    /// as the front reaches them, not before.
+    #[test]
+    fn plants_come_and_go_with_their_land() {
+        let config = SceneryConfig::parse(TWO_LANDS).unwrap();
+        let map = TerrainMap::from_rows(&vec!["........................"; 24]);
+        let ground = LandMap::from_points(
+            map.width(),
+            map.height(),
+            &[Vec2::new(6.0, 12.0), Vec2::new(18.0, 12.0)],
+            1.2,
         );
-    }
-
-    /// A camera turned by one sprite turn shows every copy at the turn before its own,
-    /// with its quad standing square to the new line of sight.
-    #[test]
-    fn sprites_follow_the_cameras_turn() {
-        let copy = SpriteProp {
-            kind: 0,
-            turn: turn_angle(2),
-            position: Vec2::new(4.0, 6.0),
-            look: 0,
-            base: Vec3::new(4.0, 1.0, 6.0),
-            size: Vec2::new(0.5, 0.75),
-            tint: [1.0; 4],
-            rank: 0.0,
+        let placements = place(&map, &[], &config.rules, &config.kinds);
+        let props: Vec<Prop> = placements
+            .iter()
+            .map(|placement| {
+                let stands = grows_at(Some(&ground), placement.land, placement.position);
+                Prop {
+                    position: Vec3::new(placement.position.x, 0.0, placement.position.y),
+                    instance: PropInstance::new(Mat4::IDENTITY, [1.0; 4]),
+                    middle: Vec3::ZERO,
+                    extent: 0.0,
+                    rank: 0.0,
+                    land: placement.land,
+                    shadow: placement.shadow(&config.kinds),
+                    stands,
+                    will_stand: stands,
+                }
+            })
+            .collect();
+        let shadows = |props: &[Prop]| -> Vec<Shadow> {
+            (props.iter().filter(|prop| prop.stands))
+                .map(|prop| prop.shadow)
+                .collect()
         };
-        assert_eq!(copy.shown_turn(START_YAW), 2);
-        assert_eq!(copy.shown_turn(START_YAW + turn_angle(1)), 1);
-        assert_eq!(copy.shown_turn(START_YAW - turn_angle(3)), 5);
-        for yaw in [START_YAW, 2.0, -2.5] {
-            let world_from_sprite = Mat4::from_cols_array_2d(&copy.instance(yaw).world_from_model);
-            // The quad's own +Z (its face) points at the eye; its up stays upright-ish
-            // (in the view's up) and its base is lifted towards the eye.
-            let face = world_from_sprite.transform_vector3(Vec3::Z).normalize();
-            assert!(
-                face.abs_diff_eq(IsoCamera::eye_direction_at(yaw), 1e-5),
-                "{face}"
+        let shade = Shade::new(192, 192, Vec2::splat(24.0), &shadows(&props));
+        let mut scenery = Scenery {
+            batches: vec![Batch {
+                model: ModelId::for_test(0),
+                far: Vec::new(),
+                props,
+            }],
+            lands: Some(Lands {
+                map: ground,
+                weights: None,
+                spread: None,
+            }),
+            uploaded: Vec::new(),
+            ground: None,
+            shade: Some(shade),
+            detailed: false,
+            outline: None,
+            map_size: Vec2::splat(24.0),
+            relief: Relief::flat(24, 24),
+            painted: RgbaImage::solid(1, 1, [0; 4]),
+            wind_time: 0.0,
+        };
+        let standing = |scenery: &Scenery, land: Option<usize>, near: Vec2, radius: f32| {
+            let around: Vec<bool> = scenery.batches[0]
+                .props
+                .iter()
+                .filter(|prop| prop.land == land && prop.ground_point().distance(near) <= radius)
+                .map(|prop| prop.stands)
+                .collect();
+            assert!(!around.is_empty());
+            around.iter().filter(|stands| **stands).count() as f32 / around.len() as f32
+        };
+        let (own, other) = (Vec2::new(19.0, 12.0), Vec2::new(4.5, 12.5));
+        assert_eq!(standing(&scenery, Some(1), own, 3.0), 1.0);
+        assert_eq!(standing(&scenery, Some(1), other, 3.0), 0.0);
+        assert_eq!(standing(&scenery, None, Vec2::splat(12.0), 40.0), 1.0);
+        // The shade is always that of what stands, wherever the front is.
+        let follows = |scenery: &Scenery| {
+            let shade = scenery.shade.as_ref().unwrap();
+            let anew = Shade::new(
+                192,
+                192,
+                Vec2::splat(24.0),
+                &shadows(&scenery.batches[0].props),
             );
-            let base = world_from_sprite.transform_point3(Vec3::ZERO);
-            let lifted = copy.base + IsoCamera::eye_direction_at(yaw) * SPRITE_LIFT;
-            assert!(base.abs_diff_eq(lifted, 1e-5));
+            shade.image == anew.image
+        };
+        assert!(follows(&scenery));
+        assert_eq!(scenery.shade.as_ref().unwrap().stale, None);
+
+        assert!(scenery.convert_land((4, 12), 3.5, 1));
+        assert_eq!(standing(&scenery, Some(1), other, 3.0), 0.0);
+        // The front is a tile out: the middle has turned, what lies past it has not.
+        scenery.update(1.0 / SPREAD_SPEED);
+        assert_eq!(standing(&scenery, Some(1), other, 0.7), 1.0);
+        assert!(standing(&scenery, Some(1), other, 3.0) < 0.5);
+        assert!(follows(&scenery));
+        assert!(scenery.shade.as_ref().unwrap().stale.is_some());
+        scenery.update(10.0);
+        assert!(follows(&scenery));
+        assert!(!scenery.is_changing());
+        assert_eq!(standing(&scenery, Some(1), other, 2.0), 1.0);
+        // And away again, with the land.
+        assert!(scenery.convert_land((4, 12), 3.5, 0));
+        scenery.update(10.0);
+        assert_eq!(standing(&scenery, Some(1), other, 3.0), 0.0);
+        assert_eq!(standing(&scenery, None, Vec2::splat(12.0), 40.0), 1.0);
+        assert!(follows(&scenery));
+    }
+
+    #[test]
+    fn a_rule_colors_what_it_places() {
+        let map = TerrainMap::from_rows(&["....", "...."]);
+        let text = TWO_LANDS.replace(
+            "land = 2",
+            "land = 2\ntint = [0.5, 0.5]\ncolor = [1.0, 0.5, 2.0]",
+        );
+        let config = SceneryConfig::parse(&text).unwrap();
+        let placed = place(&map, &[], &config.rules, &config.kinds);
+        assert!(!placed.is_empty());
+        for placement in placed {
+            let expected = match placement.kind {
+                0 => [0.5, 0.25, 1.0],
+                _ => [1.0; 3],
+            };
+            assert_eq!(placement.tint, expected);
         }
     }
 
-    /// Every look of every baked kind of the plain map loads, and every turn's cell
-    /// shows something. Looks kept out of the repository (`.gitignore`) may be missing.
+    /// A lawn: every tile has its square number of tufts, each in its own cell.
     #[test]
-    fn the_plain_maps_baked_looks_load() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let assets = root.join("assets");
-        let config = SceneryConfig::parse(
-            &std::fs::read_to_string(assets.join("maps/plain/scenery.toml")).unwrap(),
-        )
-        .unwrap();
-        let ignored = std::fs::read_to_string(root.join(".gitignore")).unwrap();
-        let unpublished = |path: &str| {
-            let path = format!("/assets/{path}");
-            ignored
-                .lines()
-                .map(str::trim)
-                .filter(|line| line.starts_with("/assets/"))
-                .any(|line| path.starts_with(line))
-        };
-        let lands = config.ground.as_ref().unwrap().lands.len();
-        let mut checked = 0;
-        for kind in &config.kinds {
-            let KindSource::Baked(own) = &kind.source else {
-                continue;
-            };
-            if !kind.looks.is_empty() {
-                assert_eq!(kind.looks.len(), lands, "a look per land");
-            }
-            for path in std::iter::once(own).chain(&kind.looks) {
-                if unpublished(path) && !assets.join(path).is_file() {
-                    continue;
-                }
-                let (baked, atlas) = BakedSprites::load(&assets.join(path)).unwrap();
-                let cell = (baked.size / baked.columns) as usize;
-                for turn in 0..baked.turns {
-                    let (cx, cy) = (turn % baked.columns as usize, turn / baked.columns as usize);
-                    let covered = (0..cell)
-                        .flat_map(|y| (0..cell).map(move |x| (x, y)))
-                        .filter(|&(x, y)| {
-                            let at = ((cy * cell + y) * atlas.width as usize + cx * cell + x) * 4;
-                            atlas.pixels[at + 3] > 128
-                        })
-                        .count();
-                    assert!(covered > cell * cell / 100, "{path} turn {turn}: {covered}");
-                }
-                checked += 1;
-            }
-        }
-        assert!(checked > 0);
+    fn an_even_rule_covers_its_tiles_like_a_lawn() {
+        let text = "version = 1
+[[kinds]]
+name = \"tuft\"
+model = \"t.fbx\"
+sway = 0.5
+blades = true
+[[rules]]
+terrain = \"plains\"
+kinds = [\"tuft\"]
+chance = 1.0
+per_tile = 10
+even = true
+spread = 0.5
+";
+        let config = SceneryConfig::parse(text).unwrap();
+        assert!(config.kinds[0].blades);
+        let map = TerrainMap::from_rows(&["....", "....", "...."]);
+        let placements = place(&map, &[], &config.rules, &config.kinds);
+        assert_eq!(placements.len(), 4 * 3 * 9);
+        let cells: std::collections::HashSet<(i32, i32)> = placements
+            .iter()
+            .map(|placement| (placement.position * 3.0).floor().as_ivec2().into())
+            .collect();
+        assert_eq!(cells.len(), placements.len());
     }
 
     #[test]
@@ -3619,20 +3573,6 @@ edge = 0.0
     }
 
     #[test]
-    fn looks_by_land_need_baked_sprites() {
-        let text = "version = 1
-[[kinds]]
-name = \"tree\"
-baked = \"a.toml\"
-by_land = [\"b.toml\", \"c.toml\"]
-";
-        let config = SceneryConfig::parse(text).unwrap();
-        assert_eq!(config.kinds[0].looks, ["b.toml", "c.toml"]);
-        let model = "version = 1\n[[kinds]]\nname = \"t\"\nmodel = \"a\"\nby_land = [\"b\"]";
-        assert!(SceneryConfig::parse(model).is_err());
-    }
-
-    #[test]
     fn figures_are_listed_with_their_tiles() {
         let text = "version = 1
 [[figures]]
@@ -3642,16 +3582,31 @@ player = true
 [[figures]]
 kind = \"dragon\"
 at = [28, 25]
+[[figures]]
+kind = \"knight\"
+at = [20, 25]
+neutral = true
 ";
         let config = SceneryConfig::parse(text).unwrap();
-        let placed: Vec<(&str, (usize, usize), bool)> = config
+        let placed: Vec<(&str, (usize, usize), bool, bool)> = config
             .figures()
             .iter()
-            .map(|figure| (figure.kind.as_str(), figure.tile, figure.player))
+            .map(|figure| {
+                (
+                    figure.kind.as_str(),
+                    figure.tile,
+                    figure.player,
+                    figure.neutral,
+                )
+            })
             .collect();
         assert_eq!(
             placed,
-            [("paladin", (24, 24), true), ("dragon", (28, 25), false)]
+            [
+                ("paladin", (24, 24), true, false),
+                ("dragon", (28, 25), false, false),
+                ("knight", (20, 25), false, true)
+            ]
         );
         assert!(
             SceneryConfig::parse("version = 1")
@@ -3660,6 +3615,206 @@ at = [28, 25]
                 .is_empty()
         );
         assert!(SceneryConfig::parse("version = 1\n[[figures]]\nkind = \"hero\"").is_err());
+    }
+
+    /// The shipped map's ground and relief with a full map's places and figures on it
+    /// (tests/data/plain_places.toml: what stood there until it was cleared).
+    fn full_map() -> SceneryConfig {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+        let text = read("assets/maps/plain/scenery.toml") + &read("tests/data/plain_places.toml");
+        SceneryConfig::parse(&text).unwrap()
+    }
+
+    /// The shipped map as the game walks it: its relief's mountains closed.
+    fn shipped_ground(config: &SceneryConfig) -> TerrainMap {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let mut map = TerrainMap::load(&assets.join("maps/plain/map.toml")).unwrap();
+        let relief = build_relief(config.heights.as_ref(), &map, &assets);
+        assert!(relief.is_flat(), "the plain map has no mountains");
+        map.raise_mountains(|x, y| relief.is_mountain(x, y));
+        map
+    }
+
+    /// The plain map is flat and all of it is open: the hero can walk to every place and
+    /// figure of a full map, and to every tile.
+    #[test]
+    fn the_shipped_map_is_flat_and_open_all_over() {
+        let full = full_map();
+        let map = shipped_ground(&full);
+        let hero = full.figures().iter().find(|f| f.player).unwrap().tile;
+        let ways =
+            super::super::path::PathMap::new(&map, hero, |_| super::super::path::Passage::Open);
+        let places = (full.figures().iter().map(|figure| figure.tile))
+            .chain(full.capital().map(|capital| capital.tile))
+            .chain(full.sites().iter().map(|site| site.tile))
+            .chain(full.cities().iter().map(|city| city.tile))
+            .chain(full.treasures().iter().map(|treasure| treasure.tile))
+            .chain(full.merchants().iter().map(|merchant| merchant.tile))
+            .chain(full.towers().iter().map(|tower| tower.tile))
+            .chain(full.camps().iter().map(|camp| camp.tile))
+            .chain(full.training_camps().iter().copied())
+            .chain(full.markets().iter().map(|market| market.tile))
+            .chain(full.ruins().iter().map(|ruin| ruin.tile));
+        for tile in places {
+            assert!(ways.to(tile).is_some(), "{tile:?} is out of reach");
+        }
+        for (x, y) in (0..map.height()).flat_map(|y| (0..map.width()).map(move |x| (x, y))) {
+            assert!(ways.to((x, y)).is_some(), "({x}, {y}) is cut off");
+        }
+    }
+
+    /// Draws the plain map's ground to pictures, for judging its look and its cost
+    /// without the game's window; needs a GPU, so it runs only when asked for:
+    /// `GROUND_SHOTS="start,24,24,42" cargo test --release ground_to_pictures -- --ignored
+    /// --nocapture`. Each shot is `name,x,y,zoom[,yaw degrees[,seconds]]` (the wind's
+    /// clock), split by `;`; the pictures go to `GROUND_OUT` (the temporary folder
+    /// without it), `GROUND_WIDTH` pixels wide with `GROUND_SAMPLES` samples each (1920 and
+    /// 4 without them). With `GROUND_MOVES` set it also times the view zooming in and out
+    /// by a few notches of the wheel, turning and panning from there, and draws frames of
+    /// each as it moves (`<name>_<movement><frame>`).
+    #[test]
+    #[ignore = "draws pictures on the GPU"]
+    fn ground_to_pictures() {
+        let number = |name: &str, or: u32| {
+            std::env::var(name).map_or(or, |value| value.parse::<u32>().unwrap())
+        };
+        let width = number("GROUND_WIDTH", 1920);
+        let size = [width, width * 9 / 16];
+        let samples = number("GROUND_SAMPLES", 4);
+        let instance = wgpu::Instance::default();
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        };
+        let adapter = pollster::block_on(instance.request_adapter(&options)).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let mut scene = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            samples,
+        );
+        scene.ensure_target(&device, size);
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let map = TerrainMap::load(&assets.join("maps/plain/map.toml")).unwrap();
+        // GROUND_SCENERY: another scenery file to draw (its models relative to the assets).
+        let scenery = std::env::var_os("GROUND_SCENERY").map_or_else(
+            || assets.join("maps/plain/scenery.toml"),
+            std::path::PathBuf::from,
+        );
+        let config = SceneryConfig::load(&scenery);
+        // As fine as the shipped map's painting: the shadows are baked as finely.
+        let paint = RgbaImage::solid(1536, 1536, [90, 90, 90, 255]);
+        let mut scenery = Scenery::new(
+            &map,
+            &config,
+            &[],
+            paint,
+            &assets,
+            &device,
+            &queue,
+            &mut scene,
+        );
+        let out = std::env::var_os("GROUND_OUT")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let shots = std::env::var("GROUND_SHOTS").unwrap_or_else(|_| "start,24,24,42".into());
+        for shot in shots.split(';') {
+            let mut parts = shot.split(',');
+            let name = parts.next().unwrap();
+            let numbers: Vec<f32> = parts.map(|part| part.trim().parse().unwrap()).collect();
+            let at = |index: usize, or: f32| numbers.get(index).copied().unwrap_or(or);
+            let map_size = Vec2::new(map.width() as f32, map.height() as f32);
+            let viewport = Vec2::new(size[0] as f32, size[1] as f32);
+            let mut camera = IsoCamera::new(map_size, viewport, at(2, 42.0), 5.0, 768.0);
+            camera.set_yaw(camera.yaw() + at(3, 0.0).to_radians());
+            camera.look_at(Vec2::new(at(0, 24.0), at(1, 24.0)));
+            scenery.wind_time = at(4, 10.0);
+            let mut frame = SceneFrame::default();
+            scenery.draw(&camera, None, None, &mut frame);
+            let target = scene.target_view().clone();
+            let render = |scene: &mut SceneRenderer, frame: &SceneFrame| {
+                let started = std::time::Instant::now();
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let target = crate::engine::render::FrameTarget {
+                    device: &device,
+                    queue: &queue,
+                    view: &target,
+                    width: size[0],
+                    height: size[1],
+                };
+                scene.render(&target, &mut encoder, frame);
+                queue.submit([encoder.finish()]);
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                started.elapsed().as_secs_f32() * 1000.0
+            };
+            // Drawn whole (as changed lands are): sharpened, then once more from the cache.
+            let mut whole = f32::INFINITY;
+            for _ in 0..3 {
+                scene.clear_ground_cache();
+                whole = whole.min(render(&mut scene, &frame));
+            }
+            let cached = (0..5)
+                .map(|_| render(&mut scene, &frame))
+                .fold(f32::INFINITY, f32::min);
+            println!("{name}: whole {whole:.1} ms, from the cache {cached:.1} ms");
+            let save = |scene: &SceneRenderer, name: &str| {
+                let image = scene.read_target(&device, &queue);
+                image::RgbaImage::from_raw(image.width, image.height, image.pixels)
+                    .unwrap()
+                    .save(out.join(format!("{name}.png")))
+                    .unwrap();
+            };
+            save(&scene, name);
+            if std::env::var_os("GROUND_MOVES").is_none() {
+                continue;
+            }
+            // The view moving as a player moves it, frame by frame: the average cost.
+            for movement in ["in", "out", "turn", "pan"] {
+                // At rest long enough for the ground around the view to be ready.
+                for _ in 0..8 {
+                    render(&mut scene, &frame);
+                }
+                let (mut camera, mut total, mut worst) = (camera, 0.0, 0.0_f32);
+                let mut heading = camera;
+                const FRAMES: usize = 40;
+                for index in 0..FRAMES {
+                    // Four notches or strokes, each eased towards as the map's screen does.
+                    let stroke = index % 4 == 0 && index < 16;
+                    match movement {
+                        "in" if stroke => heading.zoom_at(viewport * 0.5, heading.zoom() * 1.18),
+                        "out" if stroke => heading.zoom_at(viewport * 0.5, heading.zoom() / 1.18),
+                        "turn" if stroke => heading.set_yaw(heading.yaw() + 0.2),
+                        "pan" => camera.pan_screen(Vec2::new(14.0, 8.0)),
+                        _ => {}
+                    }
+                    if movement != "pan" {
+                        let ease = 1.0 - (-14.0_f32 / 60.0).exp();
+                        let zoom = camera.zoom() * (heading.zoom() / camera.zoom()).powf(ease);
+                        camera.zoom_at(viewport * 0.5, zoom);
+                        camera.set_yaw(camera.yaw() + (heading.yaw() - camera.yaw()) * ease);
+                    }
+                    let mut frame = SceneFrame::default();
+                    scenery.draw(&camera, None, None, &mut frame);
+                    frame.heading = (movement != "pan").then(|| Scenery::seen_by(&heading));
+                    let took = render(&mut scene, &frame);
+                    (total, worst) = (total + took, worst.max(took));
+                    if matches!(index, 4 | 10 | 16) {
+                        save(&scene, &format!("{name}_{movement}{index}"));
+                    }
+                }
+                // At rest again, until its own sharp picture is whole.
+                let mut frame = SceneFrame::default();
+                scenery.draw(&camera, None, None, &mut frame);
+                let rest: Vec<f32> = (0..20).map(|_| render(&mut scene, &frame)).collect();
+                println!(
+                    "  {movement}: {:.1} ms a frame, {worst:.1} ms at most, then {:.1} ms at most",
+                    total / FRAMES as f32,
+                    rest.iter().copied().fold(0.0, f32::max)
+                );
+            }
+        }
     }
 
     #[test]
@@ -3683,12 +3838,11 @@ items = [\"warding_stone\"]
                 cell: "front top".into()
             }]
         );
-        // The shipped map's squads all fit their leaders.
-        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/maps/plain/scenery.toml");
-        let shipped = SceneryConfig::parse(&std::fs::read_to_string(shipped).unwrap()).unwrap();
+        // A full map's squads all fit their leaders.
+        let full = full_map();
         let mut units = 0;
         let mut items = 0;
-        for figure in shipped.figures() {
+        for figure in full.figures() {
             let leader = super::super::figure::kind_named(&figure.kind).expect("known kind");
             let cell = figure
                 .cell
@@ -3707,18 +3861,36 @@ items = [\"warding_stone\"]
         }
         assert!(units > 0);
         assert!(items > 0, "someone on the map has items to win");
+        // The rival has a hero to play, and neutrals stand guard.
+        let owners = |player: bool, neutral: bool| {
+            full.figures()
+                .iter()
+                .filter(|figure| figure.player == player && figure.neutral == neutral)
+                .count()
+        };
+        assert!(owners(false, false) > 0, "the rival's");
+        assert!(owners(false, true) > 0, "neutrals");
         // Its capital stands on open ground, its garrison fits.
-        let capital = shipped.capital().expect("the shipped map has a capital");
-        let maps = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/maps/plain");
-        let map = TerrainMap::load(&maps.join("map.toml")).unwrap();
+        let capital = full.capital().expect("a capital");
+        let map = shipped_ground(&full);
         let (x, y) = capital.tile;
         assert!(super::super::path::walkable(map.get(x, y).unwrap()));
         assert!(
-            shipped
-                .figures()
+            full.figures()
                 .iter()
                 .all(|figure| figure.tile != capital.tile)
         );
+        // No hero of the rival's takes it on the first day, before the player could act.
+        let points = super::super::turns::MOVE_POINTS;
+        for hero in full.figures().iter().filter(|f| !f.player && !f.neutral) {
+            let ways = super::super::path::PathMap::new(&map, hero.tile, |_| {
+                super::super::path::Passage::Open
+            });
+            let way = ways.to(capital.tile).expect("a way to the capital");
+            let costs = super::super::path::step_costs(&map, &way);
+            let turns = super::super::turns::turns_of_steps(&costs, points, points);
+            assert!(turns.last() > Some(&0), "{} is too near", hero.kind);
+        }
         let mut garrison = super::super::squad::Garrison::default();
         for unit in &capital.garrison {
             garrison.add_named(&unit.kind, &unit.cell, None).unwrap();
@@ -3726,7 +3898,7 @@ items = [\"warding_stone\"]
         assert!(!garrison.units().is_empty());
         // Its sites are of known kinds, each on open ground of its own, away from the
         // capital; one is held by a neutral standing on it.
-        let sites = shipped.sites();
+        let sites = full.sites();
         assert!(sites.len() >= 3);
         for (index, site) in sites.iter().enumerate() {
             assert!(
@@ -3740,14 +3912,13 @@ items = [\"warding_stone\"]
             assert!(sites[..index].iter().all(|other| other.tile != site.tile));
         }
         assert!(sites.iter().any(|site| {
-            shipped
-                .figures()
+            full.figures()
                 .iter()
                 .any(|figure| !figure.player && figure.tile == site.tile)
         }));
         // Its cities stand on open ground of their own, their garrisons fit their
         // levels' places and guard them.
-        let cities = shipped.cities();
+        let cities = full.cities();
         assert!(!cities.is_empty());
         for (index, placement) in cities.iter().enumerate() {
             let (x, y) = placement.tile;
@@ -3760,8 +3931,7 @@ items = [\"warding_stone\"]
                     .all(|other| other.tile != placement.tile)
             );
             assert!(
-                shipped
-                    .figures()
+                full.figures()
                     .iter()
                     .all(|figure| figure.tile != placement.tile)
             );
@@ -3777,10 +3947,9 @@ items = [\"warding_stone\"]
         // Its treasures and bags of goods lie on open ground of their own, away from the
         // capital, the sites and the cities; each holds something known; a neutral guards
         // one of them by standing on it, others lie open.
-        let treasures = shipped.treasures();
+        let treasures = full.treasures();
         let guarded = |tile: (usize, usize)| {
-            shipped
-                .figures()
+            full.figures()
                 .iter()
                 .any(|figure| !figure.player && figure.tile == tile)
         };
@@ -3808,8 +3977,7 @@ items = [\"warding_stone\"]
                     .all(|other| other.tile != treasure.tile)
             );
             assert!(
-                shipped
-                    .figures()
+                full.figures()
                     .iter()
                     .all(|figure| !figure.player || figure.tile != treasure.tile)
             );
@@ -3827,6 +3995,185 @@ items = [\"warding_stone\"]
                     }
                 }
             }
+        }
+        // Its merchants stand on open ground of their own, away from every other place
+        // and figure, each with known wares to sell.
+        let merchants = full.merchants();
+        assert!(!merchants.is_empty());
+        for (index, merchant) in merchants.iter().enumerate() {
+            let (x, y) = merchant.tile;
+            assert!(super::super::path::walkable(map.get(x, y).unwrap()));
+            assert_ne!(merchant.tile, capital.tile);
+            assert!(sites.iter().all(|site| site.tile != merchant.tile));
+            assert!(cities.iter().all(|city| city.tile != merchant.tile));
+            assert!(treasures.iter().all(|other| other.tile != merchant.tile));
+            assert!(
+                merchants[..index]
+                    .iter()
+                    .all(|other| other.tile != merchant.tile)
+            );
+            assert!(
+                full.figures()
+                    .iter()
+                    .all(|figure| figure.tile != merchant.tile)
+            );
+            assert!(
+                full.placed_props()
+                    .filter_map(|point| map.tile_at(point.x, point.y))
+                    .all(|tile| tile != merchant.tile)
+            );
+            assert!(!merchant.wares.is_empty());
+            for item in &merchant.wares {
+                assert!(super::super::items::named(item).is_some(), "{item}");
+            }
+        }
+        // Its wizard's towers too, each with known spells, a page of them at most, a
+        // neutral one among them.
+        let towers = full.towers();
+        assert!(!towers.is_empty());
+        for (index, tower) in towers.iter().enumerate() {
+            let (x, y) = tower.tile;
+            assert!(super::super::path::walkable(map.get(x, y).unwrap()));
+            assert_ne!(tower.tile, capital.tile);
+            assert!(sites.iter().all(|site| site.tile != tower.tile));
+            assert!(cities.iter().all(|city| city.tile != tower.tile));
+            assert!(treasures.iter().all(|other| other.tile != tower.tile));
+            assert!(merchants.iter().all(|other| other.tile != tower.tile));
+            assert!(towers[..index].iter().all(|other| other.tile != tower.tile));
+            assert!(
+                full.figures()
+                    .iter()
+                    .all(|figure| figure.tile != tower.tile)
+            );
+            assert!(
+                full.placed_props()
+                    .filter_map(|point| map.tile_at(point.x, point.y))
+                    .all(|tile| tile != tower.tile)
+            );
+            let spells: Vec<_> = tower
+                .spells
+                .iter()
+                .map(|key| super::super::spells::named(key).unwrap_or_else(|| panic!("{key}")))
+                .collect();
+            assert!((1..=super::super::towers::MOST_SPELLS).contains(&spells.len()));
+            assert!(spells.iter().any(|spell| spell.mana.is_none()));
+        }
+        // Its mercenary camps too, each with known kinds this build has bodies for, a
+        // page of them at most.
+        let camps = full.camps();
+        assert!(!camps.is_empty());
+        for (index, camp) in camps.iter().enumerate() {
+            let (x, y) = camp.tile;
+            assert!(super::super::path::walkable(map.get(x, y).unwrap()));
+            assert_ne!(camp.tile, capital.tile);
+            assert!(sites.iter().all(|site| site.tile != camp.tile));
+            assert!(cities.iter().all(|city| city.tile != camp.tile));
+            assert!(treasures.iter().all(|other| other.tile != camp.tile));
+            assert!(merchants.iter().all(|other| other.tile != camp.tile));
+            assert!(towers.iter().all(|other| other.tile != camp.tile));
+            assert!(camps[..index].iter().all(|other| other.tile != camp.tile));
+            assert!(full.figures().iter().all(|figure| figure.tile != camp.tile));
+            assert!(
+                full.placed_props()
+                    .filter_map(|point| map.tile_at(point.x, point.y))
+                    .all(|tile| tile != camp.tile)
+            );
+            assert!((1..=super::super::camps::MOST_MERCENARIES).contains(&camp.mercenaries.len()));
+            for mercenary in &camp.mercenaries {
+                let kind = super::super::figure::kind_named(&mercenary.kind)
+                    .unwrap_or_else(|| panic!("{}", mercenary.kind));
+                assert!(mercenary.level >= 1);
+                assert!(kind.portrait.is_some(), "{}", mercenary.kind);
+            }
+        }
+        // Its training camps too, each on a tile of its own.
+        let training = full.training_camps();
+        assert!(!training.is_empty());
+        for (index, &tile) in training.iter().enumerate() {
+            let (x, y) = tile;
+            assert!(super::super::path::walkable(map.get(x, y).unwrap()));
+            assert_ne!(tile, capital.tile);
+            assert!(sites.iter().all(|site| site.tile != tile));
+            assert!(cities.iter().all(|city| city.tile != tile));
+            assert!(treasures.iter().all(|other| other.tile != tile));
+            assert!(merchants.iter().all(|other| other.tile != tile));
+            assert!(towers.iter().all(|other| other.tile != tile));
+            assert!(camps.iter().all(|other| other.tile != tile));
+            assert!(!training[..index].contains(&tile));
+            assert!(full.figures().iter().all(|figure| figure.tile != tile));
+            assert!(
+                full.placed_props()
+                    .filter_map(|point| map.tile_at(point.x, point.y))
+                    .all(|other| other != tile)
+            );
+        }
+        // Its resource markets too, each on a tile of its own, trading known kinds of
+        // mana, none paying more for a unit than it asks.
+        let markets = full.markets();
+        assert!(!markets.is_empty());
+        for (index, market) in markets.iter().enumerate() {
+            let tile = market.tile;
+            let (x, y) = tile;
+            assert!(super::super::path::walkable(map.get(x, y).unwrap()));
+            assert_ne!(tile, capital.tile);
+            assert!(sites.iter().all(|site| site.tile != tile));
+            assert!(cities.iter().all(|city| city.tile != tile));
+            assert!(treasures.iter().all(|other| other.tile != tile));
+            assert!(merchants.iter().all(|other| other.tile != tile));
+            assert!(towers.iter().all(|other| other.tile != tile));
+            assert!(camps.iter().all(|other| other.tile != tile));
+            assert!(!training.contains(&tile));
+            assert!(markets[..index].iter().all(|other| other.tile != tile));
+            assert!(full.figures().iter().all(|figure| figure.tile != tile));
+            assert!(
+                full.placed_props()
+                    .filter_map(|point| map.tile_at(point.x, point.y))
+                    .all(|other| other != tile)
+            );
+            assert!(!market.rates.is_empty());
+            for rate in &market.rates {
+                assert!(
+                    super::super::economy::Mana::named(&rate.kind).is_some(),
+                    "{}",
+                    rate.kind
+                );
+                assert!(rate.buy > 0 || rate.sell > 0, "{} is not traded", rate.kind);
+                assert!(rate.buy == 0 || rate.sell <= rate.buy, "{}", rate.kind);
+            }
+        }
+        // Its ruins too, each on a tile of its own, holding something known and guarded
+        // by known kinds that fit a squad's grid.
+        let ruins = full.ruins();
+        assert!(!ruins.is_empty());
+        for (index, ruin) in ruins.iter().enumerate() {
+            let tile = ruin.tile;
+            let (x, y) = tile;
+            assert!(super::super::path::walkable(map.get(x, y).unwrap()));
+            assert_ne!(tile, capital.tile);
+            assert!(sites.iter().all(|site| site.tile != tile));
+            assert!(cities.iter().all(|city| city.tile != tile));
+            assert!(treasures.iter().all(|other| other.tile != tile));
+            assert!(merchants.iter().all(|other| other.tile != tile));
+            assert!(towers.iter().all(|other| other.tile != tile));
+            assert!(camps.iter().all(|other| other.tile != tile));
+            assert!(!training.contains(&tile));
+            assert!(markets.iter().all(|other| other.tile != tile));
+            assert!(ruins[..index].iter().all(|other| other.tile != tile));
+            assert!(full.figures().iter().all(|figure| figure.tile != tile));
+            assert!(
+                full.placed_props()
+                    .filter_map(|point| map.tile_at(point.x, point.y))
+                    .all(|other| other != tile)
+            );
+            assert!(ruin.gold > 0 || !ruin.items.is_empty());
+            for item in &ruin.items {
+                assert!(super::super::items::named(item).is_some(), "{item}");
+            }
+            let mut guard = super::super::squad::Garrison::default();
+            for unit in &ruin.guard {
+                guard.add_named(&unit.kind, &unit.cell, None).unwrap();
+            }
+            assert!(!guard.units().is_empty(), "the ruins are guarded");
         }
     }
 
@@ -3869,6 +4216,84 @@ mana = { dawn = 15 }
                     ]),
                 },
             ]
+        );
+        let camp = "version = 1\n[[camps]]\nat = [5, 1]\nmercenaries = [\n\
+            { kind = \"crimson_harbinger\" },\n\
+            { kind = \"aegis_knight\", level = 3 },\n]";
+        assert_eq!(
+            SceneryConfig::parse(camp).unwrap().camps(),
+            [CampPlacement {
+                tile: (5, 1),
+                mercenaries: vec![
+                    MercenaryPlacement {
+                        kind: "crimson_harbinger".to_owned(),
+                        level: 1,
+                    },
+                    MercenaryPlacement {
+                        kind: "aegis_knight".to_owned(),
+                        level: 3,
+                    },
+                ],
+            }]
+        );
+        let market = "version = 1\n[[markets]]\nat = [8, 2]\nmana = [\n\
+            { kind = \"dawn\", buy = 10, sell = 5, stock = 40 },\n\
+            { kind = \"ash\", sell = 6 },\n]";
+        assert_eq!(
+            SceneryConfig::parse(market).unwrap().markets(),
+            [MarketPlacement {
+                tile: (8, 2),
+                rates: vec![
+                    RatePlacement {
+                        kind: "dawn".to_owned(),
+                        buy: 10,
+                        sell: 5,
+                        stock: 40,
+                    },
+                    RatePlacement {
+                        kind: "ash".to_owned(),
+                        buy: 0,
+                        sell: 6,
+                        stock: 0,
+                    },
+                ],
+            }]
+        );
+        let training = "version = 1\n[[training_camps]]\nat = [7, 3]";
+        assert_eq!(
+            SceneryConfig::parse(training).unwrap().training_camps(),
+            [(7, 3)]
+        );
+        let tower = "version = 1\n[[towers]]\nat = [6, 2]\nspells = [\"hailstorm\"]";
+        assert_eq!(
+            SceneryConfig::parse(tower).unwrap().towers(),
+            [TowerPlacement {
+                tile: (6, 2),
+                spells: vec!["hailstorm".to_owned()],
+            }]
+        );
+        let merchant = "version = 1\n[[merchants]]\nat = [3, 4]\nwares = [\"tempered_sword\"]";
+        assert_eq!(
+            SceneryConfig::parse(merchant).unwrap().merchants(),
+            [MerchantPlacement {
+                tile: (3, 4),
+                wares: vec!["tempered_sword".to_owned()],
+            }]
+        );
+        let ruin = "version = 1\n[[ruins]]\nat = [9, 5]\ngold = 120\n\
+            items = [\"warding_stone\"]\n\
+            guard = [{ kind = \"crimson_harbinger\", cell = \"back middle\" }]";
+        assert_eq!(
+            SceneryConfig::parse(ruin).unwrap().ruins(),
+            [RuinPlacement {
+                tile: (9, 5),
+                gold: 120,
+                items: vec!["warding_stone".to_owned()],
+                guard: vec![UnitPlacement {
+                    kind: "crimson_harbinger".to_owned(),
+                    cell: "back middle".to_owned(),
+                }],
+            }]
         );
         // A bag holds items only, a treasure riches only.
         assert!(SceneryConfig::parse("version = 1\n[[bags]]\nat = [1, 1]\ngold = 5").is_err());
@@ -3929,6 +4354,7 @@ at = [4, 5]";
         assert!(bounds.min.abs_diff_eq(Vec3::ZERO, 1e-5));
         assert!(bounds.max.abs_diff_eq(Vec3::new(48.0, 0.0, 48.0), 1e-4));
         assert_eq!(ground.textures().len(), 1);
+        assert_eq!(ground.vertices().len(), 4, "flat: a single square");
         let outline = outline_model().unwrap();
         assert!(
             outline

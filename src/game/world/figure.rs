@@ -15,15 +15,8 @@
 //! `engine::scene::iso_camera`) → the camera's clip space. The figures are lit in the
 //! camera's view frame, like the scenery.
 //!
-//! Art, with the LICENSE.txt beside each: the knight is `models/hero/knight.fbx`
-//! ("LowPoly Animated Knight" by Quaternius, CC0). Other models are used when present but
-//! not published with the game, their licenses not allowing it or unknown: the paladin
-//! `models/hero/paladin.fbx` (Mixamo's paladin, downloaded clips merged in Blender),
-//! the user's Meshy AI characters (`models/aegis_knight/`, rigged by Meshy, and five
-//! rigged in Blender, see [`standing`]),
-//! `models/hero/sword_and_shield_run.fbx` (a Mixamo character, a loader test fixture) and
-//! `models/dragon/dragon.fbx` ("BGE Dragon 2.0" by 3DHaupt); a map shows no figure whose
-//! model a checkout lacks, and tests that need them skip without them.
+//! A map shows no figure whose model a checkout lacks (models whose license does not
+//! allow publishing them stay out of the repository, see `.gitignore`).
 
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
@@ -33,11 +26,12 @@ use std::rc::Rc;
 use glam::{Mat4, Vec2, Vec3};
 
 use super::battle::{Affliction, Aid, Effect, Fighter, Reach, Side};
-use super::experience::{self, Rank};
+use super::experience::{self, Branches, Growth, Rank};
 use super::items::{self, Gear, Item, Use};
 use super::relief::Relief;
 use super::skills::{self, Skill};
 use super::squad::{Cell, Member, Squad};
+use super::turns::Owner;
 use crate::engine::model::fbx::{self, LoadOptions};
 use crate::engine::model::{Animator, ModelError, SkinnedModel};
 use crate::engine::render::scene_renderer::{ModelId, SceneFrame, SceneRenderer};
@@ -92,271 +86,39 @@ pub struct FigureKind {
     /// instead of striking (at the first level).
     pub affliction: Option<Affliction>,
     pub aid: Option<Aid>,
+    /// A spy (docs/design.md "Spies"): a hero that walks alone, leading nobody, and
+    /// scouts, steals or poisons instead of fighting.
+    pub spy: bool,
 }
 
-/// Mixamo's paladin with sword and shield: idles, runs, strikes, reels from a blow to
-/// the head and falls on its back.
-pub static PALADIN: FigureKind = FigureKind {
-    name: "Paladin",
-    model: "models/hero/paladin.fbx",
-    idle: Some("Idle"),
-    run: Some("Run"),
-    // The sword arm is fastest 0.83 s in: the blow lands then.
-    attack: Some(("Attack", 0.85)),
-    hit: Some("Hit"),
-    death: Some("Death"),
-    portrait: Some("models/hero/paladin_portrait.webp"),
-    height_tiles: 0.85,
-    facing: 0.4,
-    health: 100,
-    damage: [18, 28],
-    large: false,
-    initiative: 50,
-    reach: Reach::Melee,
-    experience: 150,
-    worth: 60,
-    gold: 60,
-    upgrade: None,
-    affliction: None,
-    // A paladin's prayer mends a wounded fighter of its squad.
-    aid: Some(Aid::Heal(30)),
-};
-
-/// The Azure Aegis Knight (the user's Meshy AI character): runs with its own clip; its
-/// idle, strike, flinch and fall are the paladin's, retargeted onto it (see its folder's
-/// SOURCES.md).
-pub static AEGIS_KNIGHT: FigureKind = FigureKind {
-    name: "Aegis Knight",
-    model: "models/aegis_knight/aegis_knight.fbx",
-    idle: Some("Idle"),
-    run: Some("Run"),
-    attack: Some(("Attack", 0.85)),
-    hit: Some("Hit"),
-    death: Some("Death"),
-    portrait: Some("models/aegis_knight/aegis_knight_portrait.webp"),
-    height_tiles: 0.85,
-    facing: 0.4,
-    health: 100,
-    damage: [18, 28],
-    large: false,
-    initiative: 50,
-    reach: Reach::Melee,
-    experience: 100,
-    worth: 35,
-    gold: 30,
-    upgrade: Some(&GILDED_AEGIS),
-    affliction: None,
-    aid: None,
-};
-
-/// One of the user's Meshy AI characters made without a skeleton (see each folder's
-/// SOURCES.md), rigged in Blender: root at the feet, torso from the waist and head from
-/// the neck (weights by height, so the pose, cloak and robe all follow), plus the arm
-/// that holds its weapon with the weapon itself (both arms for the dancer's two blades,
-/// the staff from the harbinger's hand). Five clips: it breathes and looks about, bobs
-/// as it runs, strikes with its own weapon (an axe chop, a sword cut, a halberd chop, a
-/// staff levelled at the foe, two blade slashes; the blow lands 0.75 s in), reels back
-/// when struck and falls on its back.
-const fn standing(
-    name: &'static str,
-    model: &'static str,
-    portrait: &'static str,
-    initiative: u32,
-) -> FigureKind {
-    FigureKind {
-        name,
-        model,
-        idle: Some("Idle"),
-        run: Some("Run"),
-        attack: Some(("Attack", 0.75)),
-        hit: Some("Hit"),
-        death: Some("Death"),
-        portrait: Some(portrait),
-        height_tiles: 0.85,
-        facing: 0.4,
-        health: 100,
-        damage: [18, 28],
-        large: false,
-        initiative,
-        reach: Reach::Melee,
-        experience: 120,
-        worth: 45,
-        gold: 40,
-        upgrade: None,
-        affliction: None,
-        aid: None,
-    }
-}
-
-/// An orc warlord with an axe; its war cry makes its whole squad strike harder.
-pub static IRONBOUND_WARLORD: FigureKind = FigureKind {
-    aid: Some(Aid::WarCry {
-        percent: 25,
-        turns: 2,
-    }),
-    experience: 150,
-    worth: 60,
-    gold: 60,
-    ..standing(
-        "Ironbound Warlord",
-        "models/ironbound_warlord/ironbound_warlord.fbx",
-        "models/ironbound_warlord/ironbound_warlord_portrait.webp",
-        50,
-    )
-};
-/// A gilded knight with sword and shield: what an Aegis Knight becomes with
-/// experience, so sturdier and harder-hitting.
-pub static GILDED_AEGIS: FigureKind = FigureKind {
-    health: 125,
-    damage: [22, 32],
-    experience: 160,
-    worth: 55,
-    gold: 50,
-    ..standing(
-        "Gilded Aegis",
-        "models/gilded_aegis/gilded_aegis.fbx",
-        "models/gilded_aegis/gilded_aegis_portrait.webp",
-        50,
-    )
-};
-/// A stone-armored sentinel with a spear and a tower shield: slow, and the sturdiest;
-/// a blow of its shield may stun a foe for a turn.
-pub static STONEBOUND_SENTINEL: FigureKind = FigureKind {
-    health: 130,
-    affliction: Some(Affliction::Paralysis { chance: 50 }),
-    ..standing(
-        "Stonebound Sentinel",
-        "models/stonebound_sentinel/stonebound_sentinel.fbx",
-        "models/stonebound_sentinel/stonebound_sentinel_portrait.webp",
-        35,
-    )
-};
-/// A horned, robed caster with a staff: its fire falls on the whole enemy squad, each
-/// blow weaker than a sword's.
-pub static CRIMSON_HARBINGER: FigureKind = FigureKind {
-    health: 80,
-    damage: [10, 16],
-    reach: Reach::Magic,
-    ..standing(
-        "Crimson Harbinger",
-        "models/crimson_harbinger/crimson_harbinger.fbx",
-        "models/crimson_harbinger/crimson_harbinger_portrait.webp",
-        40,
-    )
-};
-/// A dark elf with two curved blades, poisoned.
-pub static UNDERDARK_BLADE_DANCER: FigureKind = FigureKind {
-    gold: 50,
-    affliction: Some(Affliction::Poison {
-        damage: 6,
-        turns: 3,
-    }),
-    ..standing(
-        "Underdark Blade Dancer",
-        "models/underdark_blade_dancer/underdark_blade_dancer.fbx",
-        "models/underdark_blade_dancer/underdark_blade_dancer_portrait.webp",
-        60,
-    )
-};
-
-/// Every kind rigged with three bones, for tests.
+/// The game's kinds by the names maps and saves give them. *None yet:* the first units
+/// were taken out to make room for new ones (2026-12-27, docs/design.md "Units"); the
+/// tests use those (`sample_kinds`). Kinds are statics, not constants, so that each has
+/// one address: the world screen tells them apart by it.
+#[cfg(not(test))]
+static KINDS: [(&str, &FigureKind); 0] = [];
 #[cfg(test)]
-const STANDING: [&FigureKind; 5] = [
-    &IRONBOUND_WARLORD,
-    &GILDED_AEGIS,
-    &STONEBOUND_SENTINEL,
-    &CRIMSON_HARBINGER,
-    &UNDERDARK_BLADE_DANCER,
-];
-
-/// A low-poly knight, standing idle (its file also holds walking, running, sword and
-/// death clips).
-pub static KNIGHT: FigureKind = FigureKind {
-    name: "Knight",
-    model: "models/hero/knight.fbx",
-    idle: Some("Idle"),
-    run: None,
-    attack: None,
-    hit: None,
-    death: None,
-    portrait: None,
-    height_tiles: 0.85,
-    facing: -0.4,
-    health: 100,
-    damage: [15, 25],
-    large: false,
-    initiative: 50,
-    reach: Reach::Melee,
-    experience: 100,
-    worth: 35,
-    gold: 30,
-    upgrade: None,
-    affliction: None,
-    aid: None,
-};
-
-/// A dragon resting on the map ("Idel_New" is the file's own spelling). The model's
-/// head points along +X, so a turn of about -127° brings it towards the viewer and the
-/// screen's left.
-pub static DRAGON: FigureKind = FigureKind {
-    name: "Dragon",
-    model: "models/dragon/dragon.fbx",
-    idle: Some("Idel_New"),
-    run: None,
-    attack: None,
-    hit: None,
-    death: None,
-    portrait: None,
-    height_tiles: 1.0,
-    facing: -2.2,
-    health: 300,
-    damage: [30, 45],
-    large: true,
-    initiative: 35,
-    reach: Reach::Magic,
-    experience: 300,
-    worth: 150,
-    gold: 200,
-    upgrade: None,
-    affliction: None,
-    aid: None,
-};
-
-/// Every name [`kind_named`] knows.
-const KIND_NAMES: [&str; 9] = [
-    "paladin",
-    "aegis_knight",
-    "ironbound_warlord",
-    "gilded_aegis",
-    "stonebound_sentinel",
-    "crimson_harbinger",
-    "underdark_blade_dancer",
-    "knight",
-    "dragon",
-];
+pub use super::sample_kinds::*;
 
 /// The name [`kind_named`] gives `kind` by (for saves).
 pub fn kind_name(kind: &'static FigureKind) -> Option<&'static str> {
-    KIND_NAMES
-        .into_iter()
-        .find(|name| kind_named(name).is_some_and(|named| std::ptr::eq(named, kind)))
+    KINDS
+        .iter()
+        .find(|(_, known)| std::ptr::eq(*known, kind))
+        .map(|(name, _)| *name)
 }
 
-/// The kind a map's `scenery.toml` names in `[[figures]] kind`. Kinds are statics, not
-/// constants, so that each has one address: the world screen tells them apart by it.
+/// The kind a map's `scenery.toml` names in `[[figures]] kind`.
 pub fn kind_named(name: &str) -> Option<&'static FigureKind> {
-    match name {
-        "paladin" => Some(&PALADIN),
-        "aegis_knight" => Some(&AEGIS_KNIGHT),
-        "ironbound_warlord" => Some(&IRONBOUND_WARLORD),
-        "gilded_aegis" => Some(&GILDED_AEGIS),
-        "stonebound_sentinel" => Some(&STONEBOUND_SENTINEL),
-        "crimson_harbinger" => Some(&CRIMSON_HARBINGER),
-        "underdark_blade_dancer" => Some(&UNDERDARK_BLADE_DANCER),
-        "knight" => Some(&KNIGHT),
-        "dragon" => Some(&DRAGON),
-        _ => None,
-    }
+    KINDS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, kind)| *kind)
+}
+
+/// Whether `kind` is a spy's (it leads nobody and takes nothing on the map).
+pub fn is_spy(kind: &FigureKind) -> bool {
+    kind.spy
 }
 
 /// Where the feet stand inside a tile (tile units from its north-west corner).
@@ -519,6 +281,9 @@ pub struct Figure {
     fallen: bool,
     /// The player commands this figure.
     pub player: bool,
+    /// Nobody's: it guards its tile and never leaves it (not the player's, nor the
+    /// rival's; see [`Self::owner`]).
+    pub neutral: bool,
     /// Health left (at most [`Self::max_health`]).
     pub health: u32,
     /// Its level and experience (see [`super::experience`]).
@@ -535,6 +300,10 @@ pub struct Figure {
     /// [`Self::wear`] and [`Self::take_off`], which keep its health and leadership in
     /// step.
     pub gear: Gear,
+    /// A spell's ward on its squad: the share (percent) of damage its fighters do not
+    /// take in battle, until its side's next turn begins (0: none; see
+    /// [`super::spells`]).
+    pub ward: u32,
 }
 
 impl Figure {
@@ -556,6 +325,7 @@ impl Figure {
             sinking: None,
             fallen: false,
             player,
+            neutral: false,
             health: model.kind.health,
             rank: Rank::FIRST,
             moves: super::turns::MOVE_POINTS,
@@ -563,6 +333,7 @@ impl Figure {
             skills: Vec::new(),
             skill_picks: 0,
             gear: Gear::default(),
+            ward: 0,
             model,
         }
     }
@@ -571,10 +342,36 @@ impl Figure {
         self.model.kind
     }
 
+    /// Whose it is: the player's, a neutral, or else the rival's.
+    pub fn owner(&self) -> Owner {
+        if self.player {
+            Owner::Player
+        } else if self.neutral {
+            Owner::Neutral
+        } else {
+            Owner::Rival
+        }
+    }
+
     /// Its health when whole, at its level, with its skills and the items it wears.
     pub fn max_health(&self) -> u32 {
         let base = experience::at_level(self.model.kind.health, self.rank.level);
         skills::more(skills::hero_health(base, &self.skills), self.gear.health())
+    }
+
+    /// It gains `points` of experience as a hero does (see [`experience::gain`]): only
+    /// levels, each one adding to its squad's leadership and letting it learn a skill
+    /// (chosen on the map). Growing heals it whole. Returns how it grew.
+    pub fn gain_experience(&mut self, points: u32) -> Growth {
+        let before = self.rank.level;
+        let (_, growth) = experience::gain(self.kind(), &mut self.rank, points, Branches::Hero);
+        if growth.grew() {
+            self.health = self.max_health();
+            self.squad.set_leader_level(self.rank.level);
+            let gained = self.rank.level.saturating_sub(before);
+            self.skill_picks = self.skill_picks.saturating_add(gained);
+        }
+        growth
     }
 
     /// The movement points it gets each turn.
@@ -639,9 +436,12 @@ impl Figure {
         Ok(healed)
     }
 
-    pub fn take_trophies(&mut self, items: Vec<&'static Item>) {
+    /// Takes `items` it won or found: into its bag when a person plays it (`carry`), to
+    /// put on in the equipment screen; worn where it has places for them when the game
+    /// plays it.
+    pub fn take_trophies(&mut self, items: Vec<&'static Item>, carry: bool) {
         for item in items {
-            if self.player {
+            if carry {
                 self.gear.carry(item);
             } else {
                 self.gear.give(item);
@@ -697,6 +497,13 @@ impl Figure {
     pub fn walk(&mut self, points: impl IntoIterator<Item = Vec2>) {
         self.path = points.into_iter().collect();
         self.choose_clip();
+    }
+
+    /// Stops the walk at the next of its points, and returns how many it leaves out.
+    pub fn halt(&mut self) -> usize {
+        let left_out = self.path.len().saturating_sub(1);
+        self.path.truncate(1);
+        left_out
     }
 
     pub fn is_walking(&self) -> bool {
@@ -919,393 +726,17 @@ mod tests {
 
     #[test]
     fn every_kind_is_found_by_the_name_it_is_saved_by() {
-        for name in KIND_NAMES {
+        for (name, _) in KINDS {
             let kind = kind_named(name).expect(name);
             assert_eq!(kind_name(kind), Some(name));
         }
         assert!(kind_named("griffin").is_none());
     }
 
-    fn load(kind: &FigureKind) -> SkinnedModel {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join(kind.model);
-        fbx::load_with(&path, LoadOptions::default()).unwrap()
-    }
-
-    /// The model of `kind` if this checkout has it (some are not published).
-    fn load_if_present(kind: &FigureKind) -> Option<SkinnedModel> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join(kind.model);
-        if !path.is_file() {
-            eprintln!("skipped: {} is not in this checkout", kind.model);
-            return None;
-        }
-        Some(fbx::load_with(&path, LoadOptions::default()).unwrap())
-    }
-
-    fn distinct_colors(model: &SkinnedModel) -> Vec<[u32; 3]> {
-        let mut colors: Vec<[u32; 3]> = model
-            .vertices()
-            .iter()
-            .map(|v| v.color.map(|c| (c * 1000.0).round() as u32))
-            .collect();
-        colors.sort_unstable();
-        colors.dedup();
-        colors
-    }
-
-    #[test]
-    fn the_paladin_loads_textured_with_its_five_clips() {
-        let Some(model) = load_if_present(&PALADIN) else {
-            return;
-        };
-        // Body, helmet, sword and shield, weighted to Mixamo's skeleton.
-        assert!((1..=128).contains(&model.joints().len()));
-        // The five merged clips, as long as the downloads (60 frames a second there).
-        assert_eq!(model.clips().len(), 5);
-        for (name, frames) in [
-            ("Idle", 152.0),
-            ("Attack", 136.0),
-            ("Run", 47.0),
-            ("Hit", 86.0),
-            ("Death", 131.0),
-        ] {
-            let clip = &model.clips()[model.find_clip(name).unwrap_or_else(|| panic!("{name}"))];
-            assert!(
-                (clip.duration - frames / 60.0).abs() < 0.02,
-                "{name}: {}",
-                clip.duration
-            );
-            assert!(!clip.tracks.is_empty(), "{name}");
-        }
-        // Its kind finds every role's clip, and the blow lands within the strike.
-        let clips = Clips::find(&PALADIN, &model, Path::new(PALADIN.model));
-        let (attack, impact) = clips.attack.unwrap();
-        assert!(impact < model.clips()[attack].duration);
-        assert!(clips.idle.is_some() && clips.run.is_some() && clips.hit.is_some());
-        assert!(clips.death.is_some());
-        // The color texture beside the file (WebP), 2048² there, scaled down.
-        assert_eq!(model.textures().len(), 1);
-        let texture = &model.textures()[0].image;
-        assert_eq!((texture.width, texture.height), (1024, 1024));
-        assert!(model.vertices().iter().all(|v| v.texture_weight > 0.0));
-    }
-
-    #[test]
-    fn the_paladin_stands_upright_facing_the_viewer() {
-        let Some(model) = load_if_present(&PALADIN) else {
-            return;
-        };
-        // Its rest pose is a T-pose holding sword and shield, as wide as it is tall; the
-        // feet are on the ground.
-        let bounds = model.bounds();
-        let size = bounds.size();
-        assert!(size.y > 1.5 && size.y < 2.0, "{size}");
-        assert!(bounds.min.y.abs() < size.y * 0.05, "{bounds:?}");
-        // Facing +Z: the toes are in front of the ankles.
-        let position = |name: &str| {
-            let node = model.nodes().iter().position(|node| node.name == name);
-            world_translation(&model, node.unwrap_or_else(|| panic!("{name}")))
-        };
-        for side in ["Left", "Right"] {
-            let toe = position(&format!("mixamorig:{side}ToeBase"));
-            let ankle = position(&format!("mixamorig:{side}Foot"));
-            assert!(toe.z > ankle.z + size.y * 0.03, "{side}: {toe} vs {ankle}");
-        }
-    }
-
-    #[test]
-    fn the_paladins_clips_move_the_figure_but_keep_it_in_place() {
-        if let Some(model) = load_if_present(&PALADIN) {
-            for clip in ["Idle", "Attack", "Run", "Hit"] {
-                assert_animates_in_place(&model, clip);
-            }
-        }
-    }
-
-    #[test]
-    fn the_aegis_knight_loads_with_its_own_and_borrowed_clips() {
-        let Some(model) = load_if_present(&AEGIS_KNIGHT) else {
-            return;
-        };
-        assert!((1..=128).contains(&model.joints().len()));
-        // Its own run and walk, and the paladin's four retargeted (as long as theirs).
-        assert_eq!(model.clips().len(), 6);
-        for (name, frames) in [
-            ("Run", 38.0),
-            ("Walk", 62.0),
-            ("Idle", 152.0),
-            ("Attack", 136.0),
-            ("Hit", 86.0),
-            ("Death", 131.0),
-        ] {
-            let clip = &model.clips()[model.find_clip(name).unwrap_or_else(|| panic!("{name}"))];
-            assert!(
-                (clip.duration - frames / 60.0).abs() < 0.02,
-                "{name}: {}",
-                clip.duration
-            );
-        }
-        let clips = Clips::find(&AEGIS_KNIGHT, &model, Path::new(AEGIS_KNIGHT.model));
-        assert!(clips.idle.is_some() && clips.run.is_some() && clips.attack.is_some());
-        assert!(clips.hit.is_some() && clips.death.is_some());
-        // Standing in its rest pose on the ground; the color texture beside the file.
-        let size = model.bounds().size();
-        assert!(size.y > 1.4 && size.y < 2.0, "{size}");
-        assert!(model.bounds().min.y.abs() < size.y * 0.05);
-        assert_eq!(model.textures().len(), 1);
-        let texture = &model.textures()[0].image;
-        assert_eq!((texture.width, texture.height), (1024, 1024));
-        // The borrowed clips keep it on its feet, on the spot.
-        for clip in ["Idle", "Attack", "Hit", "Run"] {
-            assert_animates_in_place(&model, clip);
-        }
-    }
-
-    #[test]
-    fn the_rigged_characters_load_light_upright_and_animated() {
-        for kind in STANDING {
-            let Some(model) = load_if_present(kind) else {
-                continue;
-            };
-            // Decimated for the map (a few faces cut where a weapon touched the body),
-            // root, torso and head plus the arms and weapon that strike, its base color
-            // beside it.
-            assert!(model.indices().len() / 3 <= 40_000, "{}", kind.model);
-            assert!((4..=5).contains(&model.joints().len()), "{}", kind.model);
-            assert_eq!(model.textures().len(), 1, "{}", kind.model);
-            // Its five clips, each role found; the blow lands within the strike.
-            assert_eq!(model.clips().len(), 5, "{}", kind.model);
-            for (name, seconds) in [
-                ("Idle", 4.0),
-                ("Run", 0.7),
-                ("Attack", 1.6),
-                ("Hit", 1.0),
-                ("Death", 1.8),
-            ] {
-                let clip =
-                    &model.clips()[model.find_clip(name).unwrap_or_else(|| panic!("{name}"))];
-                assert!(
-                    (clip.duration - seconds).abs() < 0.02,
-                    "{name}: {}",
-                    clip.duration
-                );
-            }
-            let clips = Clips::find(kind, &model, Path::new(kind.model));
-            let (attack, impact) = clips.attack.unwrap();
-            assert!(impact < model.clips()[attack].duration);
-            assert!(clips.idle.is_some() && clips.run.is_some());
-            assert!(clips.hit.is_some() && clips.death.is_some());
-            for clip in ["Idle", "Hit", "Run"] {
-                assert_animates_in_place(&model, clip);
-            }
-            // The strike lunges forward, then ends where it began.
-            let pose_at = |seconds: f32| {
-                let mut animator = Animator::new(&model);
-                animator.play(attack);
-                animator.advance(&model, seconds);
-                let joints = animator.joint_matrices(&model).to_vec();
-                model.skinned_positions(&joints).collect::<Vec<Vec3>>()
-            };
-            let (start, end) = (pose_at(0.0), pose_at(model.clips()[attack].duration - 1e-3));
-            let drift = start
-                .iter()
-                .zip(&end)
-                .map(|(a, b)| a.distance(*b))
-                .fold(0.0, f32::max);
-            assert!(drift < 0.01, "{}: drift {drift}", kind.model);
-            // The fall ends lying on its back: its mass low (the harbinger's flared robe
-            // keeps it highest, its hem standing up like a disc), and nothing (a weapon
-            // held across it, the sentinel's tower shield) higher than 60% of its
-            // standing height.
-            let mut animator = Animator::new(&model);
-            animator.cross_fade_and_hold(clips.death.unwrap(), 0.0);
-            animator.advance(&model, 5.0);
-            let joints = animator.joint_matrices(&model).to_vec();
-            let points: Vec<Vec3> = model.skinned_positions(&joints).collect();
-            let height = model.bounds().size().y;
-            let middle = points.iter().map(|p| p.y).sum::<f32>() / points.len() as f32;
-            let top = points.iter().map(|p| p.y).fold(f32::MIN, f32::max);
-            assert!(middle < height * 0.3, "{}: middle {middle}", kind.model);
-            assert!(top < height * 0.6, "{}: top {top}", kind.model);
-            // Standing on the origin, taller than deep.
-            let bounds = model.bounds();
-            let size = bounds.size();
-            assert!(bounds.min.y.abs() < 1e-3, "{}: {bounds:?}", kind.model);
-            assert!(size.y > size.z, "{}: {size}", kind.model);
-            assert!(normalization(&model).is_some());
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("assets")
-                .join(kind.portrait.unwrap());
-            assert!(path.is_file(), "{}", path.display());
-        }
-        for name in [
-            "ironbound_warlord",
-            "gilded_aegis",
-            "stonebound_sentinel",
-            "crimson_harbinger",
-            "underdark_blade_dancer",
-        ] {
-            let kind = kind_named(name).unwrap();
-            assert!(
-                STANDING
-                    .iter()
-                    .any(|standing| std::ptr::eq(*standing, kind))
-            );
-        }
-    }
-
-    #[test]
-    fn the_paladin_falls_and_stays_lying() {
-        let Some(model) = load_if_present(&PALADIN) else {
-            return;
-        };
-        let death = model.find_clip("Death").unwrap();
-        let mut animator = Animator::new(&model);
-        animator.play(model.find_clip("Idle").unwrap());
-        animator.cross_fade_and_hold(death, CROSS_FADE);
-        let height = model.bounds().size().y;
-        let top = |animator: &mut Animator| {
-            let joints = animator.joint_matrices(&model).to_vec();
-            model
-                .skinned_positions(&joints)
-                .map(|p| p.y)
-                .fold(f32::MIN, f32::max)
-        };
-        // Long after the clip's end it still lies: nothing higher than a third of the
-        // standing height, the same pose as right at the end.
-        animator.advance(&model, model.clips()[death].duration);
-        let at_end = top(&mut animator);
-        assert!(at_end < height / 3.0, "{at_end} of {height}");
-        animator.advance(&model, 10.0);
-        assert!((top(&mut animator) - at_end).abs() < 1e-4);
-    }
-
-    #[test]
-    fn the_knight_loads_with_its_skeleton_and_clip() {
-        let model = load(&KNIGHT);
-        // One mesh weighted to the knight's 28 deforming bones.
-        assert_eq!(model.joints().len(), 28);
-        assert_eq!(model.indices().len(), 956 * 3);
-        // Flat-shaded and low: few corners share a normal, so welding merges few.
-        assert!(model.vertices().len() <= model.indices().len());
-        // Twelve clips (idle, walk, run, sword, death…); the idle lasts 3⅓ s.
-        assert_eq!(model.clips().len(), 12);
-        let clip = &model.clips()[model.find_clip(KNIGHT.idle.unwrap()).unwrap()];
-        assert!((clip.duration - 3.333).abs() < 0.01, "{}", clip.duration);
-        assert!(!clip.tracks.is_empty());
-        // One color per material (armor, skin, boots; linear RGB); no texture.
-        assert_eq!(distinct_colors(&model).len(), 3);
-        assert!(model.textures().is_empty());
-        let weights_ok = model.vertices().iter().all(|v| {
-            let total: f32 = v.weights.iter().sum();
-            (total - 1.0).abs() < 1e-4
-        });
-        assert!(weights_ok);
-    }
-
-    #[test]
-    fn the_knight_stands_upright_facing_the_viewer() {
-        let model = load(&KNIGHT);
-        let bounds = model.bounds();
-        let size = bounds.size();
-        // A standing figure, centered left-right, feet near the ground.
-        assert!(size.y > size.z * 2.0, "{size}");
-        assert!(bounds.min.y.abs() < size.y * 0.05, "{bounds:?}");
-        assert!(
-            (bounds.min.x + bounds.max.x).abs() < size.x * 0.05,
-            "{bounds:?}"
-        );
-        // Facing +Z: the knee's pole target (where the knee bends towards) is in front
-        // of the knee.
-        let position = |name: &str| {
-            let node = model.nodes().iter().position(|node| node.name == name);
-            world_translation(&model, node.unwrap_or_else(|| panic!("{name}")))
-        };
-        let target = position("PoleTarget.L");
-        let knee = position("LowerLeg.L");
-        assert!(target.z > knee.z + 0.05, "{target} vs {knee}");
-    }
-
-    fn world_translation(model: &SkinnedModel, node: usize) -> Vec3 {
-        let mut matrix = Mat4::IDENTITY;
-        let mut current = Some(node);
-        while let Some(index) = current {
-            matrix = model.nodes()[index].rest.matrix() * matrix;
-            current = model.nodes()[index].parent;
-        }
-        matrix.transform_point3(Vec3::ZERO)
-    }
-
-    #[test]
-    fn the_knights_clip_moves_the_figure_but_keeps_it_in_place() {
-        assert_animates_in_place(&load(&KNIGHT), KNIGHT.idle.unwrap());
-    }
-
-    fn assert_animates_in_place(model: &SkinnedModel, clip: &str) {
-        let mut animator = Animator::new(model);
-        animator.play(model.find_clip(clip).unwrap());
-        let rest = model.bounds();
-        let rest_positions: Vec<Vec3> = model
-            .skinned_positions(Animator::new(model).joint_matrices(model))
-            .collect();
-        let centroid = |points: &[Vec3]| points.iter().copied().sum::<Vec3>() / points.len() as f32;
-        let rest_center = centroid(&rest_positions);
-        let mut moved = false;
-        for _ in 0..20 {
-            animator.advance(model, 0.17);
-            let joints = animator.joint_matrices(model).to_vec();
-            assert!(joints.iter().all(|m| m.is_finite()));
-            let positions: Vec<Vec3> = model.skinned_positions(&joints).collect();
-            // The clip stays on the spot: its mass shifts sideways by less than a fifth of
-            // the height of the rest pose (it may crouch or lean).
-            let shift = centroid(&positions) - rest_center;
-            assert!(
-                shift.x.hypot(shift.z) < rest.size().y * 0.2,
-                "{clip}: shifted {shift}"
-            );
-            let lowest = positions.iter().map(|p| p.y).fold(f32::MAX, f32::min);
-            assert!(
-                (lowest - rest.min.y).abs() < rest.size().y * 0.1,
-                "{clip}: feet stay on the ground ({lowest} vs {})",
-                rest.min.y
-            );
-            moved |= positions
-                .iter()
-                .zip(&rest_positions)
-                .any(|(a, b)| (*a - *b).length() > rest.size().y * 0.01);
-        }
-        assert!(moved, "{clip}: the clip animates");
-    }
-
-    #[test]
-    fn the_dragon_loads_textured_with_its_clips() {
-        let Some(model) = load_if_present(&DRAGON) else {
-            return;
-        };
-        assert!(model.joints().len() > 64 && model.joints().len() <= 128);
-        for clip in ["Fly_New", "Idel_New", "Run_New", "Walk_New"] {
-            let index = model.find_clip(clip).unwrap_or_else(|| panic!("{clip}"));
-            assert!(!model.clips()[index].tracks.is_empty(), "{clip}");
-        }
-        assert_eq!(
-            model.textures().len(),
-            1,
-            "the color texture next to the model"
-        );
-        let texture = &model.textures()[0].image;
-        // 4096x4096 in the file, scaled down.
-        assert_eq!((texture.width, texture.height), (1024, 1024));
-        let mut textured = model.vertices().iter().filter(|v| v.texture_weight > 0.0);
-        assert!(textured.clone().count() > model.vertices().len() / 2);
-        assert!(textured.all(|v| v.uv.iter().all(|c| (-0.01..=1.01).contains(c))));
-    }
-
     #[test]
     fn normalized_figures_stand_on_the_origin_and_are_one_unit_tall() {
-        let model = load(&KNIGHT);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/post.fbx");
+        let model = fbx::load_with(&path, LoadOptions::default()).unwrap();
         let normalize = normalization(&model).unwrap();
         let bounds = model.bounds();
         let low = normalize.transform_point3(Vec3::new(0.0, bounds.min.y, 0.0));
@@ -1322,6 +753,9 @@ mod tests {
         ));
         assert!(std::ptr::eq(kind_named("knight").unwrap(), &KNIGHT));
         assert!(std::ptr::eq(kind_named("dragon").unwrap(), &DRAGON));
+        assert!(std::ptr::eq(kind_named("spy").unwrap(), &SPY));
+        assert_eq!(kind_name(&SPY), Some("spy"));
+        assert!(is_spy(&SPY) && !is_spy(&KNIGHT));
         assert!(kind_named("griffin").is_none());
     }
 

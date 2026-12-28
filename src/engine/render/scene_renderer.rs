@@ -15,18 +15,13 @@
 //!   edges.
 //!
 //! The ground is scenery too, drawn by its own pipeline when ground detail is set (see
-//! [`GroundDetail`]): photographed surfaces (color and normal maps in texture arrays),
+//! [`GroundDetail`]): surfaces with depth (color, normal and height in texture arrays),
 //! tiled in world space without visible repeats, mixed by weight maps over the map and
 //! lit by the sun through their normals. Without detail it shows its painted texture.
 //!
 //! Each model has vertex and index buffers and, per part, the bind group of its texture
 //! (mipmapped, sRGB). Textures are shared by key across models (every tree uses the same
 //! bark), and parts without one use a 1x1 white texture.
-//!
-//! Scenery that would cost too many triangles (trees: thousands each) can be baked
-//! into sprites once ([`SceneRenderer::bake_atlas`]): rendered by the same pipeline,
-//! light and multisampling into the cells of an atlas, then drawn as camera-facing
-//! quads. The camera never turns, so a sprite looks just like its model.
 //!
 //! The target starts at 1x1 and then matches the surface size (reallocated only when
 //! that changes), so a frame without models costs no full-screen buffers. Uniform and
@@ -37,7 +32,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat2, Mat4, Vec2, Vec3};
 use wgpu::util::DeviceExt as _;
 
 use super::FrameTarget;
@@ -54,12 +49,11 @@ pub const PREFERRED_SAMPLES: u32 = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelId(usize);
 
+#[cfg(test)]
 impl ModelId {
-    /// A handle that names no uploaded model, for tests of code that only passes
-    /// handles around.
-    #[cfg(test)]
-    pub(crate) const fn unloaded(index: usize) -> Self {
-        Self(index)
+    /// A handle for tests that draw nothing.
+    pub fn for_test(slot: usize) -> Self {
+        Self(slot)
     }
 }
 
@@ -83,6 +77,15 @@ impl Default for SceneLight {
             rim: 0.08,
         }
     }
+}
+
+/// What a frame's view and light owe to its camera (see [`SceneView`] and [`SceneLight`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneCamera {
+    pub clip_from_world: Mat4,
+    pub light_from_world: Mat4,
+    pub sight_slant: Vec2,
+    pub light_direction: Vec3,
 }
 
 /// The camera and map the scenery is drawn for. World space: x and z across the map (one
@@ -115,6 +118,9 @@ pub struct SceneView {
     /// Whether the tiles the sight map has not seen (see [`SceneRenderer::set_sight`])
     /// draw dark: the ground and the scenery on them.
     pub fog: bool,
+    /// Whether the ground shows the tiles the sight map marks as within reach; only the
+    /// ground with detail draws it.
+    pub reach: bool,
 }
 
 impl Default for SceneView {
@@ -130,6 +136,7 @@ impl Default for SceneView {
             wind: Vec2::X,
             wind_time: 0.0,
             fog: false,
+            reach: false,
         }
     }
 }
@@ -176,7 +183,8 @@ pub struct PropInstance {
     /// already has its light painted in).
     pub tint: [f32; 4],
     /// The wind's hold on it (see [`Self::swaying`]): x, how far its top moves (world
-    /// units, 0: still); y, its phase (radians); z, 1 / its top's height (model units).
+    /// units, 0: still); y, its phase (radians); z, 1 / its top's height (model units); w,
+    /// 1 when it bends blade by blade (see [`Self::by_blades`]).
     pub sway: [f32; 4],
 }
 
@@ -196,6 +204,14 @@ impl PropInstance {
         if reach > 0.0 && top > 1e-6 {
             self.sway = [reach, phase, 1.0 / top, 0.0];
         }
+        self
+    }
+
+    /// A swaying copy bends like grass: each of its blades about its own root, where a
+    /// bush moves as one crown. Its model has to know its strands (see
+    /// [`SceneRenderer::create_plant_model`]).
+    pub fn by_blades(mut self) -> Self {
+        self.sway[3] = 1.0;
         self
     }
 }
@@ -221,20 +237,32 @@ struct PropBatch {
 /// Most surface layers the ground mixes: two RGBA weight maps of four.
 pub const MAX_GROUND_LAYERS: usize = 8;
 
-/// One photographed surface of the ground.
+/// One surface of the ground.
 #[derive(Debug, Clone, Copy)]
 pub struct GroundLayer<'a> {
-    /// Albedo, sRGB.
+    /// Albedo, sRGB; alpha: how much of the color shines by itself where the layer has a
+    /// `glow` (lava).
     pub color: &'a RgbaImage,
-    /// Tangent-space normal, OpenGL convention (green up the image), stored 0.5·n + 0.5;
-    /// alpha: a height (what sticks out wins where layers meet).
+    /// Tangent-space normal, OpenGL convention (green up the image), its x and y stored
+    /// 0.5·n + 0.5; blue: how much of the surface is grass or snow, which `blades` sharpen and `grain` does
+    /// not; alpha: the height, 0 the surface's lowest place and 1 its highest (what sticks out
+    /// wins where layers meet).
     pub normal: &'a RgbaImage,
     /// World units one repeat covers.
     pub size: f32,
-    /// Light its lowest places give off (linear color; zero for none), unlit by the sun.
-    pub glow: [f32; 3],
-    /// 0..1: up to which height those places glow.
-    pub glow_depth: f32,
+    /// World units from its lowest place to its highest; 0: flat as a picture.
+    pub depth: f32,
+    /// How far tiling may turn it: 1 any way, 0 not at all (surfaces with a direction).
+    pub turn: f32,
+    /// How strongly it shines where its color's alpha says so (0: not at all).
+    pub glow: f32,
+    /// How much snow the wind blows over it, and how much mist lies on it (0..1).
+    pub drift: f32,
+    pub mist: f32,
+    /// World units one repeat of the fine blades covers on its grass (0: none), and how
+    /// strongly the fine grain shows on the rest of it (0..1): see [`GroundDetail::fine`].
+    pub blades: f32,
+    pub grain: f32,
 }
 
 /// The ground's surfaces and where each of them lies (see `shaders/ground.wgsl`).
@@ -242,6 +270,10 @@ pub struct GroundLayer<'a> {
 pub struct GroundDetail<'a> {
     /// 1..=[`MAX_GROUND_LAYERS`] layers, every image the size of the first layer's color.
     pub layers: &'a [GroundLayer<'a>],
+    /// Textures that sharpen the layers seen from close by, blades of grass and grain, the
+    /// size of the layers' images. Red: half how light it is against its surroundings;
+    /// green, blue: the normal's x and y as in [`GroundLayer::normal`].
+    pub fine: Option<[&'a RgbaImage; 2]>,
     /// Linear weights over the map (texel (0, 0) at its north-west corner): layers 0..4
     /// in the first image's r, g, b, a, layers 4..8 in the second's (the same size).
     /// Where they sum to zero (water) the ground shows its own painted texture.
@@ -251,7 +283,7 @@ pub struct GroundDetail<'a> {
     pub shade: &'a RgbaImage,
     /// Multiplies the lit surfaces' colors.
     pub brightness: f32,
-    /// Scales the slopes of the normal maps (1: as photographed).
+    /// Scales the slopes of the normal maps (1: as they are).
     pub relief: f32,
 }
 
@@ -259,33 +291,43 @@ pub struct GroundDetail<'a> {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct DetailUniforms {
-    /// World units per repeat, four layers per entry.
-    sizes: [[f32; 4]; 2],
-    /// x: layer count; y: brightness; z: relief.
+    /// x: layer count; y: brightness; z: relief; w: 1 with fine textures.
     params: [f32; 4],
-    /// Each layer's glow: rgb, and a: the height up to which it glows.
-    glows: [[f32; 4]; MAX_GROUND_LAYERS],
+    /// Each layer's size, depth, turn and glow.
+    layers: [[f32; 4]; MAX_GROUND_LAYERS],
+    /// Each layer's drift and mist, four layers per entry.
+    drifts: [[f32; 4]; 2],
+    mists: [[f32; 4]; 2],
+    /// Each layer's blades and grain; z, w: unused.
+    fines: [[f32; 4]; MAX_GROUND_LAYERS],
 }
 
 impl DetailUniforms {
     fn new(detail: &GroundDetail<'_>) -> Self {
-        let mut sizes = [[1.0; 4]; 2];
-        let mut glows = [[0.0; 4]; MAX_GROUND_LAYERS];
-        for (index, layer) in detail.layers.iter().take(MAX_GROUND_LAYERS).enumerate() {
-            sizes[index / 4][index % 4] = layer.size.max(1e-3);
-            let [r, g, b] = layer.glow.map(|c| c.max(0.0));
-            glows[index] = [r, g, b, layer.glow_depth.clamp(0.01, 1.0)];
-        }
-        Self {
-            sizes,
-            glows,
+        let mut uniforms = Self {
             params: [
                 detail.layers.len().min(MAX_GROUND_LAYERS) as f32,
                 detail.brightness.max(0.0),
                 detail.relief.max(0.0),
-                0.0,
+                f32::from(u8::from(detail.fine.is_some())),
             ],
+            layers: [[1.0, 0.0, 0.0, 0.0]; MAX_GROUND_LAYERS],
+            drifts: [[0.0; 4]; 2],
+            mists: [[0.0; 4]; 2],
+            fines: [[0.0; 4]; MAX_GROUND_LAYERS],
+        };
+        for (index, layer) in detail.layers.iter().take(MAX_GROUND_LAYERS).enumerate() {
+            uniforms.layers[index] = [
+                layer.size.max(1e-3),
+                layer.depth.max(0.0),
+                layer.turn.clamp(0.0, 1.0),
+                layer.glow.max(0.0),
+            ];
+            uniforms.drifts[index / 4][index % 4] = layer.drift.clamp(0.0, 1.0);
+            uniforms.mists[index / 4][index % 4] = layer.mist.clamp(0.0, 1.0);
+            uniforms.fines[index] = [layer.blades.max(0.0), layer.grain.clamp(0.0, 1.0), 0.0, 0.0];
         }
+        uniforms
     }
 }
 
@@ -311,6 +353,14 @@ fn check_ground_detail(detail: &GroundDetail<'_>) -> Result<(), String> {
             }
         }
     }
+    for image in detail.fine.into_iter().flatten() {
+        if (image.width, image.height) != side {
+            return Err(format!(
+                "a fine ground texture is {}x{}, the layers {}x{}",
+                image.width, image.height, side.0, side.1
+            ));
+        }
+    }
     let [low, high] = detail.weights;
     if (low.width, low.height) != (high.width, high.height) {
         return Err("the two ground weight maps differ in size".into());
@@ -323,6 +373,9 @@ fn check_ground_detail(detail: &GroundDetail<'_>) -> Result<(), String> {
 pub struct SceneFrame {
     pub light: SceneLight,
     pub view: SceneView,
+    /// Where a camera that zooms or turns is coming to rest, if known: the ground is
+    /// drawn for it beforehand, so that it is sharp once there.
+    pub heading: Option<SceneCamera>,
     draws: Vec<SceneDraw>,
     joints: Vec<Mat4>,
     batches: Vec<PropBatch>,
@@ -337,6 +390,7 @@ impl SceneFrame {
         self.instances.clear();
         self.light = SceneLight::default();
         self.view = SceneView::default();
+        self.heading = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -404,26 +458,6 @@ impl SceneFrame {
     }
 }
 
-/// One view of a static model to bake into a cell of an atlas.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AtlasCell {
-    /// Uploaded with [`SceneRenderer::create_static_model`].
-    pub model: ModelId,
-    /// Model space → the cell's view frame: x and y from -1 to 1 fill the cell (y up),
-    /// z towards the viewer within -2..2. It also turns the normals into the lighting
-    /// frame, so it should rotate and scale uniformly only.
-    pub cell_from_model: Mat4,
-}
-
-/// Depth of a baked cell: view-frame z in -2..2 (towards the viewer) to 1..0. Cells
-/// frame their model by width and height; its depth may reach past 1.
-const CELL_DEPTH: Mat4 = Mat4::from_cols(
-    glam::Vec4::X,
-    glam::Vec4::Y,
-    glam::Vec4::new(0.0, 0.0, -0.25, 0.0),
-    glam::Vec4::new(0.0, 0.0, 0.5, 1.0),
-);
-
 /// One figure draw's uniform block; mirrors `Draw` in `shaders/skinned.wgsl` (no
 /// implicit padding: every member is a multiple of 16 bytes).
 #[repr(C)]
@@ -465,7 +499,7 @@ struct PropsUniforms {
     /// The ground square: corner x, z, side, line width; and its color, a 1 when shown.
     square: [f32; 4],
     square_color: [f32; 4],
-    /// The sight slant (x, z), the ground square's height, unused.
+    /// The sight slant (x, z), the ground square's height, a 1 to show the reach.
     sight: [f32; 4],
     /// The wind's direction (x, z), its time (seconds), unused.
     wind: [f32; 4],
@@ -498,7 +532,7 @@ impl PropsUniforms {
                 view.sight_slant.x,
                 view.sight_slant.y,
                 view.ground_square.map_or(0.0, |square| square.height),
-                0.0,
+                if view.reach { 1.0 } else { 0.0 },
             ],
             wind: [view.wind.x, view.wind.y, view.wind_time, 0.0],
             ring: view.ground_ring.map_or([0.0; 4], |ring| {
@@ -526,10 +560,16 @@ struct GroundKey {
 
 impl GroundKey {
     fn new(frame: &SceneFrame, changes: u64) -> Self {
-        let mut uniforms = PropsUniforms::new(&frame.view, &frame.light);
+        Self::seen(frame, &frame.view, &frame.light, changes)
+    }
+
+    /// The ground of `frame`, but by `view` and `light`.
+    fn seen(frame: &SceneFrame, view: &SceneView, light: &SceneLight, changes: u64) -> Self {
+        let mut uniforms = PropsUniforms::new(view, light);
         uniforms.square = [0.0; 4];
         uniforms.square_color = [0.0; 4];
         uniforms.sight[2] = 0.0;
+        uniforms.sight[3] = 0.0;
         uniforms.wind = [0.0; 4];
         uniforms.ring = [0.0; 4];
         uniforms.ring_color = [0.0; 4];
@@ -554,6 +594,22 @@ impl GroundKey {
 }
 
 impl GroundKey {
+    /// The ground of `frame` as the camera it is heading for will see it.
+    fn heading(frame: &SceneFrame, changes: u64) -> Option<Self> {
+        let camera = frame.heading?;
+        let view = SceneView {
+            clip_from_world: camera.clip_from_world,
+            light_from_world: camera.light_from_world,
+            sight_slant: camera.sight_slant,
+            ..frame.view
+        };
+        let light = SceneLight {
+            direction: camera.light_direction,
+            ..frame.light
+        };
+        Some(Self::seen(frame, &view, &light, changes))
+    }
+
     /// How the picture moved since `old` was drawn if the camera only panned: by whole
     /// pixels (see `IsoCamera::view`), less than `size` (the cache's) each way. An
     /// orthographic camera's pan moves every point of the picture alike, so the old
@@ -601,6 +657,69 @@ impl GroundKey {
     }
 }
 
+impl GroundKey {
+    /// How far out on the picture of `page` the edges of this frame's view lie: 1 when both
+    /// show the same part of the ground, more where this one reaches past the picture's
+    /// edges (2: as far again). Told at the ground's own height; `None` for a camera the
+    /// ground cannot be told by.
+    fn reach_on(&self, page: &GroundKey) -> Option<f32> {
+        // Orthographic cameras: clip (x, y) from the ground's (x, z) at height 0.
+        let ground = |m: &[[f32; 4]; 4]| {
+            let across = Mat2::from_cols_array(&[m[0][0], m[0][1], m[2][0], m[2][1]]);
+            (across, Vec2::new(m[3][0], m[3][1]))
+        };
+        let (now, now_at) = ground(&self.uniforms.clip_from_world);
+        let (was, was_at) = ground(&page.uniforms.clip_from_world);
+        if now.determinant().abs() < 1e-12 {
+            return None;
+        }
+        let back = now.inverse();
+        let reach = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
+            .into_iter()
+            .map(|(x, y)| was * (back * (Vec2::new(x, y) - now_at)) + was_at)
+            .fold(0.0, |far: f32, at| far.max(at.abs().max_element()));
+        reach.is_finite().then_some(reach)
+    }
+
+    /// The same ground seen by a camera that shows `span` times as much of it each way.
+    fn widened(&self, span: f32) -> GroundKey {
+        let mut wide = self.clone();
+        for column in &mut wide.uniforms.clip_from_world {
+            column[0] /= span;
+            column[1] /= span;
+        }
+        wide
+    }
+
+    /// Whether the picture of `page` shows all of this frame's view.
+    fn covered_by(&self, page: &GroundKey) -> bool {
+        self.reach_on(page).is_some_and(|reach| reach <= COVERED)
+    }
+
+    /// The ground to draw the next sharp picture of (see [`Redraw::Band`]) while the camera
+    /// goes from this frame's to `heading`: a camera that zooms out will see all it does on
+    /// its way, so it is drawn as seen from there. One that zooms in or turns sees more
+    /// until it is there: enough of that to cover the view from the middle of the way on.
+    fn next_towards(&self, heading: Option<&GroundKey>) -> GroundKey {
+        let Some(heading) = heading else {
+            return self.clone();
+        };
+        match self.reach_on(heading) {
+            Some(reach) if reach <= COVERED => heading.clone(),
+            Some(reach) => heading.widened(reach.sqrt().min(AROUND_SPAN)),
+            None => self.clone(),
+        }
+    }
+
+    /// How many pixels of the picture of `page` lie across one of this frame's (its
+    /// sharpness: under 1 it blurs).
+    fn pixels_of(&self, page: &GroundKey) -> f32 {
+        let across = |m: &[[f32; 4]; 4]| Vec3::new(m[0][0], m[1][0], m[2][0]).length();
+        let now = across(&self.uniforms.clip_from_world);
+        across(&page.uniforms.clip_from_world) / now.max(f32::MIN_POSITIVE)
+    }
+}
+
 /// A pan of the camera as the ground's cache sees it (see [`GroundKey::shift_since`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Shift {
@@ -609,9 +728,9 @@ struct Shift {
 }
 
 impl Shift {
-    /// The `shift` of the uniform `page` of `shaders/ground.wgsl`.
-    fn uniform(&self) -> [f32; 4] {
-        [self.pixels[0] as f32, self.pixels[1] as f32, 0.0, 0.0]
+    /// The `shift.xy` of the uniform `page` of `shaders/ground.wgsl`.
+    fn uniform(&self) -> [f32; 2] {
+        self.pixels.map(|pixels| pixels as f32)
     }
 
     /// The parts of a `size` picture moved by this that the old picture does not reach
@@ -637,105 +756,163 @@ impl Shift {
     }
 }
 
-/// How the ground's cache follows a frame (see [`plan_ground`]).
+/// How the ground's cache follows a frame (see [`Shown::plan`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Redraw {
-    /// It shows the frame's ground already.
+    /// The sharp picture is the frame's ground, and the one around it is ready.
     Keep,
     /// The camera panned: the picture moves, and the ground is drawn where it does not
     /// reach.
     Shift(Shift),
-    /// The ground changed otherwise (a zoom, a turn, spreading lands): drawn at a third
-    /// of the size ([`DRAFT_SCALE`]), a ninth of the cost, until it stops changing.
-    Draft,
-    /// The draft's ground stopped changing: the next band of rows of the full picture is
-    /// drawn (see [`band_rows`]), shown once all of them are.
-    Sharpen,
-    /// Drawn in full at once (there is nothing to show meanwhile).
+    /// A picture is drawn a band of rows a frame (see [`band_rows`]) and shows once whole.
+    /// While anything but a pan changes the view (a zoom, a turn, spreading lands) it is
+    /// the next sharp one: the last stays meanwhile, laid on the ground where it was
+    /// drawn, and beyond its edges the one around it shows.
+    Band {
+        /// At rest: it is the picture around the view.
+        around: bool,
+        /// Whatever was being drawn is given up.
+        anew: bool,
+    },
+    /// The sharp picture is drawn whole at once: there is nothing to show meanwhile (the
+    /// first frame, a jump).
     Full,
 }
 
-/// How many frames a draft takes to sharpen: the full picture's cost spread so that no
-/// frame bears more than this share of it.
-const SHARPEN_BANDS: u32 = 8;
+/// How many frames a picture takes: its cost spread so that no frame bears more than this
+/// share of it.
+const PAGE_BANDS: u32 = 6;
 
-/// How many times smaller a draft is than the 3D layer, each way.
-const DRAFT_SCALE: u32 = 3;
+/// How many times as much ground as the view the picture around it shows each way, in as
+/// many pixels.
+const AROUND_SPAN: f32 = 2.0;
 
-/// The rows of band `band` of a full picture `height` rows tall (see
-/// [`Redraw::Sharpen`]): the first and how many.
+/// How far out (see [`GroundKey::reach_on`]) a view lies at most on a picture that shows all of
+/// it: the camera stands on whole pixels, so that its edges may be told a pixel or two past
+/// the picture's, where the picture's last pixels do.
+const COVERED: f32 = 1.004;
+
+/// How far out the view may lie on the picture around it before
+/// that is drawn anew at rest; just drawn it is `1.0 / AROUND_SPAN`.
+const AROUND_FITS: std::ops::RangeInclusive<f32> = 0.3..=0.7;
+
+/// The sharp picture gives way to the one around it as the camera zooms out this many
+/// times: about here that one is as sharp as the screen, and both would show their border.
+const AROUND_TAKES_OVER: std::ops::Range<f32> = 1.4..1.9;
+
+/// The rows of band `band` of a picture `height` rows tall (see [`Redraw::Band`]): the first
+/// and how many.
 fn band_rows(height: u32, band: u32) -> (u32, u32) {
-    let rows = height.div_ceil(SHARPEN_BANDS);
+    let rows = height.div_ceil(PAGE_BANDS);
     let first = (band * rows).min(height);
     (first, rows.min(height - first))
 }
 
-/// How the ground's cache, showing the ground of `shown` (`draft`: a draft of it),
-/// follows a frame whose ground is `key`, the cache being `size`. A change other than a
-/// pan is drawn as a draft, and once a frame brings none, sharpened over a few frames:
-/// things that move keep moving smoothly, and what stays still turns sharp without a
-/// frame that costs as much as a full picture.
-fn plan_ground(shown: Option<&GroundKey>, draft: bool, key: &GroundKey, size: [u32; 2]) -> Redraw {
-    let Some(shown) = shown else {
-        return Redraw::Full;
-    };
-    if shown == key {
-        return if draft { Redraw::Sharpen } else { Redraw::Keep };
-    }
-    match key.shift_since(shown, size) {
-        Some(shift) if !draft => Redraw::Shift(shift),
-        _ => Redraw::Draft,
+/// A picture being drawn band by band.
+#[derive(Debug)]
+struct Drawing {
+    ground: GroundKey,
+    /// The next band to draw.
+    band: u32,
+    around: bool,
+}
+
+/// What the pages of the ground's cache show.
+#[derive(Debug, Default)]
+struct Shown {
+    /// The ground of the sharp picture; `None` until drawn.
+    sharp: Option<GroundKey>,
+    /// The ground of the picture around it.
+    around: Option<GroundKey>,
+    drawing: Option<Drawing>,
+}
+
+impl Shown {
+    /// How the pages, `size` big, follow a frame whose ground is `key`. Whatever moves
+    /// keeps moving smoothly: but for a jump no frame bears the cost of a whole picture.
+    fn plan(&self, key: &GroundKey, size: [u32; 2]) -> Redraw {
+        let Some(sharp) = &self.sharp else {
+            return Redraw::Full;
+        };
+        if sharp == key {
+            let ready = self.around.as_ref().is_some_and(|around| {
+                key.reach_on(around)
+                    .is_some_and(|reach| AROUND_FITS.contains(&reach))
+                    && around.changes == key.changes
+                    && around.uniforms.light_from_world == key.uniforms.light_from_world
+            });
+            if ready {
+                return Redraw::Keep;
+            }
+            let goes_on = self.drawing.as_ref().is_some_and(|drawing| {
+                drawing.around && drawing.ground == key.widened(AROUND_SPAN)
+            });
+            return Redraw::Band {
+                around: true,
+                anew: !goes_on,
+            };
+        }
+        if let Some(shift) = key.shift_since(sharp, size) {
+            return Redraw::Shift(shift);
+        }
+        let around = self.around.as_ref();
+        if !key.covered_by(sharp) && !around.is_some_and(|around| key.covered_by(around)) {
+            return Redraw::Full;
+        }
+        // What is being drawn is of use unless the camera went far from it. (It may show
+        // lands that spread since: they do so every frame, and it must get done.)
+        let of_use = self.drawing.as_ref().is_some_and(|drawing| {
+            !drawing.around
+                && key
+                    .reach_on(&drawing.ground)
+                    .is_some_and(|reach| reach <= AROUND_SPAN)
+        });
+        Redraw::Band {
+            around: false,
+            anew: !of_use,
+        }
     }
 }
 
-/// Which page of the ground's cache shows the ground.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Front {
-    Page(usize),
-    Draft,
-}
-
-/// The ground as `fs_main` of `shaders/ground.wgsl` last drew it (see Cache there): two
-/// pages the size of the 3D layer, so that a pan moves the front one's picture into the
-/// other, and a draft a third the size for while the ground keeps changing otherwise.
-/// The pages keep colors only: the ground's mesh gives the depth as it is shown.
+/// The ground as `fs_main` of `shaders/ground.wgsl` last drew it (see Cache there), in pages
+/// the size of the 3D layer: two for the sharp picture, one showing the last while the next
+/// is drawn into the other, and one for the ground around the view. The pages keep colors
+/// only: the ground's mesh gives the depth as it is shown.
 struct GroundCache {
     size: [u32; 2],
     pages: [GroundPage; 2],
-    draft: GroundPage,
-    /// The multisampled colors drawn into and resolved into a page: the full pages' (it
-    /// keeps a sharpening page's bands from frame to frame, so nothing else may draw
-    /// into it meanwhile) and the draft's; `None` without multisampling.
+    around: wgpu::TextureView,
+    /// The multisampled colors drawn into and resolved into a page: it keeps a picture's
+    /// bands from frame to frame, so nothing else may draw into it meanwhile. `None`
+    /// without multisampling.
     scratch: Option<wgpu::TextureView>,
-    draft_target: Option<wgpu::TextureView>,
-    /// The draft's depth while it is drawn (the full pages use the 3D layer's, which its
-    /// own pass clears again).
-    draft_depth: wgpu::TextureView,
-    /// What shows the ground.
-    front: Front,
-    /// The ground the front shows, or will once sharpened; `None` until drawn.
-    key: Option<GroundKey>,
-    /// While a draft sharpens (see [`Redraw::Sharpen`]): the next band to draw into page
-    /// 0.
-    sharpening: Option<u32>,
+    /// Their [`PageUniforms`].
+    uniforms: wgpu::Buffer,
+    /// Which page shows the sharp picture.
+    front: usize,
+    shown: Shown,
 }
 
 /// The uniform `page` of `shaders/ground.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PageUniforms {
-    /// See [`Shift::uniform`]; written as the page is moved.
+    /// The cameras the sharp picture and the one around it were drawn by.
+    sharp_from_world: [[f32; 4]; 4],
+    around_from_world: [[f32; 4]; 4],
+    /// See [`Shift::uniform`]; then 1 when there is a picture around, and the sharp one's
+    /// share where both show.
     shift: [f32; 4],
-    /// The 3D layer's size (pixels).
+    /// The 3D layer's size (pixels); 1 when the sharp picture is the frame's own, pixel for
+    /// pixel; unused.
     layer: [f32; 4],
 }
 
 struct GroundPage {
     /// The resolved color, single-sampled.
     color: wgpu::TextureView,
-    /// Its [`PageUniforms`].
-    uniforms: wgpu::Buffer,
-    /// Both, and the sampler, for `fs_cover` and `fs_shift` (group 1).
+    /// It with the page around, the uniforms and the sampler, for `fs_cover` and
+    /// `fs_shift` (group 1).
     bind_group: wgpu::BindGroup,
 }
 
@@ -748,85 +925,81 @@ impl GroundCache {
         samples: u32,
         size: [u32; 2],
     ) -> Self {
-        let page =
-            |page_size| GroundPage::new(device, layout, sampler, color_format, page_size, size);
-        let draft_size = draft_size(size);
-        let multisampled = |label, size| {
-            (samples > 1).then(|| create_texture_view(device, label, color_format, samples, size))
+        let around = create_texture_view(device, "ground around", color_format, 1, size);
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ground cache pages"),
+            size: std::mem::size_of::<PageUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let page = || {
+            let color = create_texture_view(device, "ground cache", color_format, 1, size);
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ground cache"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&color),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: uniforms.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(&around),
+                    },
+                ],
+            });
+            GroundPage { color, bind_group }
         };
         Self {
             size,
-            pages: [page(size), page(size)],
-            draft: page(draft_size),
-            scratch: multisampled("ground cache scratch", size),
-            draft_target: multisampled("ground draft", draft_size),
-            draft_depth: create_texture_view(
-                device,
-                "ground draft depth",
-                DEPTH_FORMAT,
-                samples,
-                draft_size,
-            ),
-            front: Front::Page(0),
-            key: None,
-            sharpening: None,
-        }
-    }
-
-    fn page(&self, which: Front) -> &GroundPage {
-        match which {
-            Front::Page(index) => &self.pages[index],
-            Front::Draft => &self.draft,
-        }
-    }
-}
-
-/// The size of a draft of a `size` picture.
-fn draft_size(size: [u32; 2]) -> [u32; 2] {
-    size.map(|side| side.div_ceil(DRAFT_SCALE))
-}
-
-impl GroundPage {
-    /// A page `size` big for a 3D layer `target` big.
-    fn new(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
-        color_format: wgpu::TextureFormat,
-        size: [u32; 2],
-        target: [u32; 2],
-    ) -> Self {
-        let color = create_texture_view(device, "ground cache", color_format, 1, size);
-        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ground cache page"),
-            contents: bytemuck::bytes_of(&PageUniforms {
-                shift: [0.0; 4],
-                layer: [target[0] as f32, target[1] as f32, 0.0, 0.0],
+            pages: [page(), page()],
+            scratch: (samples > 1).then(|| {
+                create_texture_view(device, "ground cache scratch", color_format, samples, size)
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ground cache"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&color),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: uniforms.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        });
-        Self {
-            color,
+            around,
             uniforms,
-            bind_group,
+            front: 0,
+            shown: Shown::default(),
+        }
+    }
+
+    /// The page that shows the sharp picture.
+    fn front(&self) -> &GroundPage {
+        &self.pages[self.front]
+    }
+
+    /// The uniforms to show the pages with in a frame whose ground is `key`, moving the
+    /// front one by `shift` meanwhile.
+    fn page_uniforms(&self, key: &GroundKey, shift: Option<Shift>) -> PageUniforms {
+        let [width, height] = self.size.map(|side| side as f32);
+        let (sharp, around) = (self.shown.sharp.as_ref(), self.shown.around.as_ref());
+        let camera = |page: Option<&GroundKey>| {
+            page.map_or([[0.0; 4]; 4], |page| page.uniforms.clip_from_world)
+        };
+        let flag = |on: bool| f32::from(u8::from(on));
+        let [right, down] = shift.map_or([0.0; 2], |shift| shift.uniform());
+        // How many times the camera has zoomed out since the sharp picture.
+        let out = sharp.map_or(1.0, |sharp| key.pixels_of(sharp));
+        let over =
+            (out - AROUND_TAKES_OVER.start) / (AROUND_TAKES_OVER.end - AROUND_TAKES_OVER.start);
+        PageUniforms {
+            sharp_from_world: camera(sharp),
+            around_from_world: camera(around),
+            shift: [
+                right,
+                down,
+                flag(around.is_some()),
+                1.0 - over.clamp(0.0, 1.0),
+            ],
+            layer: [width, height, flag(sharp == Some(key)), 0.0],
         }
     }
 }
@@ -863,6 +1036,84 @@ fn create_texture_view(
         .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+/// A pass that draws the ground into a page of its cache: `color` and what it resolves into.
+fn begin_page_pass<'encoder>(
+    encoder: &'encoder mut wgpu::CommandEncoder,
+    (color, resolve_target): (&wgpu::TextureView, Option<&wgpu::TextureView>),
+    ops: wgpu::Operations<wgpu::Color>,
+    depth: &wgpu::TextureView,
+) -> wgpu::RenderPass<'encoder> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("ground cache pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: color,
+            depth_slice: None,
+            resolve_target,
+            ops,
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(1.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    })
+}
+
+/// The ground's own look (`fs_main` of `shaders/ground.wgsl`), as it is drawn into its cache.
+struct GroundDraw<'a> {
+    pipeline: &'a wgpu::RenderPipeline,
+    detail: &'a wgpu::BindGroup,
+    instances: &'a wgpu::Buffer,
+    models: &'a [Option<GpuModel>],
+    frame: &'a SceneFrame,
+}
+
+impl GroundDraw<'_> {
+    /// Draws it within each of `areas` (x, y, width, height; empty ones nothing); the
+    /// pass's group 0 tells the camera.
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, areas: &[[u32; 4]]) {
+        pass.set_pipeline(self.pipeline);
+        pass.set_bind_group(2, self.detail, &[]);
+        pass.set_vertex_buffer(1, self.instances.slice(..));
+        for &[x, y, width, height] in areas {
+            if width > 0 && height > 0 {
+                pass.set_scissor_rect(x, y, width, height);
+                draw_ground(pass, self.models, self.frame, true);
+            }
+        }
+    }
+}
+
+/// Draws the ground's batches of `frame` with the pipeline and the frame set on `pass`;
+/// `painted` binds their own textures (group 1).
+fn draw_ground(
+    pass: &mut wgpu::RenderPass<'_>,
+    models: &[Option<GpuModel>],
+    frame: &SceneFrame,
+    painted: bool,
+) {
+    for batch in frame.batches.iter().filter(|batch| batch.ground) {
+        let Some(Some(model)) = models.get(batch.model.0) else {
+            continue;
+        };
+        if !model.baked {
+            continue;
+        }
+        pass.set_vertex_buffer(0, model.vertices.slice(..));
+        pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for part in &model.parts {
+            if painted {
+                pass.set_bind_group(1, part.texture.as_ref(), &[]);
+            }
+            pass.draw_indexed(part.indices.clone(), 0, batch.instances.clone());
+        }
+    }
+}
+
 /// Unit vector towards the light, and the ambient level.
 fn light_vector(light: &SceneLight) -> [f32; 4] {
     let direction = light.direction.normalize_or(Vec3::Z);
@@ -887,7 +1138,6 @@ struct SceneTarget {
     /// Multisampled color, resolved into `resolve`; `None` without multisampling.
     multisampled: Option<wgpu::TextureView>,
     resolve: wgpu::TextureView,
-    resolve_texture: wgpu::Texture,
     depth: wgpu::TextureView,
 }
 
@@ -903,13 +1153,16 @@ pub struct SceneRenderer {
     /// Moves the ground's cache from page to page as the camera pans (`fs_shift`).
     shift_pipeline: wgpu::RenderPipeline,
     cover_layout: wgpu::BindGroupLayout,
-    /// Reads a page of the ground's cache (a draft is smaller than the 3D layer).
+    /// Reads a page of the ground's cache where it was drawn by another camera.
     cache_sampler: wgpu::Sampler,
     detail_layout: wgpu::BindGroupLayout,
     /// The ground's detail, once set, and its weight maps (replaced in place by
     /// [`SceneRenderer::update_ground_weights`]).
     detail: Option<wgpu::BindGroup>,
     ground_weights: Option<wgpu::Texture>,
+    /// The shade of the ground's detail (replaced in place by
+    /// [`SceneRenderer::update_ground_shade`]).
+    ground_shade: Option<wgpu::Texture>,
     /// The ground with its detail, drawn when what it shows changes (see
     /// `shaders/ground.wgsl`, Cache).
     ground_cache: Option<GroundCache>,
@@ -927,8 +1180,11 @@ pub struct SceneRenderer {
     props_layout: wgpu::BindGroupLayout,
     props_uniforms: wgpu::Buffer,
     props_bind_group: wgpu::BindGroup,
-    /// What the player has seen of the map, a byte a tile (see
-    /// [`SceneRenderer::set_sight`]); 1x1 until a map sets it.
+    /// The same for the camera a page of the ground's cache is drawn by.
+    page_uniforms: wgpu::Buffer,
+    page_bind_group: wgpu::BindGroup,
+    /// What the player has seen of the map and what is within reach on it, a pair of
+    /// bytes a tile (see [`SceneRenderer::set_sight`]); 1x1 until a map sets it.
     sight: wgpu::Texture,
     sight_sampler: wgpu::Sampler,
     instance_buffer: wgpu::Buffer,
@@ -1035,14 +1291,21 @@ impl SceneRenderer {
             6 => Float32x4,
         ];
         // The scenery reads the same vertices without their joints, plus one instance
-        // (four matrix columns, a tint and the wind's hold) per copy.
-        let static_attributes = wgpu::vertex_attr_array![
+        // (four matrix columns, a tint and the wind's hold) per copy. Where a figure's
+        // vertex has its weights, a plant's has its strand (see `create_plant_model`).
+        let [position, normal, color, uv, texture_weight] = wgpu::vertex_attr_array![
             0 => Float32x3,
             1 => Float32x3,
             2 => Float32x3,
             3 => Float32x2,
             4 => Float32,
         ];
+        let strand = wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: std::mem::offset_of!(SkinnedVertex, weights) as wgpu::BufferAddress,
+            shader_location: 11,
+        };
+        let static_attributes = [position, normal, color, uv, texture_weight, strand];
         let instance_attributes = wgpu::vertex_attr_array![
             5 => Float32x4,
             6 => Float32x4,
@@ -1065,10 +1328,13 @@ impl SceneRenderer {
             color_format,
             samples,
         );
+        let props_source = include_str!("../../../shaders/props.wgsl");
+        #[cfg(test)]
+        let props_source = &shader_as_it_is("props.wgsl", props_source);
         let props_pipeline = create_pipeline(
             device,
             "scenery",
-            include_str!("../../../shaders/props.wgsl"),
+            props_source,
             "fs_main",
             &[&props_layout, &texture_layout],
             &[
@@ -1089,6 +1355,8 @@ impl SceneRenderer {
 
         let detail_layout = create_detail_layout(device);
         let ground_source = include_str!("../../../shaders/ground.wgsl");
+        #[cfg(test)]
+        let ground_source = &shader_as_it_is("ground.wgsl", ground_source);
         let ground_buffers = [
             wgpu::VertexBufferLayout {
                 array_stride: vertex_stride,
@@ -1123,7 +1391,7 @@ impl SceneRenderer {
             "ground cover",
             ground_source,
             "fs_cover",
-            &[&props_layout, &cover_layout],
+            &[&props_layout, &cover_layout, &detail_layout],
             &ground_buffers,
             color_format,
             samples,
@@ -1141,12 +1409,14 @@ impl SceneRenderer {
         let capacity = 1;
         let (uniform_buffer, uniform_bind_group) =
             create_uniforms(device, &uniform_layout, stride, capacity);
-        let props_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scenery frame uniforms"),
-            size: std::mem::size_of::<PropsUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let frame_uniforms = || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scenery frame uniforms"),
+                size: std::mem::size_of::<PropsUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
         // Linear between tile middles, so the edge of what was seen is soft.
         let sight_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sight sampler"),
@@ -1154,14 +1424,14 @@ impl SceneRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let sight = create_sight(device, queue, [1, 1], &[u8::MAX]);
-        let props_bind_group = create_props_bind_group(
-            device,
-            &props_layout,
-            &props_uniforms,
-            &sight,
-            &sight_sampler,
-        );
+        let sight = create_sight(device, queue, [1, 1], &[[u8::MAX, 0]]);
+        let frame_binding = |uniforms: &wgpu::Buffer| {
+            create_props_bind_group(device, &props_layout, uniforms, &sight, &sight_sampler)
+        };
+        let props_uniforms = frame_uniforms();
+        let props_bind_group = frame_binding(&props_uniforms);
+        let page_uniforms = frame_uniforms();
+        let page_bind_group = frame_binding(&page_uniforms);
         let instance_capacity = 256;
         let instance_buffer = create_instance_buffer(device, instance_capacity);
         let target = SceneTarget::new(device, color_format, samples, [1, 1]);
@@ -1197,6 +1467,7 @@ impl SceneRenderer {
             detail_layout,
             detail: None,
             ground_weights: None,
+            ground_shade: None,
             ground_cache: None,
             ground_changes: 0,
             uniform_layout,
@@ -1208,6 +1479,8 @@ impl SceneRenderer {
             props_layout,
             props_uniforms,
             props_bind_group,
+            page_uniforms,
+            page_bind_group,
             sight,
             sight_sampler,
             instance_buffer,
@@ -1240,6 +1513,22 @@ impl SceneRenderer {
         model: &SkinnedModel,
     ) -> ModelId {
         self.upload(device, queue, model, &model.rest_pose_vertices(), true)
+    }
+
+    /// Uploads a static model whose copies may bend blade by blade in the wind (see
+    /// [`PropInstance::by_blades`]).
+    pub fn create_plant_model(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        model: &SkinnedModel,
+    ) -> ModelId {
+        let mut vertices = model.rest_pose_vertices();
+        let strands = model.strands(&vertices);
+        for (vertex, strand) in vertices.iter_mut().zip(strands) {
+            vertex.weights = strand;
+        }
+        self.upload(device, queue, model, &vertices, true)
     }
 
     fn upload(
@@ -1325,7 +1614,7 @@ impl SceneRenderer {
         check_ground_detail(detail)?;
         let started = std::time::Instant::now();
         // Mip chains for every color and normal map, built side by side.
-        let (colors, normals): (Vec<Vec<RgbaImage>>, Vec<Vec<RgbaImage>>) =
+        let (colors, mut normals): (Vec<Vec<RgbaImage>>, Vec<Vec<RgbaImage>>) =
             std::thread::scope(|scope| {
                 let workers: Vec<_> = detail
                     .layers
@@ -1341,6 +1630,8 @@ impl SceneRenderer {
             })?
             .into_iter()
             .unzip();
+        // The fine textures lie after the layers' normals in their array.
+        normals.extend(detail.fine.into_iter().flatten().map(mip_chain));
         let array_view = |texture: &wgpu::Texture| {
             texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -1371,7 +1662,7 @@ impl SceneRenderer {
         );
         let weights = array_view(&weights_texture);
         let red: Vec<u8> = detail.shade.pixels.iter().step_by(4).copied().collect();
-        let shade = super::texture::create_texture(
+        let shade_texture = super::texture::create_texture(
             device,
             queue,
             "ground shade",
@@ -1379,8 +1670,8 @@ impl SceneRenderer {
             wgpu::TextureFormat::R8Unorm,
             1,
             &red,
-        )
-        .create_view(&wgpu::TextureViewDescriptor::default());
+        );
+        let shade = shade_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ground detail uniforms"),
             contents: bytemuck::bytes_of(&DetailUniforms::new(detail)),
@@ -1439,6 +1730,7 @@ impl SceneRenderer {
             ],
         }));
         self.ground_weights = Some(weights_texture);
+        self.ground_shade = Some(shade_texture);
         self.ground_changes += 1;
         tracing::info!(
             layers = detail.layers.len(),
@@ -1497,158 +1789,167 @@ impl SceneRenderer {
         Ok(())
     }
 
-    /// Renders `cells` into a `size` x `size` atlas of `columns` x `columns` square
-    /// cells (row by row from the top left), lit by `light` in each cell's view frame,
-    /// and reads it back: RGBA8, sRGB, premultiplied alpha (transparent around the
-    /// models). Blocks until the GPU is done; meant for load time.
-    pub fn bake_atlas(
+    /// Replaces the ground's shade (see [`GroundDetail::shade`]) from texel `from` up to
+    /// but without `to` with what `shade`, the size of the one uploaded with the detail,
+    /// has there.
+    pub fn update_ground_shade(
         &mut self,
-        device: &wgpu::Device,
         queue: &wgpu::Queue,
-        size: u32,
-        columns: u32,
-        light: &SceneLight,
-        cells: &[AtlasCell],
-    ) -> Result<RgbaImage, String> {
-        let columns = columns.max(1);
-        if cells.len() > (columns * columns) as usize {
+        shade: &RgbaImage,
+        from: [usize; 2],
+        to: [usize; 2],
+    ) -> Result<(), String> {
+        let Some(texture) = &self.ground_shade else {
+            return Err("the ground has no detail".into());
+        };
+        let size = texture.size();
+        let (width, height) = (shade.width as usize, shade.height as usize);
+        if (shade.width, shade.height) != (size.width, size.height)
+            || shade.pixels.len() != width * height * 4
+        {
             return Err(format!(
-                "{} cells do not fit {columns}x{columns}",
-                cells.len()
+                "a ground shade of {width}x{height} for one of {}x{}",
+                size.width, size.height
             ));
         }
-        let cell = (size / columns).max(1) as f32;
-        let target = SceneTarget::new(device, self.color_format, self.samples, [size, size]);
-        let uniforms = PropsUniforms::new(
-            &SceneView {
-                clip_from_world: CELL_DEPTH,
-                ..SceneView::default()
-            },
-            light,
-        );
-        queue.write_buffer(&self.props_uniforms, 0, bytemuck::bytes_of(&uniforms));
-        let instances: Vec<PropInstance> = cells
-            .iter()
-            .map(|cell| PropInstance::new(cell.cell_from_model, [1.0, 1.0, 1.0, 0.0]))
+        let [x0, y0] = from;
+        let (x1, y1) = (to[0].min(width), to[1].min(height));
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(());
+        }
+        let red: Vec<u8> = (y0..y1)
+            .flat_map(|y| {
+                let row = &shade.pixels[(y * width + x0) * 4..(y * width + x1) * 4];
+                row.iter().step_by(4).copied()
+            })
             .collect();
-        if instances.len() > self.instance_capacity {
-            self.instance_capacity = instances.len().next_power_of_two();
-            self.instance_buffer = create_instance_buffer(device, self.instance_capacity);
-        }
-        queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
+        self.ground_changes += 1;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: x0 as u32,
+                    y: y0 as u32,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &red,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((x1 - x0) as u32),
+                rows_per_image: Some((y1 - y0) as u32),
+            },
+            wgpu::Extent3d {
+                width: (x1 - x0) as u32,
+                height: (y1 - y0) as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("atlas bake"),
+    /// Drops what the ground's cache shows, so that it is drawn whole again.
+    #[cfg(test)]
+    pub fn clear_ground_cache(&mut self) {
+        self.ground_cache = None;
+    }
+
+    /// The composited image as it was last drawn (its format must be RGBA).
+    #[cfg(test)]
+    pub fn read_target(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> RgbaImage {
+        let [width, height] = self.target.size;
+        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3D layer readback"),
+            size: u64::from(row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
         });
-        {
-            let (view, resolve_target) = match &target.multisampled {
-                Some(multisampled) => (multisampled, Some(&target.resolve)),
-                None => (&target.resolve, None),
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("atlas bake pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &target.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.props_pipeline);
-            pass.set_bind_group(0, &self.props_bind_group, &[]);
-            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            for (index, atlas_cell) in cells.iter().enumerate() {
-                let Some(Some(model)) = self.models.get(atlas_cell.model.0) else {
-                    continue;
-                };
-                let (column, row) = (index as u32 % columns, index as u32 / columns);
-                pass.set_viewport(
-                    column as f32 * cell,
-                    row as f32 * cell,
-                    cell,
-                    cell,
-                    0.0,
-                    1.0,
-                );
-                pass.set_vertex_buffer(0, model.vertices.slice(..));
-                pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
-                let instance = index as u32..index as u32 + 1;
-                for part in &model.parts {
-                    pass.set_bind_group(1, part.texture.as_ref(), &[]);
-                    pass.draw_indexed(part.indices.clone(), 0, instance.clone());
-                }
-            }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let texture = self.target.resolve.texture();
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        queue.submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let mapped = buffer.slice(..).get_mapped_range().unwrap();
+        let pixels = mapped
+            .chunks_exact(row as usize)
+            .flat_map(|line| line[..width as usize * 4].iter().copied())
+            .collect();
+        RgbaImage {
+            width,
+            height,
+            pixels,
         }
-        let image = read_back(device, queue, encoder, &target, size)?;
-        Ok(match self.color_format {
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
-                let mut image = image;
-                for pixel in image.pixels.as_chunks_mut::<4>().0 {
-                    pixel.swap(0, 2);
-                }
-                image
-            }
-            _ => image,
-        })
     }
 
     /// Drops the ground's detail.
     pub fn clear_ground_detail(&mut self) {
         self.detail = None;
         self.ground_weights = None;
+        self.ground_shade = None;
         self.ground_cache = None;
         self.ground_changes += 1;
     }
 
-    /// Sets what the player has seen of a `size` map: a byte a tile, a row after
-    /// another, 255 seen and 0 not (between: partly). Views with [`SceneView::fog`]
-    /// darken what was not seen.
+    /// Sets what the player has seen of a `size` map and what is within reach on it: a
+    /// pair of bytes a tile, a row after another, the first 255 for seen and 0 for not
+    /// (between: partly), the second 255 for within reach and 0 for not. Views with
+    /// [`SceneView::fog`] darken what was not seen; the ground lights and edges what is
+    /// within reach.
     pub fn set_sight(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         size: [u32; 2],
-        seen: &[u8],
+        tiles: &[[u8; 2]],
     ) -> Result<(), String> {
         let current = self.sight.size();
         if [current.width, current.height] == size {
-            return self.update_sight(queue, seen);
+            return self.update_sight(queue, tiles);
         }
-        check_sight(size, seen)?;
-        self.sight = create_sight(device, queue, size, seen);
-        self.props_bind_group = create_props_bind_group(
-            device,
-            &self.props_layout,
-            &self.props_uniforms,
-            &self.sight,
-            &self.sight_sampler,
-        );
+        check_sight(size, tiles)?;
+        self.sight = create_sight(device, queue, size, tiles);
+        let binding = |uniforms: &wgpu::Buffer| {
+            create_props_bind_group(
+                device,
+                &self.props_layout,
+                uniforms,
+                &self.sight,
+                &self.sight_sampler,
+            )
+        };
+        self.props_bind_group = binding(&self.props_uniforms);
+        self.page_bind_group = binding(&self.page_uniforms);
         Ok(())
     }
 
-    /// Rewrites the sight map set by [`Self::set_sight`] in place (`seen` is the same
+    /// Rewrites the sight map set by [`Self::set_sight`] in place (`tiles` is the same
     /// size).
-    pub fn update_sight(&self, queue: &wgpu::Queue, seen: &[u8]) -> Result<(), String> {
+    pub fn update_sight(&self, queue: &wgpu::Queue, tiles: &[[u8; 2]]) -> Result<(), String> {
         let extent = self.sight.size();
-        check_sight([extent.width, extent.height], seen)?;
+        check_sight([extent.width, extent.height], tiles)?;
         queue.write_texture(
             self.sight.as_image_copy(),
-            seen,
+            bytemuck::cast_slice(tiles),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(extent.width),
+                bytes_per_row: Some(extent.width * 2),
                 rows_per_image: Some(extent.height),
             },
             extent,
@@ -1731,26 +2032,15 @@ impl SceneRenderer {
             ..Default::default()
         });
 
-        if let Some(cache) = cache {
+        if let (Some(cache), Some(detail)) = (cache, &self.detail) {
             // The ground's mesh, its look from the cache (see `fs_cover`): the mesh costs
             // little without its own look, and gives exact depth at every sample.
             pass.set_pipeline(&self.cover_pipeline);
             pass.set_bind_group(0, &self.props_bind_group, &[]);
-            pass.set_bind_group(1, &cache.page(cache.front).bind_group, &[]);
+            pass.set_bind_group(1, &cache.front().bind_group, &[]);
+            pass.set_bind_group(2, detail, &[]);
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            for batch in frame.batches.iter().filter(|batch| batch.ground) {
-                let Some(Some(model)) = self.models.get(batch.model.0) else {
-                    continue;
-                };
-                if !model.baked {
-                    continue;
-                }
-                pass.set_vertex_buffer(0, model.vertices.slice(..));
-                pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
-                for part in &model.parts {
-                    pass.draw_indexed(part.indices.clone(), 0, batch.instances.clone());
-                }
-            }
+            draw_ground(&mut pass, &self.models, frame, false);
         }
         if !frame.batches.is_empty() {
             let mut ground_bound = None;
@@ -1834,117 +2124,104 @@ impl SceneRenderer {
         let (Some(cache), Some(detail)) = (self.ground_cache.as_mut(), &self.detail) else {
             return;
         };
-        let redraw = plan_ground(
-            cache.key.as_ref(),
-            cache.front == Front::Draft,
-            &key,
-            cache.size,
-        );
-        // A draft has its own page; the full pages take turns, so a pan can move the
-        // picture from one into the other; a draft sharpens into page 0, a band of rows
-        // a frame (while the draft shows, both full pages are free).
-        let (into, band) = match redraw {
-            Redraw::Keep => return,
-            Redraw::Draft => (Front::Draft, None),
-            Redraw::Sharpen => (Front::Page(0), Some(cache.sharpening.unwrap_or(0))),
-            Redraw::Shift(_) | Redraw::Full => match cache.front {
-                Front::Page(index) => (Front::Page(1 - index), None),
-                Front::Draft => (Front::Page(0), None),
-            },
+        let ground = GroundDraw {
+            pipeline: &self.ground_pipeline,
+            detail,
+            instances: &self.instance_buffer,
+            models: &self.models,
+            frame,
         };
-        if let Redraw::Shift(shift) = &redraw {
-            let front = &cache.page(cache.front).uniforms;
-            queue.write_buffer(front, 0, bytemuck::cast_slice(&shift.uniform()));
-        }
-        // A sharpening page keeps its bands in the scratch from frame to frame, and is
-        // resolved with the last; anything else is drawn whole in one pass.
-        let first = band.is_none_or(|band| band == 0);
-        let last = band.is_none_or(|band| band + 1 == SHARPEN_BANDS);
-        let (front, page) = (cache.page(cache.front), cache.page(into));
-        let (scratch, depth, size) = match into {
-            Front::Page(_) => (cache.scratch.as_ref(), &self.target.depth, cache.size),
-            Front::Draft => (
-                cache.draft_target.as_ref(),
-                &cache.draft_depth,
-                draft_size(cache.size),
-            ),
+        let plan = cache.shown.plan(&key, cache.size);
+        let heading = GroundKey::heading(frame, self.ground_changes);
+        let heading = heading.as_ref();
+        let whole = |ground: GroundKey| Drawing {
+            ground,
+            band: 0,
+            around: false,
         };
-        let (view, resolve_target, store) = match scratch {
-            Some(scratch) if last => (scratch, Some(&page.color), wgpu::StoreOp::Discard),
-            Some(scratch) => (scratch, None, wgpu::StoreOp::Store),
-            None => (&page.color, None, wgpu::StoreOp::Store),
-        };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ground cache pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: if first {
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        // Whatever else was being drawn is out of date.
+        let going_on = cache.shown.drawing.take();
+        let (drawing, shift) = match plan {
+            Redraw::Keep => (None, None),
+            Redraw::Shift(shift) => (Some(whole(key.clone())), Some(shift)),
+            Redraw::Full => {
+                let ahead = heading.filter(|heading| key.covered_by(heading));
+                (Some(whole(ahead.unwrap_or(&key).clone())), None)
+            }
+            Redraw::Band { around, anew } => {
+                let drawing = going_on.filter(|_| !anew).unwrap_or_else(|| Drawing {
+                    ground: if around {
+                        key.widened(AROUND_SPAN)
                     } else {
-                        wgpu::LoadOp::Load
+                        key.next_towards(heading)
                     },
-                    store,
-                },
-            })],
-            // Each band is drawn whole within its rows: no depth carries over.
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
-        pass.set_bind_group(0, &self.props_bind_group, &[]);
-        let [width, height] = size;
-        let areas = match (&redraw, band) {
-            (Redraw::Shift(shift), _) => {
-                pass.set_pipeline(&self.shift_pipeline);
-                pass.set_bind_group(1, &front.bind_group, &[]);
-                pass.draw(0..3, 0..1);
-                shift.exposed(size)
+                    band: 0,
+                    around,
+                });
+                (Some(drawing), None)
             }
-            (_, Some(band)) => {
-                let (y, rows) = band_rows(height, band);
-                [[0, y, width, rows], [0; 4]]
-            }
-            _ => [[0, 0, width, height], [0; 4]],
         };
-        pass.set_pipeline(&self.ground_pipeline);
-        pass.set_bind_group(2, detail, &[]);
-        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-        for [x, y, area_width, area_height] in areas {
-            if area_width == 0 || area_height == 0 {
-                continue;
+        if let Some(mut drawing) = drawing {
+            let by_bands = matches!(plan, Redraw::Band { .. });
+            let camera = &drawing.ground.uniforms;
+            queue.write_buffer(&self.page_uniforms, 0, bytemuck::bytes_of(camera));
+            // A picture keeps its bands in the scratch from frame to frame, and is
+            // resolved with the last; anything else is drawn whole in one pass.
+            let first = drawing.band == 0;
+            let last = !by_bands || drawing.band + 1 == PAGE_BANDS;
+            let behind = 1 - cache.front;
+            let page = if drawing.around {
+                &cache.around
+            } else {
+                &cache.pages[behind].color
+            };
+            let (view, resolve_target, store) = match &cache.scratch {
+                Some(scratch) if last => (scratch, Some(page), wgpu::StoreOp::Discard),
+                Some(scratch) => (scratch, None, wgpu::StoreOp::Store),
+                None => (page, None, wgpu::StoreOp::Store),
+            };
+            if drawing.around && cache.scratch.is_none() {
+                // Its page is drawn into band by band.
+                cache.shown.around = None;
             }
-            pass.set_scissor_rect(x, y, area_width, area_height);
-            for batch in frame.batches.iter().filter(|batch| batch.ground) {
-                let Some(Some(model)) = self.models.get(batch.model.0) else {
-                    continue;
-                };
-                if !model.baked {
-                    continue;
-                }
-                pass.set_vertex_buffer(0, model.vertices.slice(..));
-                pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
-                for part in &model.parts {
-                    pass.set_bind_group(1, part.texture.as_ref(), &[]);
-                    pass.draw_indexed(part.indices.clone(), 0, batch.instances.clone());
-                }
+            let load = if first {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            } else {
+                wgpu::LoadOp::Load
+            };
+            // Each band is drawn whole within its rows: no depth carries over.
+            let mut pass = begin_page_pass(
+                encoder,
+                (view, resolve_target),
+                wgpu::Operations { load, store },
+                &self.target.depth,
+            );
+            pass.set_bind_group(0, &self.page_bind_group, &[]);
+            let [width, height] = cache.size;
+            if let Some(shift) = shift {
+                pass.set_pipeline(&self.shift_pipeline);
+                pass.set_bind_group(1, &cache.front().bind_group, &[]);
+                pass.draw(0..3, 0..1);
+                ground.draw(&mut pass, &shift.exposed(cache.size));
+            } else if by_bands {
+                let (y, rows) = band_rows(height, drawing.band);
+                ground.draw(&mut pass, &[[0, y, width, rows]]);
+            } else {
+                ground.draw(&mut pass, &[[0, 0, width, height]]);
+            }
+            drop(pass);
+            if !last {
+                drawing.band += 1;
+                cache.shown.drawing = Some(drawing);
+            } else if drawing.around {
+                cache.shown.around = Some(drawing.ground);
+            } else {
+                cache.front = behind;
+                cache.shown.sharp = Some(drawing.ground);
             }
         }
-        drop(pass);
-        // The draft shows until its sharp picture is whole.
-        cache.sharpening = band.filter(|_| !last).map(|band| band + 1);
-        if last {
-            cache.front = into;
-        }
-        cache.key = Some(key);
+        let uniforms = cache.page_uniforms(&key, shift);
+        queue.write_buffer(&cache.uniforms, 0, bytemuck::bytes_of(&uniforms));
     }
 
     /// Writes every figure draw's uniform block, growing the buffer if needed.
@@ -2016,12 +2293,6 @@ impl SceneTarget {
         let view =
             |texture: &wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let resolve_texture = texture(
-            "3D layer",
-            color_format,
-            1,
-            attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-        );
         Self {
             size,
             multisampled: (samples > 1).then(|| {
@@ -2032,8 +2303,19 @@ impl SceneTarget {
                     attachment,
                 ))
             }),
-            resolve: view(&resolve_texture),
-            resolve_texture,
+            resolve: view(&texture(
+                "3D layer",
+                color_format,
+                1,
+                attachment
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    // Read back by tests that look at the picture.
+                    | if cfg!(test) {
+                        wgpu::TextureUsages::COPY_SRC
+                    } else {
+                        wgpu::TextureUsages::empty()
+                    },
+            )),
             depth: view(&texture(
                 "3D layer depth",
                 DEPTH_FORMAT,
@@ -2042,6 +2324,14 @@ impl SceneTarget {
             )),
         }
     }
+}
+
+/// The shader `name` as its file is now (`built`: as it was built in, if there is none):
+/// pictures drawn by tests show it without a rebuild.
+#[cfg(test)]
+fn shader_as_it_is(name: &str, built: &str) -> String {
+    let shaders = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+    std::fs::read_to_string(shaders.join(name)).unwrap_or_else(|_| built.to_string())
 }
 
 /// An opaque, depth-tested pipeline for one of the 3D layer's shaders, `fragment` its
@@ -2111,21 +2401,23 @@ fn create_pipeline(
 }
 
 /// Group 1 of the ground's cover and shift (`fs_cover`, `fs_shift` in
-/// `shaders/ground.wgsl`): a page of its cache, its uniforms and a sampler for it.
+/// `shaders/ground.wgsl`): the sharp page of its cache, the uniforms, a sampler and the
+/// page around it.
 fn create_cover_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let page = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("ground cache layout"),
         entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 7,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
+            page(7),
             wgpu::BindGroupLayoutEntry {
                 binding: 8,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -2144,6 +2436,7 @@ fn create_cover_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            page(10),
         ],
     })
 }
@@ -2206,81 +2499,12 @@ fn create_shift_pipeline(
     })
 }
 
-/// Copies a target's resolved image into a buffer, waits for the GPU and returns it
-/// (`size` x `size`, four bytes per texel in the target's own channel order).
-fn read_back(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    mut encoder: wgpu::CommandEncoder,
-    target: &SceneTarget,
-    size: u32,
-) -> Result<RgbaImage, String> {
-    let row = size * 4;
-    let padded =
-        row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("atlas readback"),
-        size: u64::from(padded) * u64::from(size),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &target.resolve_texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(size),
-            },
-        },
-        wgpu::Extent3d {
-            width: size,
-            height: size,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit([encoder.finish()]);
-    let slice = buffer.slice(..);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|error| format!("waiting for the atlas: {error}"))?;
-    receiver
-        .recv()
-        .map_err(|error| format!("atlas readback lost: {error}"))?
-        .map_err(|error| format!("atlas readback failed: {error}"))?;
-    let mut pixels = Vec::with_capacity((row * size) as usize);
-    {
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|error| format!("atlas readback range: {error}"))?;
-        for line in mapped.chunks_exact(padded as usize) {
-            pixels.extend_from_slice(&line[..row as usize]);
-        }
-    }
-    buffer.unmap();
-    Ok(RgbaImage {
-        width: size,
-        height: size,
-        pixels,
-    })
-}
-
 /// That `seen` holds a byte for each tile of a `size` map.
-fn check_sight(size: [u32; 2], seen: &[u8]) -> Result<(), String> {
-    if size[0] == 0 || size[1] == 0 || seen.len() != size[0] as usize * size[1] as usize {
+fn check_sight(size: [u32; 2], tiles: &[[u8; 2]]) -> Result<(), String> {
+    if size[0] == 0 || size[1] == 0 || tiles.len() != size[0] as usize * size[1] as usize {
         return Err(format!(
-            "{} sight bytes for a map of {}x{}",
-            seen.len(),
+            "{} sight tiles for a map of {}x{}",
+            tiles.len(),
             size[0],
             size[1]
         ));
@@ -2288,21 +2512,22 @@ fn check_sight(size: [u32; 2], seen: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// The sight map: one linear byte a tile (masks are data, not color).
+/// The sight map: a pair of linear bytes a tile, seen and within reach (masks are data,
+/// not color).
 fn create_sight(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     size: [u32; 2],
-    seen: &[u8],
+    tiles: &[[u8; 2]],
 ) -> wgpu::Texture {
     super::texture::create_texture(
         device,
         queue,
         "sight",
         size,
-        wgpu::TextureFormat::R8Unorm,
-        1,
-        seen,
+        wgpu::TextureFormat::Rg8Unorm,
+        2,
+        bytemuck::cast_slice(tiles),
     )
 }
 
@@ -2483,11 +2708,13 @@ mod tests {
             assert!(source.contains("    wind: vec4<f32>,\n"));
             assert!(source.contains("    ring: vec4<f32>,\n    ring_color: vec4<f32>,\n}"));
         }
-        // A page of the ground's cache: two vec4.
-        assert_eq!(std::mem::size_of::<PageUniforms>(), 32);
-        assert!(include_str!("../../../shaders/ground.wgsl").contains(
-            "    shift: vec4<f32>,\n    // x, y: the 3D layer's size (pixels); a draft page is \
-             a third as big.\n    layer: vec4<f32>,\n}"
+        // The pages of the ground's cache: two mat4x4 and two vec4.
+        assert_eq!(std::mem::size_of::<PageUniforms>(), 64 * 2 + 16 * 2);
+        assert_eq!(std::mem::offset_of!(PageUniforms, shift), 128);
+        let source = include_str!("../../../shaders/ground.wgsl");
+        assert!(source.contains(
+            "struct Page {\n    // The cameras the sharp page and the one around it were drawn by.\n    \
+             sharp_from_world: mat4x4<f32>,\n    around_from_world: mat4x4<f32>,\n"
         ));
         let square = GroundSquare {
             corner: Vec2::new(3.0, 4.0),
@@ -2554,11 +2781,20 @@ mod tests {
         assert!(
             include_str!("../../../shaders/props.wgsl").contains("@location(10) sway: vec4<f32>,")
         );
+        // And 11, a plant's strand, where a figure's vertex has its weights.
+        assert!(
+            include_str!("../../../shaders/props.wgsl")
+                .contains("@location(11) strand: vec4<f32>,")
+        );
         // Still copies stay still; a swaying one keeps its top's height inverted.
         let still = PropInstance::new(Mat4::IDENTITY, [1.0; 4]);
         assert_eq!(still.sway, [0.0; 4]);
         assert_eq!(still.swaying(0.0, 1.0, 2.0).sway, [0.0; 4]);
         assert_eq!(still.swaying(0.25, 1.0, 2.0).sway, [0.25, 1.0, 0.5, 0.0]);
+        assert_eq!(
+            still.swaying(0.25, 1.0, 2.0).by_blades().sway,
+            [0.25, 1.0, 0.5, 1.0]
+        );
         // The uniform block fits the smallest binding size every adapter allows.
         assert!(std::mem::size_of::<DrawUniforms>() <= 16 * 1024);
     }
@@ -2743,51 +2979,134 @@ mod tests {
     }
 
     #[test]
-    fn the_ground_cache_drafts_while_its_ground_changes_and_sharpens_once_it_stops() {
+    fn the_last_sharp_ground_stays_while_the_next_is_drawn() {
         let size = [800, 600];
         let camera = map_camera(size);
-        let shown = ground_key(&camera, 1);
-        // Nothing drawn yet: drawn in full; then kept while the ground stays.
-        assert_eq!(plan_ground(None, false, &shown, size), Redraw::Full);
-        assert_eq!(plan_ground(Some(&shown), false, &shown, size), Redraw::Keep);
-        // A pan moves the picture.
-        let mut panned = camera;
-        panned.pan_screen(Vec2::new(30.0, -7.0));
-        let panned = ground_key(&panned, 1);
-        assert!(matches!(
-            plan_ground(Some(&shown), false, &panned, size),
-            Redraw::Shift(_)
-        ));
-        // A zoom or a changed ground is drafted; so is a pan from a draft (only a full
-        // page moves).
-        let mut zoomed = camera;
-        zoomed.zoom_at(Vec2::new(400.0, 300.0), 60.0);
-        let zoomed = ground_key(&zoomed, 1);
-        assert_eq!(
-            plan_ground(Some(&shown), false, &zoomed, size),
-            Redraw::Draft
-        );
-        let changed = ground_key(&camera, 2);
-        assert_eq!(
-            plan_ground(Some(&shown), false, &changed, size),
-            Redraw::Draft
-        );
-        assert_eq!(
-            plan_ground(Some(&zoomed), true, &panned, size),
-            Redraw::Draft
-        );
-        // A draft that stops changing sharpens.
-        assert_eq!(
-            plan_ground(Some(&zoomed), true, &zoomed, size),
-            Redraw::Sharpen
-        );
+        let key = ground_key(&camera, 1);
+        let around = |key: &GroundKey| key.widened(AROUND_SPAN);
+        let band = |around, anew| Redraw::Band { around, anew };
+        let drawing = |ground: GroundKey, around| {
+            Some(Drawing {
+                ground,
+                band: 3,
+                around,
+            })
+        };
+        // Nothing drawn yet: drawn whole; then its surroundings are made ready.
+        let mut shown = Shown::default();
+        assert_eq!(shown.plan(&key, size), Redraw::Full);
+        shown.sharp = Some(key.clone());
+        assert_eq!(shown.plan(&key, size), band(true, true));
+        shown.drawing = drawing(around(&key), true);
+        assert_eq!(shown.plan(&key, size), band(true, false));
+        shown.drawing = None;
+        shown.around = Some(around(&key));
+        assert_eq!(shown.plan(&key, size), Redraw::Keep);
+
+        // A pan moves the picture; once at rest its surroundings follow, if it went far.
+        let panned = |right: f32| {
+            let mut panned = camera;
+            panned.pan_screen(Vec2::new(right, -7.0));
+            ground_key(&panned, 1)
+        };
+        assert!(matches!(shown.plan(&panned(300.0), size), Redraw::Shift(_)));
+        shown.sharp = Some(panned(20.0));
+        assert_eq!(shown.plan(&panned(20.0), size), Redraw::Keep);
+        shown.sharp = Some(panned(300.0));
+        assert_eq!(shown.plan(&panned(300.0), size), band(true, true));
+        shown.sharp = Some(key.clone());
+
+        // A zoom or a changed ground: the next picture is drawn band by band, whatever
+        // else was being drawn, and goes on as the camera does.
+        let zoomed = |zoom: f32| {
+            let mut camera = camera;
+            camera.zoom_at(Vec2::new(400.0, 300.0), zoom);
+            ground_key(&camera, 1)
+        };
+        assert_eq!(shown.plan(&zoomed(60.0), size), band(false, true));
+        assert_eq!(shown.plan(&ground_key(&camera, 2), size), band(false, true));
+        shown.drawing = drawing(around(&key), true);
+        assert_eq!(shown.plan(&zoomed(60.0), size), band(false, true));
+        shown.drawing = drawing(zoomed(60.0), false);
+        assert_eq!(shown.plan(&zoomed(70.0), size), band(false, false));
+        assert_eq!(shown.plan(&zoomed(24.0), size), band(false, true));
+        // Past the surroundings, or after a jump, there is nothing to show meanwhile.
+        assert_eq!(shown.plan(&zoomed(19.0), size), Redraw::Full);
+        let mut elsewhere = camera;
+        elsewhere.look_at(Vec2::new(4.0, 4.0));
+        assert_eq!(shown.plan(&ground_key(&elsewhere, 1), size), Redraw::Full);
     }
 
     #[test]
-    fn a_draft_sharpens_band_by_band_over_every_row_once() {
+    fn the_next_ground_is_drawn_for_where_the_camera_is_heading() {
+        let camera = map_camera([800, 600]);
+        let zoomed = |zoom: f32| {
+            let mut camera = camera;
+            camera.zoom_at(Vec2::new(400.0, 300.0), zoom);
+            ground_key(&camera, 1)
+        };
+        let key = zoomed(40.0);
+        assert_eq!(key.next_towards(None), key);
+        // Zooming out: from there all is seen on the way, too.
+        assert_eq!(key.next_towards(Some(&zoomed(20.0))), zoomed(20.0));
+        assert!(key.covered_by(&zoomed(20.0)) && !zoomed(20.0).covered_by(&key));
+        // Zooming in: it covers the view from the middle of the way on.
+        let next = key.next_towards(Some(&zoomed(90.0)));
+        let reach = |zoom: f32| zoomed(zoom).reach_on(&next).expect("a camera");
+        assert!((reach(60.0) - 1.0).abs() < 0.02, "{}", reach(60.0));
+        assert!((zoomed(90.0).pixels_of(&next) - 1.0 / 1.5).abs() < 0.01);
+        // A frame tells where its camera is heading.
+        let mut frame = SceneFrame::default();
+        assert_eq!(GroundKey::heading(&frame, 1), None);
+        frame.heading = Some(SceneCamera {
+            clip_from_world: camera.clip_from_world(),
+            light_from_world: camera.view_rotation(),
+            sight_slant: Vec2::X,
+            light_direction: Vec3::Y,
+        });
+        let heading = GroundKey::heading(&frame, 1).expect("a heading");
+        assert_eq!(
+            heading.uniforms.clip_from_world,
+            camera.clip_from_world().to_cols_array_2d()
+        );
+        assert_eq!(heading.uniforms.sight, [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_view_knows_how_far_out_it_lies_on_a_picture() {
+        let size = [800, 600];
+        let camera = map_camera(size);
+        let reach = |camera: &IsoCamera, page: &IsoCamera| {
+            ground_key(camera, 1)
+                .reach_on(&ground_key(page, 1))
+                .expect("a camera over the ground")
+        };
+        assert!((reach(&camera, &camera) - 1.0).abs() < 1e-4);
+        // Half the zoom shows twice as much of the ground, twice the zoom half.
+        for (zoom, expected) in [(20.0, 2.0), (80.0, 0.5)] {
+            let mut zoomed = camera;
+            zoomed.zoom_at(Vec2::new(400.0, 300.0), zoom);
+            assert!((reach(&zoomed, &camera) - expected).abs() < 0.01, "{zoom}");
+        }
+        // A pan by half the width reaches half a view past the edge.
+        let mut panned = camera;
+        panned.pan_screen(Vec2::new(400.0, 0.0));
+        assert!((reach(&panned, &camera) - 2.0).abs() < 0.01);
+        // The picture around the view shows twice as much.
+        let key = ground_key(&camera, 1);
+        let on_wide = (key.reach_on(&key.widened(AROUND_SPAN))).expect("a camera over the ground");
+        assert!((on_wide - 1.0 / AROUND_SPAN).abs() < 1e-4);
+        // No camera: nothing to tell.
+        let mut flat = key.clone();
+        flat.uniforms.clip_from_world = [[0.0; 4]; 4];
+        assert_eq!(flat.reach_on(&key), None);
+    }
+
+    #[test]
+    fn a_picture_is_drawn_band_by_band_over_every_row_once() {
         for height in [1, 7, 8, 9, 600, 1033] {
             let mut next = 0;
-            for band in 0..SHARPEN_BANDS {
+            for band in 0..PAGE_BANDS {
                 let (first, rows) = band_rows(height, band);
                 assert_eq!(first, next, "height {height}, band {band}");
                 next += rows;
@@ -2795,8 +3114,7 @@ mod tests {
             assert_eq!(next, height);
         }
         // No band takes much more than its share.
-        assert!(band_rows(1033, 0).1 <= 1033 / SHARPEN_BANDS + 1);
-        assert_eq!(draft_size([1902, 1033]), [634, 345]);
+        assert!(band_rows(1033, 0).1 <= 1033 / PAGE_BANDS + 1);
     }
 
     #[test]
@@ -2831,12 +3149,13 @@ mod tests {
 
     #[test]
     fn ground_detail_packs_its_layers_and_refuses_what_cannot_be_drawn() {
-        // WGSL: array<vec4, 2>, vec4, array<vec4, 8>.
+        // WGSL: vec4, array<vec4, 8>, array<vec4, 2>, array<vec4, 2>, array<vec4, 8>.
         assert_eq!(
             std::mem::size_of::<DetailUniforms>(),
-            16 * (3 + MAX_GROUND_LAYERS)
+            16 * (1 + 2 * MAX_GROUND_LAYERS + 4)
         );
-        assert_eq!(std::mem::offset_of!(DetailUniforms, glows), 48);
+        assert_eq!(std::mem::offset_of!(DetailUniforms, drifts), 144);
+        assert_eq!(std::mem::offset_of!(DetailUniforms, fines), 208);
         let source = include_str!("../../../shaders/ground.wgsl");
         assert!(source.contains(&format!("const MAX_LAYERS: i32 = {MAX_GROUND_LAYERS};")));
         let big = RgbaImage::solid(4, 4, [128; 4]);
@@ -2845,12 +3164,18 @@ mod tests {
             color: &big,
             normal: &big,
             size,
-            glow: [size, 0.0, 0.0],
-            glow_depth: 0.5,
+            depth: size * 0.1,
+            turn: 1.0,
+            glow: size * 0.5,
+            drift: 0.0,
+            mist: if size > 5.0 { 2.0 } else { 0.0 },
+            blades: size * 0.25,
+            grain: 1.5,
         };
         let layers: Vec<GroundLayer<'_>> = (1..=6).map(|i| layer(i as f32)).collect();
         let detail = GroundDetail {
             layers: &layers,
+            fine: Some([&big, &big]),
             weights: [&small, &small],
             shade: &small,
             brightness: 1.5,
@@ -2858,10 +3183,13 @@ mod tests {
         };
         assert_eq!(check_ground_detail(&detail), Ok(()));
         let uniforms = DetailUniforms::new(&detail);
-        assert_eq!(uniforms.sizes, [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 1.0, 1.0]]);
-        assert_eq!(uniforms.params, [6.0, 1.5, 2.0, 0.0]);
-        assert_eq!(uniforms.glows[2], [3.0, 0.0, 0.0, 0.5]);
-        assert_eq!(uniforms.glows[7], [0.0; 4]);
+        assert_eq!(uniforms.params, [6.0, 1.5, 2.0, 1.0]);
+        assert_eq!(uniforms.fines[1], [0.5, 1.0, 0.0, 0.0]);
+        assert_eq!(uniforms.layers[1], [2.0, 0.2, 1.0, 1.0]);
+        assert_eq!(uniforms.layers[7], [1.0, 0.0, 0.0, 0.0]);
+        // The sixth layer's mist, no more than whole.
+        assert_eq!(uniforms.mists, [[0.0; 4], [0.0, 1.0, 0.0, 0.0]]);
+        assert_eq!(uniforms.drifts, [[0.0; 4]; 2]);
 
         let odd = [
             layer(1.0),
@@ -2879,6 +3207,11 @@ mod tests {
             ..detail
         };
         assert!(check_ground_detail(&mismatched).is_err());
+        let odd_fine = GroundDetail {
+            fine: Some([&big, &small]),
+            ..detail
+        };
+        assert!(check_ground_detail(&odd_fine).is_err());
     }
 
     /// The ground shader's group 2 matches [`create_detail_layout`]: arrays where the

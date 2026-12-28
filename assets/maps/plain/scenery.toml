@@ -2,513 +2,337 @@
 # src/game/world/scenery.rs.
 version = 1
 
-# Relief: copies ("hills") of landscape height maps (ambientCG Terrain001-005, CC0, made
-# into WebPs of 16-bit heights by examples/import_ground_textures.rs `height`; see
-# assets/textures/terrain/SOURCES.md), raised out of the plain. `map` is the hills' height
-# map unless a hill names its own; `floor` is the share of a height map's range that stays
-# plain. Each hill is centered `at` a map point, `size` tiles across, its highest point
-# `peak` tiles up, turned by `turn` degrees. Hills sink to nothing at their rims and by
-# the map's edges. The ground, the props and the figures stand on the relief.
-[heights]
-map = "textures/terrain/terrain001_height.webp"
-floor = 0.15
+# The map is flat. (Hills can be raised from landscape height maps with [heights] and
+# [[heights.hills]], see src/game/world/scenery.rs.)
 
-# One mountain range in each land, each of its own kind; the middle one is set aside
-# so that the hero's start (24, 24) stays in the valley.
-
-# 1. The middle: a central massif (Terrain001).
-[[heights.hills]]
-at = [30, 18]
-size = 16
-peak = 4
-turn = 40
-
-# 2. The burning land: a ring of peaks around a crater (Terrain003).
-[[heights.hills]]
-at = [24, 9]
-size = 17
-peak = 4
-turn = 0
-map = "textures/terrain/terrain003_height.webp"
-
-# 3. The dead land: a worn plateau cut by gullies (Terrain004).
-[[heights.hills]]
-at = [38, 19]
-size = 16
-peak = 3
-turn = 72
-map = "textures/terrain/terrain004_height.webp"
-
-# 4. Snow: a high massif with long ridges (Terrain002).
-[[heights.hills]]
-at = [33, 36]
-size = 16
-peak = 4
-turn = 144
-map = "textures/terrain/terrain002_height.webp"
-
-# 5. Green land: hills around a sheltered valley (Terrain005).
-[[heights.hills]]
-at = [15, 36]
-size = 16
-peak = 3.5
-turn = 216
-map = "textures/terrain/terrain005_height.webp"
-
-# 6. The autumn garden: a massif again (Terrain001), turned another way.
-[[heights.hills]]
-at = [10, 19]
-size = 16
-peak = 4
-turn = 288
-
-# The ground: photographed surfaces (made by examples/import_ground_textures.rs from
-# Poly Haven and ambientCG scans, CC0, see assets/textures/ground_cc0/SOURCES.md), lit by
-# the sun.
-# `brightness` multiplies their colors, `relief` their normal maps' slopes.
+# The ground: six lands, each with a surface of its own (see
+# assets/textures/lands/SOURCES.md), with real depth
+# and shadows, lit by the sun. `brightness` multiplies their colors, `relief` their
+# slopes.
 #
 # `lands` share the map out as it starts: each tile belongs to the nearest point's land,
 # the borders wandering a little, and the ground blends over about `border` tiles where
 # two lands meet. From then on every tile keeps its own land until converted (in game,
-# keys 1-9 over a tile give the tiles around it to that land): its ground and the looks
-# of its trees and rocks follow.
+# keys 1-9 over a tile give the tiles around it to that land).
 #
 # Layers are painted in order, each over the ones before: `land` names the land it lies
 # in (1: the first; none: every land), `terrain` where it lies, `cover` the share of
 # that area it takes (1: all of it), in patches about `patch` tiles wide that fade out
-# gradually by `edge` (0..1); `size` is how many tiles one repeat of its textures covers.
-# `saturation` (0: gray) and `tint` change its color; `glow` lights its cracks (lava),
-# up to height `glow_depth` (0..1).
+# gradually by `edge` (0..1); `size` is how many tiles one repeat of its textures covers
+# and `depth` how many tiles lie between its lowest and its highest place. `turn` (0..1)
+# is how far its tiling may turn it about: less for surfaces with a direction.
+# `saturation` (0: gray) and `tint` change its color; `glow` is how strongly it shines
+# where its texture says so (lava); `drift` and `mist` (0..1) are how much snow the wind
+# blows over it and how much mist lies on it.
+# Close up the surfaces are sharpened by the two `fine` textures, blades of grass and
+# grain: `blades` is how many tiles one repeat of the blades covers on the layer's grass (0:
+# none), `grain` (0..1) how strongly the grain shows on the rest of it.
 # Layers of one `field` share their patches (give them the same `patch`): a smaller
 # share lies inside a larger one. Where layers meet, the higher surface shows through.
 # At most 8 layers.
 [ground]
-brightness = 1.0
-relief = 1.5
-# 1: the middle, where the hero starts; then five around it.
-lands = [[24, 24], [24, 5], [42, 18], [35, 39], [13, 39], [6, 18]]
+brightness = 1.3
+relief = 1.0
+fine = ["textures/lands/blades_fine.webp", "textures/lands/grain_fine.webp"]
+# Six about equal regions, two rows of three; the hero starts in the middle, where the
+# green land meets the wild one:
+#   4 snow   | 1 green | 6 autumn
+#   3 dead   | 5 wild  | 2 burning
+lands = [[24, 12], [40, 36], [8, 36], [8, 12], [24, 36], [40, 12]]
 # The seam is narrow: each land keeps its own surface and gives way to its neighbour over
 # about one tile, along a torn edge that strays off the tiles' grid (see `LandMap` in
-# src/game/world/lands.rs), as the territories of Disciples II do.
+# src/game/world/lands.rs).
 border = 1.2
 
-# 1. Dark, earthy grass ground (Poly Haven, scan: 2.5 m).
+# 1. Green land: thick low grass, the "Emerald Carpet" (see assets/models/carpet) as seen
+# from above. Its longer blades are the kind "carpet" below.
 [[ground.layers]]
-color = "textures/ground_cc0/grass_ground_color.webp"
-normal = "textures/ground_cc0/grass_ground_normal.webp"
-size = 2.8
+color = "textures/lands/carpet_color.webp"
+normal = "textures/lands/carpet_normal.webp"
+size = 1.7
+depth = 0.037
+tint = [0.075, 0.088, 0.153]
 terrain = ["plains"]
 land = 1
-tint = [0.65, 0.624, 0.546]
 
-# 2. Burning land: dark stones with lava glowing between them (Poly Haven rocks
-# ground, scan: 2 m).
+# 2. Burning land: a black crust of broken plates, lava breathing in its cracks.
 [[ground.layers]]
-color = "textures/ground_cc0/rocks_ground_02_color.webp"
-normal = "textures/ground_cc0/rocks_ground_02_normal.webp"
-size = 3.0
+color = "textures/lands/heretic_color.webp"
+normal = "textures/lands/heretic_normal.webp"
+size = 6.0
+depth = 0.182
+grain = 0.7
 terrain = ["plains"]
 land = 2
-tint = [0.14, 0.075, 0.042]
-glow = [1.0, 0.025, 0.004]
-glow_depth = 0.08
+glow = 1.2
 
-# 3. Dead land: gray litter and twigs (Poly Haven forest floor, scan: 2.1 m), drained of
-# color.
+# 3. Dead land: dark mud with half-sunk roots, under creeping mist.
 [[ground.layers]]
-color = "textures/ground_cc0/forest_floor_color.webp"
-normal = "textures/ground_cc0/forest_floor_normal.webp"
-size = 2.8
+color = "textures/lands/undead_color.webp"
+normal = "textures/lands/undead_normal.webp"
+size = 6.0
+depth = 0.197
+grain = 0.8
 terrain = ["plains"]
 land = 3
-saturation = 0.3
-tint = [0.098, 0.095, 0.055]
+mist = 0.5
 
-# 4. Snow: clean, fresh snow (ambientCG Snow010A via Meshy, CC0).
+# 4. Snow, carved by the wind and blown about by it, with crags breaking through.
 [[ground.layers]]
-color = "textures/ground_cc0/clean_fresh_snow_color.webp"
-normal = "textures/ground_cc0/clean_fresh_snow_normal.webp"
-size = 2.8
+color = "textures/lands/dwarf_color.webp"
+normal = "textures/lands/dwarf_normal.webp"
+size = 6.0
+depth = 0.172
+grain = 0.8
+turn = 0.12
 terrain = ["plains"]
 land = 4
+tint = [0.74, 0.74, 0.75]
+drift = 0.8
 
-# 5. Green land: dark forest moss (ambientCG Moss003 via Meshy, CC0).
+# 5. Wild land: dry soil with pebbles and tufts of grass.
 [[ground.layers]]
-color = "textures/ground_cc0/dark_forest_moss_color.webp"
-normal = "textures/ground_cc0/dark_forest_moss_normal.webp"
-size = 2.6
+color = "textures/lands/neutral_color.webp"
+normal = "textures/lands/neutral_normal.webp"
+size = 6.0
+depth = 0.063
+blades = 1.3
+grain = 0.8
 terrain = ["plains"]
 land = 5
 
-# 6. Autumn garden: fallen leaves (ambientCG ScatteredLeaves009 via Meshy, CC0), a
-# little more colorful.
+# 6. Autumn land: orange and olive moss around flat stones.
 [[ground.layers]]
-color = "textures/ground_cc0/autumn_leaves_color.webp"
-normal = "textures/ground_cc0/autumn_leaves_normal.webp"
-size = 2.6
+color = "textures/lands/elf_color.webp"
+normal = "textures/lands/elf_normal.webp"
+size = 6.0
+depth = 0.080
+blades = 0.8
+grain = 0.8
 terrain = ["plains"]
 land = 6
-saturation = 1.15
 
-# 7–8. Worn ground through every land: bare soil and gravel, in the same patches across
-# the whole map rather than one land's own. They break each land's single surface into
-# stretches and tie neighbouring lands together where a patch crosses their border.
-[[ground.layers]]
-color = "textures/ground_cc0/dirt_floor_color.webp"
-normal = "textures/ground_cc0/dirt_floor_normal.webp"
-size = 3.0
-terrain = ["plains"]
-cover = 0.22
-patch = 6.0
-edge = 0.95
-field = "worn ground"
-saturation = 0.45
-tint = [0.42, 0.38, 0.33]
-
-[[ground.layers]]
-color = "textures/ground_cc0/dry_ground_rocks_color.webp"
-normal = "textures/ground_cc0/dry_ground_rocks_normal.webp"
-size = 2.2
-terrain = ["plains"]
-cover = 0.12
-patch = 2.4
-edge = 0.85
-field = "worn ground"
-saturation = 0.35
-tint = [0.36, 0.34, 0.31]
-
-# Figures standing on the map: a `kind` ("paladin", "aegis_knight", "ironbound_warlord",
-# "gilded_aegis", "stonebound_sentinel", "crimson_harbinger", "underdark_blade_dancer",
-# "knight", "dragon") on the tile `at`; `player = true` for the one the player commands
-# (left click: walk there, or up to an enemy to attack it), the others are enemies.
+# What stands on the map: nothing yet. The first units and places were cleared away for
+# new ones (2026-12-27); tests/data/plain_places.toml still shows a full map laid out.
+# Every place and figure stands `at` a tile of its own, on open ground:
 #
-# Each figure leads a squad (see docs/design.md and src/game/world/squad.rs): it stands
-# at `cell` ("front middle" when not given) and leads the units in `squad`, each a
-# `kind` at a `cell`. A cell is the line, "front" or "back", and the lane, "top",
-# "middle" or "bottom"; a large creature (the dragon) fills its lane in both lines.
-# A leader leads 3 to start with, itself included; a large creature counts 2.
+# - [[figures]]: a `kind` by its name in src/game/world/figure.rs. `player = true` for one
+#   the player commands, `neutral = true` for a guard that never leaves its tile, neither
+#   for the rival's. It stands at `cell` of its squad ("front middle" when not given) and
+#   leads the units in `squad`, each a `kind` at a `cell`: the line, "front" or "back",
+#   and the lane, "top", "middle" or "bottom"; a large creature fills its lane in both
+#   lines. A leader leads 3 to start with, itself included; a large creature counts 2.
+#   `items` are the items it has, by name (src/game/world/items.rs).
+# - [capital]: the player's, with the `garrison` it keeps at the start, placed as a squad.
+# - [[sites]]: `kind` is gold_mine, dawn_source or ash_source.
+# - [[cities]]: `level` 1 to 5 (1 when not given), and the `garrison` that guards it (a
+#   city has its level + 1 places).
+# - [[treasures]] hold `gold` and `mana` (by kind: dawn, ash), [[bags]] `items`; a neutral
+#   standing on one guards it.
+# - [[merchants]] sell `wares`, items by name, one of each listed.
+# - [[towers]], the wizards', sell `spells` by name (src/game/world/spells.rs), six at most.
+# - [[camps]] hire out `mercenaries`, six at most, each a `kind` at a `level` (1 when not
+#   given), all of them again each new week.
+# - [[training_camps]] have only their tile.
+# - [[markets]] trade `mana`: per `kind`, the gold it costs to `buy` a unit, the gold paid
+#   to `sell` one (never more than `buy`) and the `stock` it has each week.
+# - [[ruins]] keep `gold` and `items`, and a `guard` placed as a squad.
 #
-# The figures' and units' models are the user's and Mixamo's (kept out of the
-# repository, see .gitignore): a figure whose model is missing is left out, a unit
-# whose portrait is missing shows without one.
+# The rules of each are in docs/design.md.
 
-# The player's Order of Dawn: the paladin (just left of the bush as the camera starts)
-# leading two knights.
-[[figures]]
-kind = "paladin"
-at = [23, 25]
-player = true
-cell = "front middle"
-squad = [
-    { kind = "aegis_knight", cell = "front top" },
-    { kind = "gilded_aegis", cell = "front bottom" },
-]
+# Prop kinds: a 3D model each (FBX, relative to the assets folder). `size` scales it on
+# top of 6 model meters per tile; `shadow` is its contact shadow radius in tiles;
+# `always_drawn` keeps it when the camera zooms out (buildings); `faces_road` turns its
+# front to a road; `sway` bends it in the wind, its top moving that share of its height at
+# full gust (the model standing on its origin); with `blades` each blade and stem bends
+# from its own root, as grass does. `far` lists simpler models, each drawn while the zoom
+# (pixels per tile) is `below` its number.
 
-# The Ash Forge: its warlord leading a sentinel in front and the harbinger behind,
-# west of the start on level ground. Its items (docs/design.md "Items") are worn where
-# it has places for them, its potions and scrolls used up in battle as it sees fit;
-# beating it takes what is left.
-[[figures]]
-kind = "ironbound_warlord"
-at = [18, 27]
-cell = "front middle"
-squad = [
-    { kind = "stonebound_sentinel", cell = "front top" },
-    { kind = "crimson_harbinger", cell = "back middle" },
-]
-items = [
-    "dawnsteel_blade",
-    "bastion_plate",
-    "seal_of_command",
-    "healing_draught",
-    "stoneskin_draught",
-    "scroll_of_fire",
-    "scroll_of_storm",
-]
-
-# A neutral: the blade dancer, alone, north-west of the start, guarding its items.
-[[figures]]
-kind = "underdark_blade_dancer"
-at = [17, 24]
-items = [
-    "tempered_sword",
-    "riveted_hauberk",
-    "wayfarer_charm",
-    "healing_draught",
-    "purifying_draught",
-    "draught_of_might",
-    "scroll_of_binding",
-]
-
-# Another neutral blade dancer, in the green land to the south-west, standing on the bag
-# of goods it guards (see [[bags]] below): beat it to reach the bag.
-[[figures]]
-kind = "underdark_blade_dancer"
-at = [13, 31]
-
-# The player's capital (docs/design.md "Capital and garrison"): its tile, south-east of
-# the start, and the garrison it keeps at the start, places as in a squad. The player's
-# hero standing on it trades fighters with the garrison; buildings, hiring and a look of
-# its own come later.
-[capital]
-at = [26, 26]
-garrison = [
-    { kind = "aegis_knight", cell = "front top" },
-    { kind = "aegis_knight", cell = "front bottom" },
-]
-
-# Gold mines and mana sources (docs/design.md "Mines and mana sources"): `kind` is
-# gold_mine, dawn_source or ash_source, `at` its tile. Each belongs to nobody until a
-# hero of the player's steps on it; from then on it pays each turn. The blade dancer
-# stands on the western mine: it has to be beaten first.
-[[sites]]
-kind = "gold_mine"
-at = [29, 21]
-
-[[sites]]
-kind = "dawn_source"
-at = [21, 29]
-
-[[sites]]
-kind = "gold_mine"
-at = [17, 24]
-
-[[sites]]
-kind = "ash_source"
-at = [24, 9]
-
-# Cities (docs/design.md "Cities"): `at` its tile, `level` 1 to 5 (1 when not given),
-# and the garrison that guards it, places as in a squad (a city has its level + 1).
-# Each belongs to nobody until a hero of the player's beats its garrison.
-# A small town south-east of the capital, and a larger one in the east.
-[[cities]]
-at = [29, 29]
-level = 1
-garrison = [
-    { kind = "stonebound_sentinel", cell = "front middle" },
-    { kind = "crimson_harbinger", cell = "back middle" },
-]
-
-[[cities]]
-at = [34, 25]
-level = 2
-garrison = [
-    { kind = "gilded_aegis", cell = "front top" },
-    { kind = "stonebound_sentinel", cell = "front bottom" },
-    { kind = "crimson_harbinger", cell = "back middle" },
-]
-
-# Treasures and bags of goods (docs/design.md "Treasures"): a treasure holds `gold` and
-# `mana` (by kind: dawn, ash), a bag of goods `items` (by name, see
-# src/game/world/items.rs). A hero of the player's takes one by stepping on its tile,
-# walking through or stopping, and it is gone for good; a neutral standing on one guards
-# it. Each shows as a plate under its tile until it has a look of its own.
-# Two treasures lie open near the start: gold to the north-east, gold and Dawn mana to
-# the north-west.
-[[treasures]]
-at = [25, 22]
-gold = 150
-
-[[treasures]]
-at = [20, 21]
-gold = 75
-mana = { dawn = 15 }
-
-# A bag lies open east of the start; the richer one, with the amulets nobody carries, is
-# guarded by the blade dancer in the south-west.
-[[bags]]
-at = [27, 23]
-items = ["healing_draught", "scroll_of_fire"]
-
-[[bags]]
-at = [13, 31]
-items = ["quickening_locket", "warding_stone", "stoneskin_draught"]
-
-# Prop kinds: a model each (FBX, relative to the assets folder), or `baked` sprites made
-# beforehand by `cargo run --release --features bake-tool -- --bake-sprites` (for models
-# too heavy to ship or load; see src/tools.rs). `size` scales it on top of 6 model meters
-# per tile; `shadow` is its contact shadow radius in tiles; `sprite` bakes a model into
-# camera-facing sprites when the map loads (trees); `always_drawn` keeps it when the
-# camera zooms out (buildings); `faces_road` turns its front to a road; `sway` bends it
-# in the wind, its top moving that share of its height at full gust (3D models only,
-# standing on their origin).
-
-# A bush: the user's model (made with Meshy AI; kept out of the repository, see
-# .gitignore, the map runs without it), drawn in 3D as it is and swaying in the wind.
+# The user's plants (made with Meshy AI, made light for the game, see SOURCES.md in their
+# folder): a tuft of grass, the lawn (the same tuft
+# made light enough to cover a whole land; it looks right only among its like, so single
+# tufts are "grass"), daisies in the grass and dry tall grass. The carpet is low
+# grass. All are CC0. Each has simpler models for when the camera is far.
 [[kinds]]
-name = "bush"
-model = "models/stylized_bush/stylized_bush.fbx"
-size = 2.5
-shadow = 0.2
+name = "grass"
+model = "models/plants/grass.fbx"
+far = [
+    { model = "models/plants/grass_mid.fbx", below = 680 },
+    { model = "models/plants/grass_far.fbx", below = 260 },
+    { model = "models/plants/grass_farther.fbx", below = 130 },
+    { model = "models/plants/grass_farthest.fbx", below = 55 },
+]
+size = 1.4
+sink = 0.28
+shadow = 0.17
 always_drawn = true
-sway = 0.12
+sway = 0.5
+blades = true
 
-# Forests and rocks have a look for each land in `by_land` (in the order of [ground]
-# lands): every tree or rock shows the look of the land it stands in, so the lands'
-# forests differ as their ground does, on the same spots. The looks are sprites baked
-# from CC0 models (Poly Haven; see each model folder's LICENSE.txt), sized to match.
 [[kinds]]
-name = "forest"
-baked = "models/jacaranda/jacaranda_green.toml"
-by_land = [
-    "models/jacaranda/jacaranda_green.toml",                          # 1. broad green trees
-    "models/namaqualand_boulder_03/namaqualand_boulder_03_spike.toml", # 2. stone spikes
-    "models/jacaranda/jacaranda_dead.toml",                           # 3. bare, bleached trees
-    "models/fir_tree_01/fir_tree_01_snow.toml",                       # 4. frosted firs
-    "models/jacaranda/jacaranda_lush.toml",                           # 5. dense deep green
-    "models/jacaranda/jacaranda_autumn.toml",                         # 6. copper crowns
+name = "lawn"
+model = "models/plants/lawn.fbx"
+far = [
+    { model = "models/plants/lawn_far.fbx", below = 600 },
+    { model = "models/plants/lawn_farther.fbx", below = 190 },
 ]
-size = 0.6
-shadow = 0.4
+size = 1.8
+sink = 0.15
+always_drawn = true
+sway = 0.5
+blades = true
 
 [[kinds]]
-name = "rock"
-baked = "models/boulder_01/boulder_01_plain.toml"
-by_land = [
-    "models/boulder_01/boulder_01_plain.toml",             # 1.
-    "models/boulder_01/boulder_01_charred.toml",           # 2. charred
-    "models/boulder_01/boulder_01_gray.toml",              # 3. gray
-    "models/boulder_01/boulder_01_snow.toml",              # 4. snowed on
-    "models/rock_moss_set_01/rock_moss_set_01_plain.toml", # 5. mossy
-    "models/rock_moss_set_01/rock_moss_set_01_warm.toml",  # 6. mossy, warm
+name = "carpet"
+model = "models/carpet/carpet.fbx"
+far = [
+    { model = "models/carpet/carpet_far.fbx", below = 420 },
+    { model = "models/carpet/carpet_farther.fbx", below = 150 },
 ]
-size = 1.0
-shadow = 0.3
-
-# Painted forest: the user's own pictures (D:\tree\neutral, 0-5), made into sprites by
-# `cargo run --release --features bake-tool -- --sprite-from-image` at the size and place
-# on a tile they were painted for (see src/tools.rs); kept out of the repository (see
-# .gitignore), the map runs without them. One look in every land for now.
-[[kinds]]
-name = "tree_neutral_0"
-baked = "sprites/tree_neutral/tree_neutral_0.toml"
-size = 1.0
-shadow = 0.3
-always_drawn = true
+size = 4.41
+sway = 0.4
+blades = true
 
 [[kinds]]
-name = "tree_neutral_1"
-baked = "sprites/tree_neutral/tree_neutral_1.toml"
-size = 1.0
-shadow = 0.3
-always_drawn = true
+name = "daisies"
+model = "models/plants/meadow.fbx"
+far = [
+    { model = "models/plants/meadow_far.fbx", below = 200 },
+    { model = "models/plants/meadow_farther.fbx", below = 60 },
+]
+size = 2.3
+sink = 0.15
+shadow = 0.13
+sway = 0.45
+blades = true
 
 [[kinds]]
-name = "tree_neutral_2"
-baked = "sprites/tree_neutral/tree_neutral_2.toml"
-size = 1.0
-shadow = 0.3
-always_drawn = true
-
-[[kinds]]
-name = "tree_neutral_3"
-baked = "sprites/tree_neutral/tree_neutral_3.toml"
-size = 1.0
-shadow = 0.3
-always_drawn = true
-
-[[kinds]]
-name = "tree_neutral_4"
-baked = "sprites/tree_neutral/tree_neutral_4.toml"
-size = 1.0
-shadow = 0.3
-always_drawn = true
-
-[[kinds]]
-name = "tree_neutral_5"
-baked = "sprites/tree_neutral/tree_neutral_5.toml"
-size = 1.0
-shadow = 0.3
-always_drawn = true
+name = "tall grass"
+model = "models/plants/tall.fbx"
+far = [
+    { model = "models/plants/tall_far.fbx", below = 200 },
+    { model = "models/plants/tall_farther.fbx", below = 60 },
+]
+size = 1.6
+sink = 0.42
+shadow = 0.15
+sway = 0.5
+blades = true
 
 # Placement rules: on which terrain ("plains", "forest", "hills", "mountains", "village",
 # "fields", "road", "water", "bridge"), which kinds (one picked per prop), the share of
-# tiles that get props, how many per tile (at most 8), how far from the middle (tiles),
+# tiles that get props, how many per tile (at most 25), how far from the middle (tiles),
 # and ranges for size, height (stretch) and brightness (tint). `cover` puts the props in
 # patches: that share of the terrain, in patches about `patch` tiles wide that thin out
-# over `edge` (0..1); `chance` then holds inside them.
+# over `edge` (0..1); `chance` then holds inside them. `even` covers each tile like a lawn,
+# `per_tile` props in rows and columns shaken by `spread`. `land` names the land (1: the
+# first) the props grow on: they come and go with it as tiles are converted. `color`
+# multiplies the model's colors (red, green, blue), to match the ground.
+
+# The green land: mostly the bare carpet, as the user asked, with a little tall grass on it
+# (about 7.5 % of what first covered the land) and daisies, in patches. The carpet's longer
+# blades wait with a chance of 0, to be added back where they are wanted.
+[[rules]]
+terrain = "plains"
+land = 1
+kinds = ["grass"]
+chance = 0.5
+per_tile = 9
+spread = 0.6
+size = [0.6, 1.1]
+stretch = [1.1, 1.35]
+tint = [0.85, 1.1]
+color = [0.1, 0.29, 0.12]
+cover = 0.15
+patch = 3.0
+edge = 0.7
+
+[[rules]]
+terrain = "plains"
+land = 1
+kinds = ["carpet"]
+chance = 0.0
+per_tile = 1
+even = true
+spread = 0.4
+size = [0.9, 1.1]
+tint = [0.9, 1.1]
+color = [0.52, 0.38, 0.30]
+
+[[rules]]
+terrain = "plains"
+land = 1
+kinds = ["daisies"]
+chance = 0.7
+per_tile = 3
+spread = 0.5
+size = [0.7, 1.15]
+tint = [0.75, 0.95]
+color = [0.8, 0.85, 0.75]
+cover = 0.14
+patch = 4.0
+edge = 0.6
+
+[[rules]]
+terrain = "plains"
+land = 1
+kinds = ["tall grass"]
+chance = 0.05
+per_tile = 3
+spread = 0.45
+size = [0.7, 1.15]
+tint = [0.8, 1.1]
+color = [0.30, 0.40, 0.17]
+cover = 0.10
+patch = 4.0
+edge = 0.6
+
+# The wild land: olive tufts and a few stalks between the stones.
+[[rules]]
+terrain = "plains"
+land = 5
+kinds = ["lawn"]
+chance = 0.8
+per_tile = 5
+spread = 0.55
+size = [0.45, 0.95]
+tint = [0.55, 0.9]
+color = [0.85, 0.52, 0.55]
+cover = 0.2
+patch = 3.5
+edge = 0.7
+
+[[rules]]
+terrain = "plains"
+land = 5
+kinds = ["tall grass"]
+chance = 0.6
+per_tile = 3
+spread = 0.45
+size = [0.7, 1.15]
+tint = [0.8, 1.1]
+color = [1.2, 1.05, 0.75]
+cover = 0.14
+patch = 4.0
+edge = 0.6
+
+# The autumn land: golden stalks.
+[[rules]]
+terrain = "plains"
+land = 6
+kinds = ["tall grass"]
+chance = 0.7
+per_tile = 4
+spread = 0.5
+size = [0.7, 1.2]
+tint = [0.8, 1.1]
+color = [1.6, 0.95, 0.55]
+cover = 0.18
+patch = 4.5
+edge = 0.6
 
 # Props placed by hand, besides the rules' ones: a `kind` with its base `at` a map point
 # (tiles; a tile's middle is its corner + 0.5), turned `turn` degrees, scaled by `size`
 # on top of the kind's own.
 
-# The bush alone on the map, on the tile the camera starts on.
-[[props]]
-kind = "bush"
-at = [24.5, 24.5]
-
-# Everything else is set aside while the bush is tried: take the leading "# " off the
-# lines of one block below to have it back.
-#
-# # Painted forest: about 40% of the map in patches some five tiles wide, one picture in
-# # the middle of every tile inside them (a picture holds a whole stand of trees), and a
-# # few lone ones in the open.
-# [[rules]]
-# terrain = "plains"
-# kinds = ["tree_neutral_0", "tree_neutral_1", "tree_neutral_2", "tree_neutral_3", "tree_neutral_4", "tree_neutral_5"]
-# chance = 1.0
-# per_tile = 1
-# spread = 0.0
-# cover = 0.4
-# patch = 5.0
-# edge = 0.5
-#
-# [[rules]]
-# terrain = "plains"
-# kinds = ["tree_neutral_0", "tree_neutral_1", "tree_neutral_2", "tree_neutral_3", "tree_neutral_4", "tree_neutral_5"]
-# chance = 0.04
-# per_tile = 1
-# spread = 0.0
-
-# The forests and rocks of the models' sprites (instead of the painted forest above).
-# # Forests: about 40% of every land (all of this map is plains) in patches some five
-# # tiles wide, dense inside and thinning at their rims, a tile clear of the map's edges.
-# [[rules]]
-# terrain = "plains"
-# kinds = ["forest"]
-# chance = 0.95
-# per_tile = 3
-# spread = 0.45
-# cover = 0.4
-# patch = 5.0
-# edge = 0.5
-# size = [0.8, 1.2]
-# stretch = [0.9, 1.15]
-# tint = [0.8, 1.0]
-#
-# # A few lone trees in the open.
-# [[rules]]
-# terrain = "plains"
-# kinds = ["forest"]
-# chance = 0.04
-# per_tile = 1
-# spread = 0.3
-# size = [0.8, 1.2]
-# stretch = [0.9, 1.1]
-# tint = [0.85, 1.0]
-#
-# # Rocks scattered over every land.
-# [[rules]]
-# terrain = "plains"
-# kinds = ["rock"]
-# chance = 0.06
-# per_tile = 1
-# spread = 0.35
-# size = [0.6, 1.4]
-# stretch = [0.8, 1.2]
-# tint = [0.85, 1.0]
-#
-# # Small stones in clumps: the ground clutter that makes a close view read as a place,
-# # not a painted field. They keep each land's rock look (`by_land`).
-# [[rules]]
-# terrain = "plains"
-# kinds = ["rock"]
-# chance = 0.35
-# per_tile = 2
-# spread = 0.45
-# cover = 0.5
-# patch = 3.0
-# edge = 0.9
-# size = [0.1, 0.24]
-# stretch = [0.55, 1.0]
-# tint = [0.65, 0.9]
+# None are placed yet.

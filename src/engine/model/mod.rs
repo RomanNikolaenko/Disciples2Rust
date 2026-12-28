@@ -20,6 +20,7 @@
 
 pub mod fbx;
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -393,6 +394,16 @@ impl SkinnedModel {
             .collect()
     }
 
+    /// How the wind may bend each of `vertices` (the rest pose's): the root of the strand
+    /// it belongs to (a blade, a stem: a piece of the mesh connected by its triangles), on
+    /// the ground under its lowest vertex, and that strand's length, from the root to its
+    /// farthest vertex. What hangs in the air, a flower's head or a leaf, belongs to the
+    /// strand it touches, so it moves along with it; a wide mound of blades (a tuft's
+    /// heart) is a strand at each of its vertices.
+    pub fn strands(&self, vertices: &[SkinnedVertex]) -> Vec<[f32; 4]> {
+        strands(vertices, &self.indices)
+    }
+
     #[cfg(test)]
     pub fn nodes(&self) -> &[SkeletonNode] {
         &self.nodes
@@ -637,6 +648,106 @@ pub fn strongest_influences(
     Some(result)
 }
 
+/// Strands whose lowest vertex is within this share of the model's height from its base
+/// grow from the ground; the others hang on what they touch, up to [`STRAND_REACH`] (the
+/// same measure) away. A piece whose foot is wider than this share is a mound.
+const STRAND_GROUND: f32 = 0.15;
+const STRAND_REACH: f32 = 0.08;
+const STRAND_MOUND: f32 = 0.4;
+
+/// See [`SkinnedModel::strands`].
+fn strands(vertices: &[SkinnedVertex], indices: &[u32]) -> Vec<[f32; 4]> {
+    let at = |vertex: usize| Vec3::from(vertices[vertex].position);
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    for vertex in vertices {
+        low = low.min(vertex.position[1]);
+        high = high.max(vertex.position[1]);
+    }
+    let height = (high - low).max(1e-6);
+
+    // The pieces: vertices joined by triangles, and those at one place (split where
+    // their texture is).
+    let mut parent: Vec<usize> = (0..vertices.len()).collect();
+    fn find(parent: &mut [usize], mut vertex: usize) -> usize {
+        while parent[vertex] != vertex {
+            parent[vertex] = parent[parent[vertex]];
+            vertex = parent[vertex];
+        }
+        vertex
+    }
+    let mut places: HashMap<[i32; 3], usize> = HashMap::new();
+    for vertex in 0..vertices.len() {
+        let place = (at(vertex) / height * 2e4).round().as_ivec3().to_array();
+        let first = *places.entry(place).or_insert(vertex);
+        let (a, b) = (find(&mut parent, first), find(&mut parent, vertex));
+        parent[a] = b;
+    }
+    for triangle in indices.as_chunks::<3>().0 {
+        let [a, b, c] = triangle.map(|index| find(&mut parent, index as usize));
+        parent[a] = c;
+        let b = find(&mut parent, b);
+        parent[b] = c;
+    }
+    let mut pieces: HashMap<usize, Vec<usize>> = HashMap::new();
+    for vertex in 0..vertices.len() {
+        let piece = find(&mut parent, vertex);
+        pieces.entry(piece).or_default().push(vertex);
+    }
+    // From the lowest up, so what a piece hangs on has its root already.
+    let mut pieces: Vec<(usize, Vec<usize>)> = pieces
+        .into_values()
+        .map(|piece| {
+            let lowest = piece
+                .iter()
+                .copied()
+                .min_by(|&a, &b| at(a).y.total_cmp(&at(b).y).then(a.cmp(&b)))
+                .unwrap_or_default();
+            (lowest, piece)
+        })
+        .collect();
+    pieces.sort_by(|(a, _), (b, _)| at(*a).y.total_cmp(&at(*b).y).then(a.cmp(b)));
+
+    let mut out = vec![[0.0; 4]; vertices.len()];
+    let mut rooted: Vec<usize> = Vec::with_capacity(vertices.len());
+    for (lowest, piece) in pieces {
+        let foot = at(lowest);
+        let on_ground = |place: Vec3| Vec3::new(place.x, low, place.z);
+        let root = on_ground(foot);
+        let hangs = foot.y - low > height * STRAND_GROUND;
+        let wide = piece
+            .iter()
+            .map(|&vertex| at(vertex))
+            .filter(|place| place.y - foot.y <= height * STRAND_GROUND)
+            .any(|place| on_ground(place).distance(root) > height * STRAND_MOUND);
+        if wide && !hangs {
+            for &vertex in &piece {
+                out[vertex] = on_ground(at(vertex)).extend(height).to_array();
+            }
+            rooted.extend(piece);
+            continue;
+        }
+        let held = rooted
+            .iter()
+            .filter(|_| hangs)
+            .map(|&other| (at(other).distance_squared(foot), other))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .filter(|(distance, _)| distance.sqrt() <= height * STRAND_REACH)
+            .map(|(_, other)| out[other]);
+        let strand = held.unwrap_or_else(|| {
+            let length = piece
+                .iter()
+                .map(|&vertex| at(vertex).distance(root))
+                .fold(0.0, f32::max);
+            root.extend(length.max(height * 1e-3)).to_array()
+        });
+        for &vertex in &piece {
+            out[vertex] = strand;
+        }
+        rooted.extend(piece);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,6 +985,43 @@ mod tests {
         // Joint 1 maps the child's bind space; its x axis turns with the child.
         let x = joints[1].transform_vector3(Vec3::X);
         x.y.atan2(x.x)
+    }
+
+    /// Blades stand each on its own foot, a flower's head moves with its stem, and a
+    /// mound stands on the ground under each of its vertices.
+    #[test]
+    fn strands_know_their_roots() {
+        let at = |x: f32, y: f32| vertex([x, y, 0.0], 0);
+        let vertices = [
+            // A blade starting a little above the ground, split at its texture's seam.
+            at(0.0, 0.1),
+            at(0.1, 0.1),
+            at(0.3, 0.6),
+            at(0.3, 0.6),
+            at(0.1, 0.1),
+            at(0.4, 1.0),
+            // A flower's head touching its tip, and something far from everything.
+            at(0.4, 0.97),
+            at(0.5, 0.98),
+            at(0.45, 1.05),
+            at(3.0, 0.9),
+            at(3.1, 0.9),
+            at(3.0, 1.0),
+            // A mound.
+            at(-2.0, 0.0),
+            at(-1.0, 0.0),
+            at(-1.5, 0.5),
+        ];
+        let strands = strands(&vertices, &(0..15).collect::<Vec<u32>>());
+        let length = Vec3::new(0.4, 1.0, 0.0).length();
+        for strand in &strands[..9] {
+            assert_eq!(strand[..3], [0.0, 0.0, 0.0]);
+            // To the blade's own tip, not the flower's.
+            assert!((strand[3] - length).abs() < 1e-6, "{strand:?}");
+        }
+        assert_eq!(strands[9][..3], [3.0, 0.0, 0.0]);
+        assert_eq!(strands[12], [-2.0, 0.0, 0.0, 1.05]);
+        assert_eq!(strands[14], [-1.5, 0.0, 0.0, 1.05]);
     }
 
     #[test]

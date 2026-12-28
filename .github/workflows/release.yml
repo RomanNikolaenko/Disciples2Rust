@@ -72,6 +72,8 @@ jobs:
           cp "target/release/${{ matrix.exe }}" "dist/$name/"
           # The game looks for `assets/` next to its executable.
           cp -r assets "dist/$name/"
+          # The licences of what the game is built on.
+          cp -r licenses "dist/$name/"
           cd dist
           package="$name.${{ matrix.archive }}"
           if [[ "${{ matrix.archive }}" == zip ]]; then

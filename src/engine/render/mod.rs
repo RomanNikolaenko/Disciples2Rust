@@ -2,7 +2,7 @@
 
 mod context;
 pub mod scene_renderer;
-mod texture;
+pub mod texture;
 pub mod ui_renderer;
 
 pub use context::{FrameStatus, FrameTarget, GpuContext};
