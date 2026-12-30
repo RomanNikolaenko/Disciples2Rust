@@ -10,14 +10,15 @@
 
 use super::battle_view::draw_frame;
 use super::figure::FigureKind;
-use super::hire::{FIGHTERS, HEROES, Offer, Standing};
+use super::hire::{self, Offer, Standing};
 use super::squad::{Cell, Grid};
 use crate::engine::render::ui_renderer::{
-    LabelId, SpriteMaterial, TextAlign, TextStyle, TextureSetId, UiFrame, UiRenderer,
+    LabelId, SpriteMaterial, TextAlign, TextStyle, UiFrame, UiRenderer,
 };
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, topmost_hit};
 use crate::game::locale::Language;
+use crate::game::menus::gothic::Portrait;
 use crate::game::menus::widgets::{
     self, FULL_UV, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette,
     push_flat, push_image,
@@ -26,14 +27,8 @@ use crate::game::menus::widgets::{
 /// Pointer ids from the base: "Back", then each card's "Hire".
 const BACK: usize = 0;
 const FIRST_HIRE: usize = 1;
-/// The most cards a window shows: the longer of the lists for hire.
-const SLOTS: usize = if FIGHTERS.len() > HEROES.len() {
-    FIGHTERS.len()
-} else {
-    HEROES.len()
-};
-/// How many pointer ids the window takes from its base.
-pub const IDS: usize = FIRST_HIRE + SLOTS;
+/// The most kinds of fighters, and of heroes, for hire: as many cards as fit the canvas.
+pub const MOST_CARDS: usize = ((1920.0 + CARD_GAP) / (CARD[0] + CARD_GAP)) as usize;
 
 const TITLE: &str = "HIRE";
 const FOR_GARRISON: &str = "A fighter for the capital's garrison";
@@ -83,8 +78,8 @@ impl HireFor {
     /// The kinds for hire, in the order of their cards.
     pub fn offers(self) -> &'static [Offer] {
         match self {
-            HireFor::Place(..) => &FIGHTERS,
-            HireFor::Hero => &HEROES,
+            HireFor::Place(..) => hire::fighters(),
+            HireFor::Hero => hire::heroes(),
         }
     }
 }
@@ -105,20 +100,19 @@ pub struct HireView {
     hint: LabelId,
     /// Per card: the kind's name, its health and damage, its price, and why it cannot
     /// come.
-    names: [LabelId; SLOTS],
-    stats: [LabelId; SLOTS],
-    prices: [LabelId; SLOTS],
-    whys: [LabelId; SLOTS],
+    names: [LabelId; MOST_CARDS],
+    stats: [LabelId; MOST_CARDS],
+    prices: [LabelId; MOST_CARDS],
+    whys: [LabelId; MOST_CARDS],
     /// Whether each card's kind can come, as last refreshed.
-    standings: [Standing; SLOTS],
+    standings: [Standing; MOST_CARDS],
     /// Texts the labels show now: the gold, the hint, then the names, stats, prices and
     /// reasons.
     shown: Vec<String>,
-    hires: [StoneButton; SLOTS],
+    hires: [StoneButton; MOST_CARDS],
     back: StoneButton,
     scale: f32,
     origin: [f32; 2],
-    viewport: [f32; 2],
 }
 
 impl HireView {
@@ -131,7 +125,7 @@ impl HireView {
         };
         let back = StoneButton::new(renderer, BACK_TEXT, true);
         back.relabel(renderer, language);
-        let hires = [(); SLOTS].map(|_| {
+        let hires = [(); MOST_CARDS].map(|_| {
             let button = StoneButton::new(renderer, HIRE_TEXT, false);
             button.relabel(renderer, language);
             button
@@ -143,17 +137,16 @@ impl HireView {
             title: renderer.create_label(language.tr(TITLE), bold),
             gold: renderer.create_label("", centered),
             hint: renderer.create_label("", centered),
-            names: [(); SLOTS].map(|_| renderer.create_label("", bold)),
-            stats: [(); SLOTS].map(|_| renderer.create_label("", centered)),
-            prices: [(); SLOTS].map(|_| renderer.create_label("", centered)),
-            whys: [(); SLOTS].map(|_| renderer.create_label("", centered)),
-            standings: [Standing::TooDear; SLOTS],
-            shown: vec![String::new(); 2 + 4 * SLOTS],
+            names: [(); MOST_CARDS].map(|_| renderer.create_label("", bold)),
+            stats: [(); MOST_CARDS].map(|_| renderer.create_label("", centered)),
+            prices: [(); MOST_CARDS].map(|_| renderer.create_label("", centered)),
+            whys: [(); MOST_CARDS].map(|_| renderer.create_label("", centered)),
+            standings: [Standing::TooDear; MOST_CARDS],
+            shown: vec![String::new(); 2 + 4 * MOST_CARDS],
             hires,
             back,
             scale: 1.0,
             origin: [0.0; 2],
-            viewport: [0.0; 2],
         }
     }
 
@@ -196,7 +189,6 @@ impl HireView {
 
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2], kit: &UiKit) {
         self.scale = scale;
-        self.viewport = viewport;
         self.origin = canvas_origin(scale, viewport);
         let [w, h] = STONE_BUTTON_SIZE;
         let rect = self.at(CENTER_X - w / 2.0, BACK_TOP, w, h);
@@ -249,7 +241,7 @@ impl HireView {
         frame: &mut UiFrame,
         kit: &UiKit,
         gold: u32,
-        portraits: &[(&'static FigureKind, TextureSetId)],
+        portraits: &[(&'static FigureKind, Portrait)],
     ) {
         let Some(target) = self.target else {
             return;
@@ -257,12 +249,6 @@ impl HireView {
         let offers = target.offers();
         let scale = self.scale;
         let language = self.language;
-        push_flat(
-            &mut frame.group_sprites,
-            kit,
-            Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
-            palette::OVERLAY,
-        );
 
         // Texts: set again only when they change.
         let hint = match target {
@@ -274,10 +260,10 @@ impl HireView {
             format!("{}: {gold}", language.tr(GOLD)),
             language.tr(hint).to_owned(),
         ];
-        let mut names = vec![String::new(); SLOTS];
-        let mut stats = vec![String::new(); SLOTS];
-        let mut prices = vec![String::new(); SLOTS];
-        let mut whys = vec![String::new(); SLOTS];
+        let mut names = vec![String::new(); MOST_CARDS];
+        let mut stats = vec![String::new(); MOST_CARDS];
+        let mut prices = vec![String::new(); MOST_CARDS];
+        let mut whys = vec![String::new(); MOST_CARDS];
         for (index, offer) in offers.iter().enumerate() {
             names[index] = language.tr(offer.kind.name).to_owned();
             stats[index] = language.fighter_stats(offer.kind.health, offer.kind.damage);
@@ -325,7 +311,7 @@ impl HireView {
             let portrait = portraits
                 .iter()
                 .find(|(known, _)| std::ptr::eq(*known, offer.kind))
-                .map(|(_, texture)| *texture);
+                .map(|(_, portrait)| portrait.picture);
             match portrait {
                 Some(texture) => push_image(
                     &mut frame.group_sprites,
@@ -417,7 +403,8 @@ mod tests {
             assert!(WHY_ROW[0] + WHY_ROW[1] <= CARD[1]);
             assert!(PORTRAIT[1] + 2.0 * INSET <= CARD[1]);
             // The widest row of cards fits the canvas.
-            assert!(SLOTS as f32 * (CARD[0] + CARD_GAP) - CARD_GAP <= 1920.0);
+            assert!(MOST_CARDS as f32 * (CARD[0] + CARD_GAP) - CARD_GAP <= 1920.0);
+            assert!(MOST_CARDS >= 3);
         }
     }
 }

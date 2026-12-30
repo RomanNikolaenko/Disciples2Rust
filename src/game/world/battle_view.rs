@@ -1,74 +1,81 @@
-//! The battle screen: when the player's figure attacks an enemy on the map, the view
-//! closes in on where they met and the two squads fight there in turns (rules in
-//! [`super::battle`]).
+//! The battle screen: when the player's figure attacks an enemy on the map, the two
+//! squads fight in turns on a battlefield of their own (rules in [`super::battle`]).
 //!
-//! Both squads stand in formation across the screen, the player's on the left, facing
-//! each other: front lines in the middle, lanes from the far one (the squad's top) to
-//! the near one. The leaders are the map's own figures, stepped into place; the units
-//! they lead get bodies for the battle only. A city's garrison fights with nobody
-//! leading it (see [`Foe`]). A strike plays the attacker's swing and,
+//! Both squads stand in formation across the battlefield (see [`super::arena`]), the
+//! player's at the far left, the enemy's at the near right: front lines in the middle,
+//! lanes from the far one (the squad's top) to the near one. The leaders are the map's own
+//! figures, stepped into place; the units they lead get bodies for the battle only. A city's garrison
+//! fights with nobody leading it (see [`Foe`]). A strike plays the attacker's swing and,
 //! as the blow lands, each target's flinch, a damage number over its head and the new
 //! health on its card; a fatal blow plays the target's fall instead, and the outcome
 //! shows once the last one lies still: after a victory, with the gold taken, the
 //! experience each fighter left standing gained and who grew (see
 //! [`super::experience`]). Going back to the map applies it all.
 //!
-//! Each side's cards sit in a 2x3 grid at its screen edge, laid out as the squad stands
-//! (front columns towards the middle); the round and whose turn it is show at the top,
-//! the player's orders (attack, defend, wait, retreat, auto-battle) at the bottom left.
-//! On a fighter's turn the enemies it can reach are outlined: a click on one strikes it
-//! ("Attack" strikes the one the fighter would choose on its own). A fighter that can
-//! help its own side outlines those it can help too, in green: a click on one heals it,
-//! or raises a war cry. Poison, paralysis and war cries show as tags at the top of the
-//! cards, and words over the fighters' heads as they take hold; what befalls a fighter
+//! The window is the owner's mockup of it (see [`super::battle_frame`]). Each side's cards
+//! sit in a 2x3 grid at its screen edge, laid out as the squad stands (front columns
+//! towards the middle); the round and whose turn it is show in a line at the top. In the
+//! bottom corners each side's fighter that matters now looks out of a round frame, its
+//! name and health on the plate beside it: whoever acts, is struck or is pointed at (see
+//! [`Fight::faced`]). The player's orders (defend, wait, retreat, auto-battle) are
+//! medals in the hub between the two plates; the one pointed at says its name over the
+//! hub. On a fighter's turn the enemies it can reach are outlined, and their cells of the
+//! grid the squads stand on light up: a click on one, on the field or on its card, strikes
+//! it (there is no order for it: the owner's word of 2026-12-29). A fighter that can help
+//! its own side outlines those it can help too, in green: a click on one heals it, or
+//! raises a war cry. Poison, paralysis and war cries show as tags at the foot of the
+//! portraits, and words over the fighters' heads as they take hold; what befalls a fighter
 //! as its turn comes (poison, a lost turn) shows for a moment before the turn goes on.
 //!
-//! On the player's hero's turn "Item" lists the potions and scrolls it carries over the
-//! button: a click on one outlines whom it can be used on (in green for a potion, on
-//! the player's side), and a click on one of those uses it up. The enemy's hero uses
-//! its own on its own (see [`Battle::choose`]).
+//! The potions and scrolls of the player's hero lie in the two sockets beside the face in
+//! the player's corner: on the hero's turn one is dragged with the mouse onto whom it is
+//! for, a fighter of the player's or (a scroll) an enemy, on the field or on its card (the
+//! owner's word of 2026-12-29). The enemy's hero uses its own on its own (see
+//! [`Battle::choose`]).
 //!
 //! UI coordinates are 1920x1080 reference pixels scaled with the UI, anchored to the
 //! viewport's edges (cards at the sides, orders at the bottom), so wide windows keep
 //! them at the edges.
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use glam::{Vec2, Vec3};
 
+use super::arena::{self, Standing};
+use super::bag::supply_icon;
 use super::battle::{
-    Affliction, Aid, Battle, Boons, Effect, Fighter, Help, Lasting, Order, Outcome, Reach, Side,
+    Aid, Battle, Boons, Effect, Fighter, Help, Ill, Landing, Lasting, Order, Outcome, Reach, Side,
     Spoils, Strike, Tick, Usage,
 };
+use super::battle_frame::{self, BattleArt, Held, Layout, SOCKETS};
 use super::buildings::{self as capital_buildings, Buildings};
 use super::clash::{self, Party};
+use super::death::{self, Bones, Dying};
 use super::experience::{self, Branches, Growth, Rank};
+use super::fighter_window::{About, FighterWindow};
 use super::figure::{self, Figure, FigureKind, FigureModel, facing_towards};
 use super::items::{self, Item, Use};
-use super::relief::Relief;
 use super::skills;
-use super::squad::{Cell, Garrison, LANES, Line, Unit};
+use super::squad::{Cell, Garrison, LANES, Unit};
+use super::squad_view::picture_of;
+use crate::engine::render::scene_renderer::{SceneFrame, SceneRenderer};
 use crate::engine::render::ui_renderer::{
     LabelId, SpriteMaterial, TextAlign, TextStyle, TextureSetId, UiFrame, UiRenderer,
 };
-use crate::engine::scene::iso_camera::{IsoCamera, START_YAW};
+use crate::engine::scene::stage_camera::StageCamera;
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, HitShape, HitTarget, topmost_hit};
 use crate::game::locale::Language;
+use crate::game::menus::gothic::{self, Portrait, RoundButton};
+use crate::game::menus::pointer::Pointer;
 use crate::game::menus::widgets::{
-    self, FULL_UV, STONE_BUTTON_SIZE, StoneButton, UiKit, palette, push_flat, push_image,
+    self, Opening, STONE_BUTTON_SIZE, StoneButton, UiKit, palette, push_flat,
 };
 
-/// The formation (tiles): the gap between the two front lines, between a squad's front
-/// and back lines, and between its lanes.
-const FRONT_GAP: f32 = 0.9;
-const LINE_GAP: f32 = 0.6;
-const LANE_GAP: f32 = 0.72;
-/// The battle camera's zoom (reference pixels per world unit, scaled with the UI) and
-/// where on screen the formation's middle goes (fractions of the viewport).
-const BATTLE_ZOOM: f32 = 300.0;
-const BATTLE_FOCUS: [f32; 2] = [0.5, 0.62];
+/// How many embers fly over the battlefield.
+const EMBERS: u32 = 26;
 /// A fighter acting on its own waits this long first; a defence or a wait shows this
 /// long before the turn passes (seconds).
 const THINK_PAUSE: f32 = 0.7;
@@ -77,6 +84,8 @@ const WAIT_PAUSE: f32 = 0.5;
 /// A heal or a war cry, and what befell fighters as their turns came, show this long.
 const AID_PAUSE: f32 = 1.0;
 const TICK_PAUSE: f32 = 1.0;
+/// Between one that leaves the field and the next.
+const LEAVE_PAUSE: f32 = 0.5;
 /// A strike by a figure that has no swing to play: when it lands and ends (seconds).
 const PLAIN_STRIKE: (f32, f32) = (0.25, 0.7);
 /// The outcome shows when this share of the last fall has played.
@@ -96,78 +105,76 @@ const POPUP_ITEM: [u8; 4] = [240, 226, 180, 255];
 /// A second word over the same head goes this many text heights lower.
 const POPUP_LINE: f32 = 1.1;
 
-/// Card grids (reference px): slot size, the gap between slots, margin from the screen
-/// edge, top.
-const SLOT: [f32; 2] = [112.0, 128.0];
-const SLOT_GAP: f32 = 10.0;
-const GRID_MARGIN: f32 = 24.0;
-const GRID_TOP: f32 = 300.0;
-/// The health band at a card's bottom, and the bar inside it (reference px).
-const HEALTH_BAND: f32 = 30.0;
-const HEALTH_BAR: f32 = 5.0;
-const CARD_FILL: [u8; 4] = [16, 13, 11, 235];
-const CARD_EMPTY: [u8; 4] = [10, 8, 7, 150];
-const CARD_EMPTY_BORDER: [u8; 4] = [60, 45, 27, 255];
-const CARD_ENEMY_BORDER: [u8; 4] = [128, 44, 32, 255];
-const CARD_TARGET_BORDER: [u8; 4] = [236, 120, 64, 255];
-const CARD_TARGET_HOVER: [u8; 4] = [255, 214, 120, 255];
-const CARD_AID_BORDER: [u8; 4] = [96, 186, 92, 255];
-const CARD_AID_HOVER: [u8; 4] = [170, 240, 150, 255];
-/// The band at a card's top that tags what lasts on its fighter (reference px).
+/// How a card lights up: whoever's turn it is, whom the player may strike, and
+/// whom it may help.
+const LIGHT_ACTIVE: [u8; 4] = [240, 225, 110, 255];
+const LIGHT_TARGET: [u8; 4] = [216, 40, 30, 255];
+const LIGHT_TARGET_HOVER: [u8; 4] = [255, 126, 78, 255];
+const LIGHT_AID: [u8; 4] = [66, 168, 74, 255];
+const LIGHT_AID_HOVER: [u8; 4] = [160, 240, 140, 255];
+/// The band at a portrait's foot that tags what lasts on its fighter, and the text's size;
+/// that of a health's number on its card (reference px).
 const TAG_BAND: f32 = 22.0;
-const TAG_TEXT_SIZE: f32 = 14.0;
-const CARD_FALLEN: [u8; 4] = [0, 0, 0, 150];
-const NO_PORTRAIT: [u8; 4] = [44, 36, 30, 255];
-const HEALTH_PLAYER: [u8; 4] = [86, 168, 70, 255];
-const HEALTH_ENEMY: [u8; 4] = [196, 52, 38, 255];
-const HEALTH_EMPTY: [u8; 4] = [48, 20, 16, 255];
-const DEFEAT_COLOR: [u8; 4] = [224, 92, 70, 255];
+const TAG_TEXT_SIZE: f32 = 15.0;
+const HEALTH_TEXT_SIZE: f32 = 19.0;
+/// How large a large creature's bones are, to a man's.
+const LARGE_BONES: f32 = 1.45;
+/// How wide a fighter's shadow is, a share of its height.
+const SHADOW_SHARE: f32 = 0.36;
+const DEFEAT_COLOR: [u8; 4] = [224, 72, 58, 255];
+/// The text sizes of the two lines on a corner's plate: a name and its health.
+const PLATE_TEXT_SIZES: [f32; 2] = [23.0, 20.0];
+/// The round and whose turn it is, and the hint under them, at the top (top, height, text
+/// size), and the shade they are read against (width, height).
+const TURN_ROW: [f32; 3] = [12.0, 30.0, 22.0];
+const HINT_ROW: [f32; 3] = [44.0, 24.0, 17.0];
+const TOP_SHADE: [f32; 2] = [900.0, 150.0];
 
-/// The hero's supplies, listed upwards over "Item" (reference px): a row's size, the gap
-/// between rows, its name's and its effect's text size; the most rows (kinds) listed.
-const SUPPLY_ROW: [f32; 2] = [460.0, 58.0];
-const SUPPLY_GAP: f32 = 6.0;
-const SUPPLY_NAME_SIZE: f32 = 20.0;
-const SUPPLY_DETAIL_SIZE: f32 = 15.0;
-const SUPPLY_ROWS: usize = 8;
-const SUPPLY_HOVER: [u8; 4] = [190, 140, 86, 255];
+/// Over the hub, the name of the order pointed at (how far above the bottom edge its
+/// middle is, height, text size).
+const ORDER_NAME: [f32; 3] = [battle_frame::HUB_TOP + 22.0, 28.0, 21.0];
 
-/// Orders at the bottom left (reference px): size, label size, gap, margin.
-const ORDER_SIZE: [f32; 2] = [220.0, 56.0];
-const ORDER_TEXT_SIZE: f32 = 21.0;
-const ORDER_GAP: f32 = 14.0;
-const ORDER_MARGIN: f32 = 40.0;
+/// What is told of the supply pointed at, beside its socket (from the left edge, how wide):
+/// its name, what it does, how to use it (how far above the bottom edge each line's middle
+/// is, height, text size); and how large one is as it is dragged, to its socket.
+const SUPPLY_TOLD: [f32; 2] = [452.0, 520.0];
+const SUPPLY_LINES: [[f32; 3]; 3] = [
+    [283.0, 28.0, 21.0],
+    [258.0, 24.0, 17.0],
+    [235.0, 24.0, 17.0],
+];
+const DRAGGED: f32 = 1.25;
+const SUPPLY_LIGHT: [u8; 4] = [240, 190, 90, 120];
 
 /// Button ids, from [`BUTTON_BASE`]: the world screen keeps its own below it. "Auto-
 /// battle" and "Manual" share a place: one shows at a time.
 pub const BUTTON_BASE: usize = 110;
-const ATTACK: usize = 0;
-const DEFEND: usize = 1;
-const WAIT: usize = 2;
-const RETREAT: usize = 3;
-const AUTO: usize = 4;
-const MANUAL: usize = 5;
-const ITEM: usize = 6;
-const TO_MAP: usize = 7;
-const BUTTON_TEXTS: [&str; 8] = [
-    "Attack",
+const DEFEND: usize = 0;
+const WAIT: usize = 1;
+const RETREAT: usize = 2;
+const AUTO: usize = 3;
+const MANUAL: usize = 4;
+const TO_MAP: usize = 5;
+const BUTTON_TEXTS: [&str; 6] = [
     "Defend",
     "Wait",
     "Retreat",
     "Auto-battle",
     "Manual",
-    "Item",
     "To the map",
 ];
-/// The orders in their places from the left ("Manual" takes "Auto-battle"'s).
-const ORDER_PLACES: [usize; 6] = [ATTACK, DEFEND, WAIT, ITEM, RETREAT, AUTO];
-/// Cards' ids follow the buttons', one per fighter; the supplies' rows follow the
-/// cards'.
+/// The orders in the hub's seats: the top one, then against the clock ("Manual" takes
+/// "Auto-battle"'s). An attack has none: it is a click on whom to strike.
+const ORDER_SEATS: [usize; battle_frame::SEATS.len()] = [DEFEND, RETREAT, AUTO, WAIT];
+/// Cards' ids follow the buttons', one per fighter.
 const CARD_BASE: usize = BUTTON_BASE + 16;
-const SUPPLY_BASE: usize = CARD_BASE + MAX_FIGHTERS;
+/// The sockets' ids follow the cards'.
+const SOCKET_BASE: usize = CARD_BASE + MAX_FIGHTERS;
+/// The window that tells of a fighter takes every click while it is open.
+const WINDOW: usize = SOCKET_BASE + SOCKETS.len();
 /// One past the battle's last pointer id: the world screen's views above it start here
 /// or later.
-pub const IDS_END: usize = SUPPLY_BASE + SUPPLY_ROWS;
+pub const IDS_END: usize = WINDOW + 1;
 /// The most fighters the screen shows: two full squads.
 const MAX_FIGHTERS: usize = 2 * 2 * LANES;
 
@@ -176,27 +183,32 @@ const YOUR_TURN: &str = "Your turn";
 const ENEMY_TURN: &str = "Enemy's turn";
 const VICTORY: &str = "Victory!";
 const DEFEAT: &str = "Defeat";
+const RETREATED: &str = "The squad retreated";
 const DEFENDING: &str = "Defending";
 const WAITING: &str = "Waiting";
-const PICK_TARGET: &str = "Click an enemy to attack";
+const PICK_TARGET: &str = "Click an enemy to attack · right-click anyone to learn of them";
 const PICK_SPELL: &str = "Click an enemy: the spell falls on the whole squad";
 const PICK_HEAL: &str = "Click an enemy to attack, or a wounded fighter of yours to heal";
 const PICK_WAR_CRY: &str = "Click an enemy to attack, or one of yours to raise a war cry";
+const PICK_AID: &str = "Click an enemy to attack, or a fighter of yours to help";
+const PICK_LAST_AID: &str = "The battle is won: heal your own, or defend to leave it";
 const WAR_CRY: &str = "War cry!";
-const POISONED: &str = "Poisoned";
-const PARALYZED: &str = "Paralyzed";
+const URGED: &str = "Acts at once";
+const RETREATING: &str = "Retreats";
+const MISSED: &str = "Miss";
+const WARDED_OFF: &str = "No effect";
 const LOSES_TURN: &str = "Loses the turn";
-const POISON_TAG: &str = "Poison";
-const PARALYSIS_TAG: &str = "Paralysis";
 const NO_TARGET: &str = "No enemy in reach: defend or wait";
-const PICK_SUPPLY: &str = "Choose an item to use";
-const PICK_WOUNDED: &str = "Click a wounded fighter of yours";
-const PICK_AFFLICTED: &str = "Click a poisoned or paralyzed fighter of yours";
-const PICK_OWN: &str = "Click a fighter of yours";
-const PICK_ENEMY: &str = "Click an enemy";
-const PICK_STORM: &str = "Click an enemy: the storm strikes the whole squad";
+const GIVE_WOUNDED: &str = "Drag it onto a wounded fighter of yours";
+const GIVE_AFFLICTED: &str = "Drag it onto a poisoned or paralyzed fighter of yours";
+const GIVE_OWN: &str = "Drag it onto a fighter of yours";
+const GIVE_ENEMY: &str = "Drag it onto an enemy";
+const GIVE_STORM: &str = "Drag it onto an enemy: the storm strikes the whole squad";
+const NOT_NEEDED: &str = "No one needs it now";
+const HERO_USES: &str = "The hero uses it on its own turn";
 const CURED: &str = "Cured";
 const WARD_TAG: &str = "Ward";
+const ARMOR_TAG: &str = "Protection";
 const AUTO_ON: &str = "Auto-battle is on";
 
 /// What the world screen has to act on.
@@ -211,6 +223,8 @@ pub enum BattleEvent {
 pub struct BattleEnd {
     /// The figure (index into the world screen's list) whose whole squad fell.
     pub fallen: Option<usize>,
+    /// The figure whose side lost but got away, and the tile it was beaten from.
+    pub beaten: Option<(usize, (usize, usize))>,
     /// The city's garrison fought fell to the last fighter.
     pub garrison_fell: bool,
     /// The gold the player took.
@@ -223,30 +237,29 @@ pub enum Foe<'a> {
     /// The squad of the map's figure at this index (in the world screen's list).
     Figure(usize),
     /// A city's garrison or the guard of ruins, nobody leading it, standing on its
-    /// tile; its defenders gain `guard` armor. `name` stands over its cards (English,
-    /// translated when shown).
+    /// tile; its defenders gain `guard` armor.
     Garrison {
         garrison: &'a Garrison,
         tile: (usize, usize),
         guard: u32,
-        name: &'static str,
     },
 }
 
-/// The name over a city's garrison's cards.
+/// What a city's garrison is called where a battle with it is told.
 pub const GARRISON: &str = "Garrison";
 
 /// Lines under the outcome: the gold taken, the experience gained, who grew and the
 /// items taken (those with something to tell, from the top); the first one's top below
 /// the screen's middle, the step between them and their text size.
 const SUMMARY_LINES: usize = 4;
+/// What dims the battle under it.
+const OUTCOME_SHADE: [u8; 4] = [0, 0, 0, 90];
 const SUMMARY_TOP: f32 = 4.0;
 const SUMMARY_STEP: f32 = 36.0;
 const SUMMARY_TEXT_SIZE: f32 = 22.0;
 /// The panel under the outcome, its summary and the way back (reference px wide, from
 /// this far above the screen's middle), so that they read over the fighters.
-const SUMMARY_PANEL: [f32; 2] = [1000.0, 104.0];
-const SUMMARY_FILL: [u8; 4] = [16, 13, 11, 205];
+const SUMMARY_PANEL: [f32; 2] = [1040.0, 140.0];
 /// Where the way back stands below the screen's middle.
 const BELOW_SUMMARY: f32 = SUMMARY_TOP + SUMMARY_LINES as f32 * SUMMARY_STEP + 20.0;
 
@@ -288,30 +301,57 @@ enum Body {
 /// What lasts on a fighter, as its card shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Lasts {
-    poisoned: Option<Lasting>,
+    /// It is on its way off the field, or off it by the rules already: its card says so
+    /// until it is seen to leave.
+    retreating: bool,
+    eaten: [(Ill, Option<Lasting>); 3],
     paralyzed: bool,
+    petrified: bool,
     rallied: Option<Lasting>,
+    weakened: Option<Lasting>,
+    slowed: Option<Lasting>,
+    shattered: u32,
     warded: Option<Lasting>,
 }
 
 impl Lasts {
     fn of(fighter: &Fighter) -> Self {
         Self {
-            poisoned: fighter.poisoned,
-            paralyzed: fighter.paralyzed,
+            retreating: fighter.retreating.is_some() || fighter.fled,
+            eaten: fighter.eaten(),
+            paralyzed: fighter.paralyzed > 0,
+            petrified: fighter.petrified > 0,
             rallied: fighter.rallied,
+            weakened: fighter.weakened,
+            slowed: fighter.slowed,
+            shattered: fighter.shattered,
             warded: fighter.warded,
         }
     }
 }
 
-/// A row of the hero's supplies: what it does, the first such supply's index in the
-/// hero's supplies, and how many the hero has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SupplyRow {
-    effect: Effect,
-    first: usize,
-    count: usize,
+/// What is told as `ill` takes hold of a fighter, and its short name for a card's tag.
+fn told_ill(ill: Ill) -> [&'static str; 2] {
+    match ill {
+        Ill::Poison => ["Poisoned", "Poison"],
+        Ill::Frostbite => ["Frostbitten", "Frostbite"],
+        Ill::Blister => ["Scalded", "Burns"],
+        Ill::Paralysis => ["Paralyzed", "Paralysis"],
+        Ill::Petrify => ["Petrified", "Stone"],
+        Ill::Fear => ["Flees", RETREATING],
+        Ill::Weaken => ["Weakened", "Blows"],
+        Ill::Slow => ["Slowed", "Slow"],
+        Ill::Shatter => ["Armor broken", ARMOR_TAG],
+    }
+}
+
+/// The colour of a word or a tag about `ill`.
+fn ill_color(ill: Ill) -> [u8; 4] {
+    if ill.eats() {
+        POPUP_POISON
+    } else {
+        POPUP_PARALYSIS
+    }
 }
 
 /// The battle in progress.
@@ -320,23 +360,23 @@ struct Fight {
     /// Per fighter (the rules' order): its kind, body, portrait and, for a unit, its
     /// index in its leader's squad.
     kinds: Vec<&'static FigureKind>,
+    /// Per fighter: the name of its own, which only a leader may have.
+    names: Vec<Option<String>>,
     /// Per fighter: its level and experience as the battle began.
     ranks: Vec<Rank>,
     bodies: Vec<Body>,
-    portraits: Vec<Option<TextureSetId>>,
+    portraits: Vec<Option<Portrait>>,
+    /// Per fighter: its portrait cut round.
+    faces: Vec<Option<TextureSetId>>,
     units: Vec<Option<usize>>,
     /// Bodies made for the battle.
     troops: Vec<Figure>,
     /// The leaders' figure indices (player's, enemy's) in the world screen's list;
     /// `None` for a city's garrison, which nobody leads.
     leaders: [Option<usize>; 2],
-    /// The name over the cards of the garrison fought, if nobody leads the enemy.
-    garrison_name: &'static str,
     /// Where the leaders stood and faced on the map, to put them back.
     home: [(Vec2, f32); 2],
-    /// The map's camera, to give back.
-    map_camera: IsoCamera,
-    /// The map point between the squads.
+    /// The map point the leaders' places on the battlefield count from.
     middle: Vec2,
     phase: Phase,
     /// Health on the cards: catches up with the rules as each blow lands.
@@ -344,6 +384,10 @@ struct Fight {
     /// What lasts on each fighter, on the cards: catches up with the rules as a blow
     /// lands, an aid or a defence shows, or what befell fighters as their turns came.
     shown_lasts: Vec<Lasts>,
+    /// Who has been seen leaving the field.
+    away: Vec<bool>,
+    /// What befell fighters as their turns came and has not shown yet (see [`next_shown`]).
+    ticks: VecDeque<Tick>,
     /// The player's fighters act on their own.
     auto: bool,
     /// Per side (player's, enemy's): the buildings of its capital, which open the
@@ -356,14 +400,80 @@ struct Fight {
     spoils: Option<(Spoils, Vec<Growth>)>,
     /// The items the enemy's leader wears and carries, which a victory takes.
     trophies: Vec<&'static Item>,
-    /// The player's hero's supplies are listed over "Item".
-    supplies_open: bool,
-    /// The supply chosen from them (an index into the hero's supplies): the cards
-    /// outline whom it can be used on.
-    chosen: Option<usize>,
+    /// What the player's hero took into battle, in the sockets.
+    sockets: [Option<Effect>; items::SOCKETS],
+    /// The socket whose supply the pointer drags.
+    dragged: Option<usize>,
 }
 
 impl Fight {
+    /// What the fighter `index` is called: by its own name, or by its kind's.
+    fn called(&self, index: usize, language: Language) -> &str {
+        (self.names[index].as_deref()).unwrap_or_else(|| language.tr(self.kinds[index].name))
+    }
+
+    /// The player's hero, whose supplies the sockets hold: the one no unit's place is for.
+    fn hero(&self) -> Option<usize> {
+        (self.rules.fighters().iter().zip(&self.units))
+            .position(|(fighter, unit)| fighter.side == Side::Player && unit.is_none())
+    }
+
+    /// The supply in `socket`, unless it is used up: its index among the hero's, and what
+    /// it does.
+    fn supply(&self, socket: usize) -> Option<(usize, Effect)> {
+        let effect = (*self.sockets.get(socket)?)?;
+        let hero = self.rules.fighters().get(self.hero()?)?;
+        let supply = hero.supplies.iter().position(|&left| left == effect)?;
+        Some((supply, effect))
+    }
+
+    /// The supply that lies in `socket` for all to see: only the hero has any, so there is
+    /// none while its corner shows another fighter (`hovered` as for [`Self::faced`]).
+    fn shown_supply(&self, socket: usize, hovered: Option<usize>) -> Option<Effect> {
+        let shown = self.faced(Side::Player, hovered);
+        let (_, effect) = self.supply(socket)?;
+        (shown.is_some() && shown == self.hero()).then_some(effect)
+    }
+
+    /// Whether the player's hero may act now.
+    fn hero_chooses(&self) -> bool {
+        matches!(self.phase, Phase::Choose) && self.hero() == Some(self.rules.current())
+    }
+
+    /// Whom the player may give the supply in `socket` now.
+    fn takers(&self, socket: usize) -> Vec<usize> {
+        match self.supply(socket) {
+            Some((supply, _)) if self.hero_chooses() => {
+                self.rules.supplied(self.rules.current(), supply)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whom the supply dragged may be given on `side`; `None` if none is.
+    fn takers_on(&self, side: Side) -> Option<Vec<usize>> {
+        let mut takers = self.takers(self.dragged?);
+        takers.retain(|&index| self.rules.fighters()[index].side == side);
+        Some(takers)
+    }
+
+    /// What to do with the supply in `socket`, which does `effect`.
+    fn how_to_use(&self, socket: usize, effect: Effect) -> &'static str {
+        if !self.hero_chooses() {
+            return HERO_USES;
+        }
+        if self.takers(socket).is_empty() {
+            return NOT_NEEDED;
+        }
+        match effect {
+            Effect::Heal(_) => GIVE_WOUNDED,
+            Effect::Cleanse => GIVE_AFFLICTED,
+            Effect::Might(_) | Effect::Ward(_) => GIVE_OWN,
+            Effect::Storm(_) => GIVE_STORM,
+            Effect::Fire(_) | Effect::Bind => GIVE_ENEMY,
+        }
+    }
+
     /// The cards' tags catch up with the rules: those of `fighters`, or (`None`)
     /// everyone's. A blow, an aid or a turn's start shows only for whom it touched, as
     /// the rules may already have started the next turn (its poison shows as it pops).
@@ -379,18 +489,34 @@ impl Fight {
         }
     }
 
+    /// The cards of those `healed` show the health each got: not the rules', which poison
+    /// may already have lessened as the next turn came (that shows when the turn passes).
+    fn show_healed(&mut self, healed: &[(usize, u32)]) {
+        for &(index, healed) in healed {
+            let whole = self.rules.fighters()[index].max_health;
+            if let Some(shown) = self.shown_health.get_mut(index) {
+                *shown = shown.saturating_add(healed).min(whole);
+            }
+        }
+    }
+
     /// What the battle gave, as things stand, and what that makes of each fighter (a
     /// leader never changes kind). [`BattleView::finish`] applies the same.
     fn settle(&self) -> (Spoils, Vec<Growth>) {
-        let spoils = self.rules.spoils();
+        let mut spoils = self.rules.spoils();
         let growths = (0..self.kinds.len())
             .map(|index| {
-                let points = self.rules.experience_of(&spoils, index);
                 let mut rank = self.ranks[index];
+                let fighter = &self.rules.fighters()[index];
+                let points = spoils.experience_of(index);
+                let points = clash::learned(fighter, self.kinds[index], rank, points);
+                if let Some(taken) = spoils.experience.get_mut(index) {
+                    *taken = points;
+                }
                 let branches = if self.units[index].is_none() {
                     Branches::Hero
                 } else {
-                    self.branches(self.rules.fighters()[index].side)
+                    self.branches(fighter.side)
                 };
                 experience::gain(self.kinds[index], &mut rank, points, branches).1
             })
@@ -406,6 +532,17 @@ impl Fight {
             Side::Enemy => 1,
         };
         Branches::of(self.buildings[slot].as_ref())
+    }
+
+    /// `fighter` turns to where it should look as it stands: ahead, as its squad does, or
+    /// back the way it came, once it retreats.
+    fn look_ahead(&mut self, figures: &mut [Figure], fighter: usize) {
+        let one = &self.rules.fighters()[fighter];
+        // (Its turn may have come in the rules already, and not shown yet.)
+        let facing = stance(one.side, one.retreating.is_some() || one.fled);
+        if let Some(body) = self.body_mut(figures, fighter) {
+            body.turn_to(facing);
+        }
     }
 
     fn body<'a>(&'a self, figures: &'a [Figure], fighter: usize) -> Option<&'a Figure> {
@@ -428,6 +565,20 @@ impl Fight {
         }
     }
 
+    /// Whether the card of `fighter` shows it on the field.
+    fn stands(&self, fighter: usize) -> bool {
+        self.shown_health
+            .get(fighter)
+            .is_some_and(|&health| health > 0)
+            && !self.away.get(fighter).is_some_and(|&away| away)
+    }
+
+    /// Where the feet of `body` stand on the battlefield.
+    fn feet(&self, body: &Figure) -> Vec3 {
+        let at = body.position() - self.middle;
+        Vec3::new(at.x, 0.0, at.y)
+    }
+
     /// The fighter whose move it shows: the striker's while a blow is on its way.
     fn active(&self) -> Option<usize> {
         match &self.phase {
@@ -438,65 +589,45 @@ impl Fight {
         }
     }
 
-    /// Whom the player may click to strike now (with a scroll, if one is chosen).
-    fn targets(&self) -> Vec<usize> {
-        match (&self.phase, self.chosen_supply()) {
-            (Phase::Choose, Some((supply, effect))) if effect.on_foes() => {
-                self.rules.supplied(self.rules.current(), supply)
-            }
-            (Phase::Choose, Some(_)) => Vec::new(),
-            (Phase::Choose, None) => self.rules.targets(self.rules.current()),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Whom the player may click to help now (with a potion, if one is chosen).
-    fn aided(&self) -> Vec<usize> {
-        match (&self.phase, self.chosen_supply()) {
-            (Phase::Choose, Some((supply, effect))) if !effect.on_foes() => {
-                self.rules.supplied(self.rules.current(), supply)
-            }
-            (Phase::Choose, Some(_)) => Vec::new(),
-            (Phase::Choose, None) => self.rules.aided(self.rules.current()),
-            _ => Vec::new(),
-        }
-    }
-
-    /// The supply chosen, and what it does.
-    fn chosen_supply(&self) -> Option<(usize, Effect)> {
-        let supply = self.chosen?;
-        let fighter = self.rules.fighters().get(self.rules.current())?;
-        Some((supply, *fighter.supplies.get(supply)?))
-    }
-
-    /// The supplies the player may use now (on the player's turn, the hero's: no one
-    /// else carries any), a row per kind in the order they were first carried.
-    fn supply_rows(&self) -> Vec<SupplyRow> {
-        let Some(fighter) = self.rules.fighters().get(self.rules.current()) else {
-            return Vec::new();
+    /// The fighter of `side` that its corner's frame shows: the one acting, the one
+    /// pointed at (`hovered`) or being struck, else its leader while it stands, or whoever
+    /// does.
+    fn faced(&self, side: Side, hovered: Option<usize>) -> Option<usize> {
+        let crowd: Vec<Shown> = (self.rules.fighters().iter().zip(&self.units).enumerate())
+            .map(|(index, (fighter, unit))| Shown {
+                side: fighter.side,
+                leads: unit.is_none(),
+                stands: self.stands(index),
+            })
+            .collect();
+        let struck = match &self.phase {
+            Phase::Strike { strike, .. } => (strike.hits.iter().map(|hit| hit.target))
+                .find(|&target| crowd.get(target).is_some_and(|one| one.side == side)),
+            _ => None,
         };
-        if !matches!(self.phase, Phase::Choose) || fighter.side != Side::Player {
-            return Vec::new();
-        }
-        let mut rows: Vec<SupplyRow> = Vec::new();
-        for (index, &effect) in fighter.supplies.iter().enumerate() {
-            match rows.iter_mut().find(|row| row.effect == effect) {
-                Some(row) => row.count += 1,
-                None => rows.push(SupplyRow {
-                    effect,
-                    first: index,
-                    count: 1,
-                }),
-            }
-        }
-        rows.truncate(SUPPLY_ROWS);
-        rows
+        pick_faced(&crowd, side, [self.active(), hovered, struck])
     }
 
-    /// Lists the supplies no more, nor keeps one chosen.
-    fn close_supplies(&mut self) {
-        self.supplies_open = false;
-        self.chosen = None;
+    /// Whom the player may click to strike now, or drop the scroll dragged on.
+    fn targets(&self) -> Vec<usize> {
+        if let Some(takers) = self.takers_on(Side::Enemy) {
+            return takers;
+        }
+        match self.phase {
+            Phase::Choose => self.rules.targets(self.rules.current()),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whom the player may click to help now, or drop the potion dragged on.
+    fn aided(&self) -> Vec<usize> {
+        if let Some(takers) = self.takers_on(Side::Player) {
+            return takers;
+        }
+        match self.phase {
+            Phase::Choose => self.rules.aided(self.rules.current()),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -514,22 +645,39 @@ struct Popup {
 pub struct BattleView {
     fight: Option<Fight>,
     language: Language,
-    round_label: LabelId,
+    /// The battlefield's picture, that of its grid's lines, and the seconds its mist and
+    /// embers have moved.
+    field: TextureSetId,
+    line: TextureSetId,
+    time: f32,
+    art: BattleArt,
+    /// What the fallen leave.
+    bones: Bones,
+    /// The window that tells of a fighter, and whom it tells of while it is open.
+    window: FighterWindow,
+    told_of: Option<usize>,
     status_label: LabelId,
     hint_label: LabelId,
     title_label: LabelId,
     summary_labels: [LabelId; SUMMARY_LINES],
-    /// The leaders' names over their squads' cards.
-    name_labels: [LabelId; 2],
+    /// How far the panel that tells of the battle's end has opened.
+    outcome: Opening,
+    /// The name of the order pointed at.
+    order_label: LabelId,
     health_labels: [LabelId; MAX_FIGHTERS],
+    /// The name and the health on each corner's frame.
+    faced_labels: [[LabelId; 2]; 2],
     /// What lasts on each fighter (poison, paralysis, a war cry).
     tag_labels: [LabelId; MAX_FIGHTERS],
-    /// The supplies' rows: each one's name (with how many) and what it does.
-    supply_labels: [[LabelId; 2]; SUPPLY_ROWS],
-    /// Texts the labels show now (set again only when they change): round, status,
-    /// hint, title, the names, the healths, the tags, the summary, then the supplies.
+    /// What is told of the supply pointed at.
+    supply_labels: [LabelId; SUPPLY_LINES.len()],
+    /// Texts the labels show now (set again only when they change): the round and whose
+    /// turn it is, the hint, the title, the healths, the tags, the summary, the corners' frames,
+    /// the order pointed at, then the supply.
     shown_texts: Vec<String>,
-    buttons: [StoneButton; 8],
+    /// The orders, by their ids, and the way back.
+    orders: [RoundButton; TO_MAP],
+    to_map: StoneButton,
     /// Labels for popups, used in turn, and texts to give them at the next draw.
     popup_labels: [LabelId; MAX_FIGHTERS],
     next_popup: usize,
@@ -542,52 +690,54 @@ pub struct BattleView {
 }
 
 impl BattleView {
-    pub fn new(renderer: &mut UiRenderer, language: Language) -> Self {
+    /// `field` is the battlefield's picture ([`arena::PICTURE`]), `line` that of a stroke
+    /// ([`super::marks::Marks`]), `art` the window's frame, `bones` what the fallen leave.
+    pub fn new(
+        renderer: &mut UiRenderer,
+        language: Language,
+        [field, line]: [TextureSetId; 2],
+        art: BattleArt,
+        bones: Bones,
+    ) -> Self {
         let centered = TextStyle::CENTERED;
         let bold = TextStyle {
             bold: true,
             align: TextAlign::Center,
         };
-        let mut buttons = BUTTON_TEXTS.map(|text| StoneButton::new(renderer, text, true));
-        for button in &mut buttons[..TO_MAP] {
-            button.size = ORDER_SIZE;
-            button.text_size = ORDER_TEXT_SIZE;
-        }
+        let left = |bold| TextStyle {
+            bold,
+            align: TextAlign::Left,
+        };
+        let window = FighterWindow::new(renderer, language);
+        let mut label = |style| gothic::label(renderer, "", style);
         let view = Self {
             fight: None,
             language,
-            round_label: renderer.create_label("", bold),
-            status_label: renderer.create_label("", centered),
-            hint_label: renderer.create_label("", centered),
-            title_label: renderer.create_label("", bold),
-            summary_labels: [(); SUMMARY_LINES].map(|_| renderer.create_label("", centered)),
-            name_labels: [(); 2].map(|_| renderer.create_label("", bold)),
-            health_labels: [(); MAX_FIGHTERS].map(|_| renderer.create_label("", centered)),
-            tag_labels: [(); MAX_FIGHTERS].map(|_| renderer.create_label("", centered)),
-            supply_labels: [(); SUPPLY_ROWS].map(|_| {
-                [
-                    renderer.create_label(
-                        "",
-                        TextStyle {
-                            bold: true,
-                            align: TextAlign::Left,
-                        },
-                    ),
-                    renderer.create_label(
-                        "",
-                        TextStyle {
-                            bold: false,
-                            align: TextAlign::Left,
-                        },
-                    ),
-                ]
-            }),
+            field,
+            line,
+            time: 0.0,
+            art,
+            bones,
+            window,
+            told_of: None,
+            status_label: label(bold),
+            hint_label: label(centered),
+            title_label: label(bold),
+            summary_labels: [(); SUMMARY_LINES].map(|_| label(centered)),
+            outcome: Opening::done(),
+            order_label: label(bold),
+            health_labels: [(); MAX_FIGHTERS].map(|_| label(bold)),
+            faced_labels: [(); 2].map(|_| [label(left(true)), label(left(false))]),
+            tag_labels: [(); MAX_FIGHTERS].map(|_| label(centered)),
+            supply_labels: [true, false, false].map(|bold| label(left(bold))),
             shown_texts: vec![
                 String::new();
-                6 + 2 * MAX_FIGHTERS + SUMMARY_LINES + 2 * SUPPLY_ROWS
+                8 + 2 * MAX_FIGHTERS + SUMMARY_LINES + SUPPLY_LINES.len()
             ],
-            buttons,
-            popup_labels: [(); MAX_FIGHTERS].map(|_| renderer.create_label("", bold)),
+            popup_labels: [(); MAX_FIGHTERS].map(|_| label(bold)),
+            // (Their pictures stand in `assets/ui/gothic/orders.webp` in the ids' order.)
+            orders: std::array::from_fn(RoundButton::new),
+            to_map: StoneButton::new(renderer, BUTTON_TEXTS[TO_MAP], true),
             next_popup: 0,
             popups: Vec::new(),
             pending_popup_texts: Vec::new(),
@@ -595,46 +745,23 @@ impl BattleView {
             scale: 1.0,
             viewport: [0.0; 2],
         };
-        for button in &view.buttons {
-            button.relabel(renderer, language);
-        }
+        view.to_map.relabel(renderer, language);
         view
+    }
+
+    /// Frees what it has on the GPU.
+    pub fn release(&self, scene: &mut SceneRenderer) {
+        self.bones.release(scene);
     }
 
     pub fn is_fighting(&self) -> bool {
         self.fight.is_some()
     }
 
-    /// Whether the map's figure at `index` leads one of the squads fighting.
-    pub fn is_leader(&self, index: usize) -> bool {
-        self.fight
-            .as_ref()
-            .is_some_and(|fight| fight.leaders.contains(&Some(index)))
-    }
-
-    /// Where the ring goes: under the fighter whose move it is (if it has a body), and
-    /// whether it is the player's; `None` once the battle is over.
-    pub fn active_ring(&self, figures: &[Figure]) -> Option<(Vec2, bool)> {
-        let fight = self.fight.as_ref()?;
-        let active = fight.active()?;
-        let body = fight.body(figures, active)?;
-        let side = fight.rules.fighters().get(active)?.side;
-        Some((body.position(), side == Side::Player))
-    }
-
-    /// The bodies made for the battle, to animate and draw with the map's figures.
-    pub fn troops_mut(&mut self) -> &mut [Figure] {
-        match &mut self.fight {
-            Some(fight) => &mut fight.troops,
-            None => &mut [],
-        }
-    }
-
     /// Starts the battle of figure `player`'s squad (an index into `figures`) against
     /// `foe`: the leaders step into place, the units they lead (and a garrison's) get
-    /// bodies from `models` (those whose kinds have one), and `camera` closes in on
-    /// them (the map's view is kept to give back). `portraits` holds the kinds'
-    /// pictures; `buildings` are the capital's of each side (`player`'s, the foe's; see
+    /// bodies from `models` (those whose kinds have one). `portraits` holds the kinds'
+    /// pictures and `faces` those cut round; `buildings` are the capital's of each side (`player`'s, the foe's; see
     /// [`Branches::of`]), and `carry` says whether a person plays each side (see
     /// [`Figure::take_trophies`]).
     #[allow(clippy::too_many_arguments)]
@@ -646,9 +773,8 @@ impl BattleView {
         buildings: [Option<&Buildings>; 2],
         carry: [bool; 2],
         models: &[Rc<FigureModel>],
-        portraits: &[(&'static FigureKind, TextureSetId)],
-        camera: &mut IsoCamera,
-        relief: &Relief,
+        portraits: &[(&'static FigureKind, Portrait)],
+        faces: &[(&'static FigureKind, TextureSetId)],
         kit: &UiKit,
     ) {
         let enemy = match foe {
@@ -664,7 +790,7 @@ impl BattleView {
             Foe::Figure(enemy) => home_of(enemy),
             Foe::Garrison { tile, .. } => {
                 let at = figure::tile_center(tile);
-                let facing = facing_towards(at, figures[player].position()).unwrap_or(START_YAW);
+                let facing = facing_towards(at, figures[player].position()).unwrap_or(0.0);
                 (at, facing)
             }
         };
@@ -673,7 +799,9 @@ impl BattleView {
         let mut fighters = Vec::new();
         let mut kinds = Vec::new();
         let mut ranks = Vec::new();
+        let mut retreating = Vec::new();
         let mut bodies = Vec::new();
+        let mut names = Vec::new();
         let mut units = Vec::new();
         let mut troops = Vec::new();
         for (side, leader) in [(Side::Player, Some(player)), (Side::Enemy, enemy)] {
@@ -705,6 +833,7 @@ impl BattleView {
                 ),
                 (None, Foe::Figure(_)) => continue,
             };
+            retreating.push((side, party.retreating()));
             for (fighter, unit) in clash::line_up(party, side) {
                 if fighters.len() >= MAX_FIGHTERS {
                     break;
@@ -732,6 +861,9 @@ impl BattleView {
                     }
                     (None, None) => continue,
                 };
+                let own = leader.filter(|_| unit.is_none());
+                let own = own.and_then(|leader| figures[leader].own_name());
+                names.push(own.map(str::to_owned));
                 fighters.push(fighter);
                 units.push(unit);
                 kinds.push(kind);
@@ -743,41 +875,37 @@ impl BattleView {
             .duration_since(UNIX_EPOCH)
             .map_or(1, |time| time.as_nanos() as u64);
         let mut rules = Battle::new(fighters, seed);
+        for (side, retreating) in retreating {
+            rules.set_retreating(side, retreating);
+        }
         rules.set_boons(Side::Player, skills::boons(&figures[player].skills));
         let enemy_boons = enemy.map_or_else(Boons::default, |enemy| {
             skills::boons(&figures[enemy].skills)
         });
         rules.set_boons(Side::Enemy, enemy_boons);
-        let portraits = kinds
-            .iter()
-            .map(|kind| {
-                portraits
-                    .iter()
-                    .find(|(known, _)| std::ptr::eq(*known, *kind))
-                    .map(|(_, texture)| *texture)
-            })
-            .collect();
+        let portraits = (kinds.iter().map(|kind| picture_of(portraits, kind))).collect();
+        let faces = (kinds.iter().map(|kind| picture_of(faces, kind))).collect();
         let shown_health = rules.fighters().iter().map(|f| f.health).collect();
+        let away = vec![false; rules.fighters().len()];
         let shown_lasts = rules.fighters().iter().map(Lasts::of).collect();
         let mut fight = Fight {
             rules,
             kinds,
+            names,
             ranks,
             bodies,
             portraits,
+            faces,
             units,
             troops,
             leaders: [Some(player), enemy],
-            garrison_name: match foe {
-                Foe::Garrison { name, .. } => name,
-                Foe::Figure(_) => GARRISON,
-            },
             home,
-            map_camera: *camera,
             middle,
             phase: Phase::Choose,
             shown_health,
             shown_lasts,
+            away,
+            ticks: VecDeque::new(),
             auto: false,
             buildings: buildings.map(|buildings| buildings.cloned()),
             carry,
@@ -787,23 +915,27 @@ impl BattleView {
                 let worn = gear.worn().iter().flatten();
                 worn.chain(gear.bag()).copied().collect()
             }),
-            supplies_open: false,
-            chosen: None,
+            sockets: {
+                let supplies = figures[player].gear.supplies();
+                std::array::from_fn(|socket| supplies.get(socket).copied())
+            },
+            dragged: None,
         };
         // Everyone steps into the formation, facing the other squad.
         for index in 0..fight.rules.fighters().len() {
             let fighter = &fight.rules.fighters()[index];
             let (side, cell, large) = (fighter.side, fighter.cell, fighter.large);
-            let spot = formation_spot(middle, side, cell, large);
-            let facing = facing_towards(spot, spot + towards_enemy(side)).unwrap_or(START_YAW);
+            let spot = middle + arena::spot(side, cell, large);
+            let facing = stance(side, false);
             if let Some(body) = fight.body_mut(figures, index) {
                 body.place(spot, facing);
             }
         }
         self.popups.clear();
-        for button in &mut self.buttons {
-            button.reset_animation();
+        for order in &mut self.orders {
+            order.reset_animation();
         }
+        self.to_map.reset_animation();
         tracing::info!(
             player,
             enemy,
@@ -813,51 +945,177 @@ impl BattleView {
             "battle started"
         );
         self.fight = Some(fight);
-        self.frame_camera(camera, relief);
         self.layout(self.scale, self.viewport, kit);
         self.next_turn(figures);
     }
 
-    /// Points `camera` at the battle (after a resize too).
-    pub fn frame_camera(&self, camera: &mut IsoCamera, relief: &Relief) {
+    /// The battlefield under the interface: its picture, the grid and the shadows on it
+    /// (background layer), the fighters (in `scene`, which `texture` shows
+    /// through `material`), and the embers over them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_field(
+        &mut self,
+        frame: &mut UiFrame,
+        scene: &mut SceneFrame,
+        kit: &UiKit,
+        figures: &mut [Figure],
+        texture: TextureSetId,
+        material: SpriteMaterial,
+    ) {
+        let camera = self.camera();
+        let art = &kit.gothic;
+        let picture = camera.picture();
+        let sprites = &mut frame.background;
+        widgets::push_image(sprites, self.field, picture, widgets::FULL_UV, material);
+        arena::push_mist(sprites, art, picture, self.time);
+        arena::push_fires(sprites, art, picture, self.time);
+        scene.light = arena::field_light();
         let Some(fight) = &self.fight else {
             return;
         };
-        let middle = Vec3::new(
-            fight.middle.x,
-            relief.height(fight.middle.x, fight.middle.y),
-            fight.middle.y,
-        );
-        *camera = battle_camera(*camera, middle, self.scale);
+        let lights = self.lights(fight);
+        // The grid, whose cells light up as their fighters' cards do: those last, over
+        // their neighbours' lines.
+        let mut cells: Vec<(Vec2, Option<[u8; 4]>)> = [Side::Player, Side::Enemy]
+            .into_iter()
+            .flat_map(|side| Cell::all().map(|cell| (side, cell)))
+            .map(|(side, cell)| {
+                let holder = (fight.rules.fighters().iter()).position(|fighter| {
+                    fighter.side == side
+                        && fighter.cell.lane == cell.lane
+                        && (fighter.large || fighter.cell == cell)
+                        && fighter.is_standing()
+                });
+                let light = holder.and_then(|index| lights[index]);
+                (arena::spot(side, cell, false), light)
+            })
+            .collect();
+        cells.sort_by_key(|(_, light)| light.is_some());
+        for (spot, light) in cells {
+            arena::push_cell(
+                sprites,
+                [kit.white, self.line],
+                &camera,
+                spot,
+                light,
+                self.scale,
+            );
+        }
+        let standing: Vec<(usize, Vec3)> = (0..fight.bodies.len())
+            .filter_map(|index| {
+                let body = fight.body(figures, index)?;
+                if fight.away[index] {
+                    return None;
+                }
+                let feet = fight.feet(body);
+                // Of one that crumbled away its bones are left.
+                let (time, _) = body.dying().unwrap_or_default();
+                let shown = death::bones(time);
+                let size = if body.kind().large { LARGE_BONES } else { 1.0 };
+                self.bones
+                    .push(scene, &camera, feet, size, index as u32, shown);
+                arena::push_shadow(sprites, art, &camera, feet, 0.4 * size, 0.85 * shown);
+                let width = body.kind().height_tiles * arena::SIZE * SHADOW_SHARE;
+                let cast = 1.0 - death::gone(time);
+                arena::push_shadow(sprites, art, &camera, feet, width, cast);
+                if let Some((time, _)) = body.dying() {
+                    dying_at(index, body, feet).push_light(sprites, art, &camera, time);
+                }
+                Some((index, feet))
+            })
+            .collect();
+        if let Some(fight) = self.fight.as_mut() {
+            for &(index, feet) in &standing {
+                if let Some(body) = fight.body_mut(figures, index) {
+                    let facing = body.facing();
+                    body.draw_on_stage(&camera, feet, facing, arena::SIZE, scene);
+                }
+            }
+        }
+        let window = Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]);
+        widgets::push_image(sprites, texture, window, widgets::FULL_UV, material);
+        // What leaves those that die.
+        if let Some(fight) = &self.fight {
+            for (index, feet) in standing {
+                // (Nothing leaves one that is raised.)
+                if let Some(body) = fight.body(figures, index)
+                    && let Some((time, false)) = body.dying()
+                {
+                    dying_at(index, body, feet).push(sprites, art, &camera, time);
+                }
+            }
+        }
+        arena::push_embers(sprites, art, window, self.scale, EMBERS, self.time);
+    }
+
+    /// The panel that tells how the battle ended (px).
+    fn outcome_rect(&self) -> Rect {
+        let Layout { width, height } = self.places();
+        let [wide, above] = SUMMARY_PANEL;
+        widgets::scaled(
+            self.scale,
+            (width - wide) / 2.0,
+            height * 0.5 - above,
+            wide,
+            above + BELOW_SUMMARY + STONE_BUTTON_SIZE[1] + 46.0,
+        )
+    }
+
+    /// The camera the battlefield is seen by.
+    fn camera(&self) -> StageCamera {
+        StageCamera::covering(arena::FIELD, Vec2::from(self.viewport))
+    }
+
+    /// How each fighter's card and the ground under it are lit: whoever acts, and whom
+    /// the player may strike or help now (brighter under the pointer).
+    fn lights(&self, fight: &Fight) -> Vec<Option<[u8; 4]>> {
+        let hovered = self.hovered.and_then(|id| id.checked_sub(CARD_BASE));
+        let (active, targets, aided) = (fight.active(), fight.targets(), fight.aided());
+        (0..fight.kinds.len())
+            .map(|index| {
+                let hovered = hovered == Some(index);
+                if aided.contains(&index) {
+                    // Before the active one's own: a crier may rally itself.
+                    Some(if hovered { LIGHT_AID_HOVER } else { LIGHT_AID })
+                } else if active == Some(index) {
+                    Some(LIGHT_ACTIVE)
+                } else if targets.contains(&index) {
+                    Some(if hovered {
+                        LIGHT_TARGET_HOVER
+                    } else {
+                        LIGHT_TARGET
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Ends the battle: the leaders go back where they stood on the map, they and their
     /// units with the health they have left (the units that fell leave their squads; a
     /// leader that fell while its squad held gets back up with 1 health) and the
     /// experience they gained (growing heals them whole; a leader's level widens its
-    /// leadership), and `camera` gets the map's view back. `garrison` is the city's the
+    /// leadership). `garrison` is the city's the
     /// battle was against, if it was: its units come out the same way. Returns the
-    /// figure whose whole squad fell, if one did, for the caller to take off the map,
-    /// whether the garrison fell, and the gold the player took; `None` if no battle was
-    /// on.
+    /// figure whose whole squad fell, if one did, for the caller to take off the map, or
+    /// the one that lost and got away, whether the garrison fell, and the gold the player
+    /// took; `None` if no battle was on.
     pub fn finish(
         &mut self,
         figures: &mut [Figure],
-        camera: &mut IsoCamera,
         garrison: Option<&mut Garrison>,
     ) -> Option<BattleEnd> {
         let mut garrison = garrison;
         let fight = self.fight.take()?;
-        let viewport = camera.viewport();
-        *camera = fight.map_camera;
-        camera.set_viewport(viewport);
         let spoils = fight.rules.spoils();
         let mut end = BattleEnd {
             fallen: None,
+            beaten: None,
             garrison_fell: false,
             gold: spoils.gold,
         };
-        let points = |at: usize| fight.rules.experience_of(&spoils, at);
+        let points = |at: usize| spoils.experience_of(at);
         for (slot, side) in [Side::Player, Side::Enemy].into_iter().enumerate() {
             // This side's fighters: their index in the rules, and in the squad for units.
             let ours = clash::fought(&fight.rules, &fight.units, side);
@@ -876,15 +1134,23 @@ impl BattleView {
             };
             tracing::info!(
                 ?side,
-                experience = spoils.experience_for(side),
                 level = figure.rank.level,
                 units_grew = grew,
                 "experience shared"
             );
             let (position, facing) = fight.home[slot];
-            figure.rise();
+            figure.stand_whole();
             figure.place(position, facing);
         }
+        // A side that lost with someone left got away.
+        let lost = fight.rules.outcome().map(|outcome| match outcome {
+            Outcome::Victory => 1,
+            Outcome::Defeat | Outcome::Retreat => 0,
+        });
+        end.beaten = lost
+            .and_then(|slot: usize| Some((fight.leaders[slot]?, fight.home[1 - slot].0)))
+            .filter(|&(leader, _)| end.fallen != Some(leader))
+            .map(|(leader, foe)| (leader, (foe.x.max(0.0) as usize, foe.y.max(0.0) as usize)));
         // The items of the leader whose whole squad fell go to the winner's (a garrison
         // that wins takes none: they are lost).
         if let Some(fallen) = end.fallen {
@@ -899,6 +1165,7 @@ impl BattleView {
             }
         }
         self.popups.clear();
+        self.told_of = None;
         tracing::info!(
             outcome = ?fight.rules.outcome(),
             rounds = fight.rules.round(),
@@ -908,49 +1175,68 @@ impl BattleView {
         Some(end)
     }
 
+    /// Where the window's parts lie (reference px).
+    fn places(&self) -> Layout {
+        let [width, height] = self.viewport.map(|side| side / self.scale.max(1e-3));
+        Layout { width, height }
+    }
+
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2], kit: &UiKit) {
         self.scale = scale;
         self.viewport = viewport;
-        let width = viewport[0] / scale.max(1e-3);
-        let height = viewport[1] / scale.max(1e-3);
-        for (index, button) in self.buttons[..TO_MAP].iter_mut().enumerate() {
-            let x = order_left(index);
-            let y = height - ORDER_MARGIN - ORDER_SIZE[1];
-            button.place(
-                widgets::scaled(scale, x, y, ORDER_SIZE[0], ORDER_SIZE[1]),
-                &kit.button,
-            );
+        let layout = self.places();
+        let Layout { width, height } = layout;
+        for (index, order) in self.orders.iter_mut().enumerate() {
+            let Rect { x, y, w, h } = layout.medal(seat_of(index));
+            order.place(widgets::scaled(scale, x, y, w, h));
         }
         let [w, h] = STONE_BUTTON_SIZE;
-        self.buttons[TO_MAP].place(
+        self.to_map.place(
             widgets::scaled(scale, (width - w) / 2.0, height * 0.5 + BELOW_SUMMARY, w, h),
             &kit.button,
         );
     }
 
-    /// The buttons shown, and the cards of the fighters the player may strike or help:
-    /// the orders while the battle goes on, the way back once it is over.
+    /// The fighter the pointer is on, of those it may choose.
+    fn hovered_fighter(&self) -> Option<usize> {
+        (self.hovered?.checked_sub(CARD_BASE)).filter(|&index| index < MAX_FIGHTERS)
+    }
+
+    /// The buttons shown, and the fighters the player may strike or help, on their cards
+    /// and on the field (a fighter itself, or the ground of its cell): the orders while
+    /// the battle goes on, the way back once it is over. While a supply is dragged, only
+    /// those it may be dropped on.
     pub fn hit_test(&self, x: f32, y: f32, kit: &UiKit) -> Hit {
         let Some(fight) = &self.fight else {
             return Hit::Nothing;
         };
+        // Any click closes the window.
+        if self.told_of.is_some() {
+            return Hit::Interactive(WINDOW);
+        }
         let mut targets: Vec<HitTarget> = Vec::new();
         if matches!(fight.phase, Phase::Over) {
-            targets.push(self.buttons[TO_MAP].hit_target(BUTTON_BASE + TO_MAP, &kit.button));
+            targets.push(HitTarget {
+                id: BUTTON_BASE + TO_MAP,
+                shape: HitShape::Rectangle(self.outcome_rect()),
+                interactive: false,
+            });
+            targets.push(self.to_map.hit_target(BUTTON_BASE + TO_MAP, &kit.button));
         } else {
-            for index in self.shown_orders(fight) {
-                let mut target = self.buttons[index].hit_target(BUTTON_BASE + index, &kit.button);
-                target.interactive &= self.order_enabled(fight, index);
-                targets.push(target);
-            }
-            if fight.supplies_open {
-                for (row, supply) in fight.supply_rows().into_iter().enumerate() {
-                    let reached = fight.rules.supplied(fight.rules.current(), supply.first);
-                    targets.push(HitTarget {
-                        id: SUPPLY_BASE + row,
-                        shape: HitShape::Rectangle(self.supply_rect(row)),
-                        interactive: !reached.is_empty(),
-                    });
+            if fight.dragged.is_none() {
+                for index in self.shown_orders(fight) {
+                    let mut target = self.orders[index].hit_target(BUTTON_BASE + index);
+                    target.interactive &= self.order_enabled(fight, index);
+                    targets.push(target);
+                }
+                // (One that cannot be used now still tells what it is.)
+                for socket in 0..SOCKETS.len() {
+                    let shown = fight.shown_supply(socket, self.hovered_fighter());
+                    targets.extend(shown.map(|_| HitTarget {
+                        id: SOCKET_BASE + socket,
+                        shape: HitShape::Ellipse(self.socket_rect(socket)),
+                        interactive: true,
+                    }));
                 }
             }
             for target in fight.targets().into_iter().chain(fight.aided()) {
@@ -966,12 +1252,116 @@ impl BattleView {
                 });
             }
         }
-        topmost_hit(targets, x, y)
+        match topmost_hit(targets, x, y) {
+            // (Once it is over nobody is offered.)
+            Hit::Nothing => {
+                let at = Vec2::new(x, y);
+                let offered = fight.targets().into_iter().chain(fight.aided());
+                (self.pointed_on_field(fight, offered, at))
+                    .map_or(Hit::Nothing, |index| Hit::Interactive(CARD_BASE + index))
+            }
+            hit => hit,
+        }
+    }
+
+    /// The fighter whose card, face or figure (or the cell it stands or lies in) is at the
+    /// screen position `at`, whatever may be done with it now.
+    fn whom_at(&self, at: Vec2) -> Option<usize> {
+        let fight = self.fight.as_ref()?;
+        if matches!(fight.phase, Phase::Over) && self.outcome_rect().contains(at.x, at.y) {
+            return None;
+        }
+        let layout = self.places();
+        let faces = [Side::Player, Side::Enemy].map(|side| {
+            let Rect { x, y, w, h } = layout.face(side);
+            let face = widgets::scaled(self.scale, x, y, w, h);
+            let shown = fight.faced(side, self.hovered_fighter());
+            shown.filter(|_| HitShape::Ellipse(face).contains(at.x, at.y))
+        });
+        (faces.into_iter().flatten().next()).or_else(|| self.fighter_at(fight, at))
+    }
+
+    /// The fighter whose card, or who itself on the field, is at the screen position `at`.
+    fn fighter_at(&self, fight: &Fight, at: Vec2) -> Option<usize> {
+        let fighters = fight.rules.fighters();
+        let there = (0..fighters.len()).filter(|&index| !fight.away[index]);
+        let mut cards = there.clone().filter(|&index| {
+            let fighter = &fighters[index];
+            let card = self.card_rect(fighter.side, fighter.cell, fighter.large);
+            card.contains(at.x, at.y)
+        });
+        (cards.next()).or_else(|| self.pointed_on_field(fight, there, at))
+    }
+
+    /// The mouse pointer's look, the pointer being at the screen position `at`: what the
+    /// fighter whose turn it is would do to whoever is there.
+    pub fn pointer(&self, at: Option<Vec2>) -> Pointer {
+        let Some((fight, at)) = self.fight.as_ref().zip(at) else {
+            return Pointer::Arrow;
+        };
+        if self.told_of.is_some() || !matches!(fight.phase, Phase::Choose) {
+            return Pointer::Arrow;
+        }
+        let offered = self.hovered_fighter();
+        if fight.dragged.is_some() {
+            return offered.map_or(Pointer::Arrow, |_| Pointer::Select);
+        }
+        // (An order or a supply under the pointer.)
+        if self.hovered.is_some() && offered.is_none() {
+            return Pointer::Arrow;
+        }
+        let fighters = fight.rules.fighters();
+        let acting = &fighters[fight.rules.current()];
+        let whom = offered.or_else(|| self.fighter_at(fight, at));
+        whom.map_or(Pointer::Arrow, |index| {
+            let own = fighters[index].side == acting.side;
+            pointer_over(own && acting.aid.is_some(), offered.is_some())
+        })
+    }
+
+    /// The right button went down at the screen position `at`: the window tells of the
+    /// fighter there, or closes (on the one it tells of, or on nobody). Whether anything
+    /// changed.
+    pub fn look_at(&mut self, at: Vec2) -> bool {
+        if self.is_dragging() {
+            return false;
+        }
+        let whom = self.whom_at(at).filter(|_| self.fight.is_some());
+        let before = self.told_of;
+        self.told_of = whom.filter(|&index| before != Some(index));
+        self.told_of != before
+    }
+
+    /// Closes the window that tells of a fighter. Whether it was open.
+    pub fn close_window(&mut self) -> bool {
+        self.told_of.take().is_some()
+    }
+
+    /// Who of `crowd` is pointed at on the field, at the screen position `at`.
+    fn pointed_on_field(
+        &self,
+        fight: &Fight,
+        crowd: impl Iterator<Item = usize>,
+        at: Vec2,
+    ) -> Option<usize> {
+        let fighters = fight.rules.fighters();
+        let crowd: Vec<Standing> = crowd
+            .map(|index| {
+                let fighter = &fighters[index];
+                Standing {
+                    index,
+                    spot: arena::spot(fighter.side, fighter.cell, fighter.large),
+                    tall: fight.kinds[index].height_tiles * arena::SIZE,
+                    large: fighter.large,
+                }
+            })
+            .collect();
+        arena::pointed(&self.camera(), &crowd, at)
     }
 
     /// The order buttons on screen: "Auto-battle" or "Manual", whichever applies.
-    fn shown_orders(&self, fight: &Fight) -> [usize; 6] {
-        ORDER_PLACES.map(|index| match index {
+    fn shown_orders(&self, fight: &Fight) -> [usize; ORDER_SEATS.len()] {
+        ORDER_SEATS.map(|index| match index {
             AUTO if fight.auto => MANUAL,
             index => index,
         })
@@ -981,11 +1371,10 @@ impl BattleView {
     fn order_enabled(&self, fight: &Fight, index: usize) -> bool {
         let choosing = matches!(fight.phase, Phase::Choose);
         match index {
-            ATTACK => choosing && !fight.rules.targets(fight.rules.current()).is_empty(),
-            ITEM => !fight.supply_rows().is_empty(),
-            DEFEND | RETREAT => choosing,
+            DEFEND => choosing,
+            RETREAT => choosing && fight.rules.can_retreat(),
             WAIT => choosing && fight.rules.can_wait(),
-            AUTO | MANUAL => true,
+            AUTO | MANUAL => !matches!(fight.phase, Phase::Over),
             _ => false,
         }
     }
@@ -993,22 +1382,11 @@ impl BattleView {
     /// A button or card was clicked (`id` from [`Self::hit_test`]).
     pub fn click(&mut self, id: usize, figures: &mut [Figure]) -> Option<BattleEvent> {
         let fight = self.fight.as_mut()?;
-        if let Some(row) = id.checked_sub(SUPPLY_BASE) {
-            // A click on the chosen one puts it back.
-            if let Some(supply) = fight.supply_rows().get(row) {
-                fight.chosen = match fight.chosen {
-                    Some(chosen) if chosen == supply.first => None,
-                    _ => Some(supply.first),
-                };
-            }
+        if self.told_of.take().is_some() {
             return None;
         }
         if let Some(target) = id.checked_sub(CARD_BASE) {
-            if let Some((supply, _)) = fight.chosen_supply() {
-                if fight.targets().contains(&target) || fight.aided().contains(&target) {
-                    self.act(Order::Use { supply, target }, figures);
-                }
-            } else if fight.targets().contains(&target) {
+            if fight.targets().contains(&target) {
                 self.act(Order::Attack(target), figures);
             } else if fight.aided().contains(&target) {
                 self.act(Order::Aid(target), figures);
@@ -1017,20 +1395,6 @@ impl BattleView {
         }
         let choosing = matches!(fight.phase, Phase::Choose);
         match id.checked_sub(BUTTON_BASE)? {
-            ITEM if choosing => {
-                if fight.supplies_open {
-                    fight.close_supplies();
-                } else {
-                    fight.supplies_open = !fight.supply_rows().is_empty();
-                }
-                None
-            }
-            ATTACK if choosing => {
-                if let Some(target) = fight.rules.best_target() {
-                    self.act(Order::Attack(target), figures);
-                }
-                None
-            }
             DEFEND if choosing => {
                 self.act(Order::Defend, figures);
                 None
@@ -1039,10 +1403,12 @@ impl BattleView {
                 self.act(Order::Wait, figures);
                 None
             }
-            RETREAT if choosing => fight.rules.retreat().then_some(BattleEvent::Leave),
+            RETREAT if choosing => {
+                self.act(Order::Retreat, figures);
+                None
+            }
             AUTO if !fight.auto => {
                 fight.auto = true;
-                fight.close_supplies();
                 tracing::info!("auto-battle on");
                 if choosing {
                     fight.phase = Phase::Thinks(THINK_PAUSE);
@@ -1063,19 +1429,52 @@ impl BattleView {
         }
     }
 
-    /// Esc: closes the list of the hero's supplies; false if it was not open.
-    pub fn close_supplies(&mut self) -> bool {
-        match self.fight.as_mut() {
-            Some(fight) if fight.supplies_open => {
-                fight.close_supplies();
-                true
-            }
-            _ => false,
+    /// The pointer went down on `id` (from [`Self::hit_test`]): a supply that may be used
+    /// now leaves its socket with it. Whether one did.
+    pub fn drag(&mut self, id: Option<usize>) -> bool {
+        let Some(fight) = self.fight.as_mut() else {
+            return false;
+        };
+        fight.dragged = id
+            .and_then(|id| id.checked_sub(SOCKET_BASE))
+            .filter(|&socket| !fight.takers(socket).is_empty());
+        fight.dragged.is_some()
+    }
+
+    /// The pointer let go over `id`: the supply dragged is used on the fighter there, or
+    /// goes back to its socket.
+    pub fn drop_on(&mut self, id: Option<usize>, figures: &mut [Figure]) {
+        let Some((fight, socket)) =
+            (self.fight.as_ref()).and_then(|fight| Some((fight, fight.dragged?)))
+        else {
+            return;
+        };
+        let order = id
+            .and_then(|id| id.checked_sub(CARD_BASE))
+            .filter(|target| fight.takers(socket).contains(target))
+            .zip(fight.supply(socket))
+            .map(|(target, (supply, _))| Order::Use { supply, target });
+        self.put_back();
+        if let Some(order) = order {
+            self.act(order, figures);
         }
     }
 
-    /// Enter / Space: back to the map once it is over.
+    /// The supply dragged goes back to its socket. Whether one was.
+    pub fn put_back(&mut self) -> bool {
+        (self.fight.as_mut()).is_some_and(|fight| fight.dragged.take().is_some())
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        (self.fight.as_ref()).is_some_and(|fight| fight.dragged.is_some())
+    }
+
+    /// Enter / Space: the window that tells of a fighter closes, or back to the map once
+    /// the battle is over.
     pub fn activate(&mut self) -> Option<BattleEvent> {
+        if self.close_window() {
+            return None;
+        }
         let fight = self.fight.as_ref()?;
         matches!(fight.phase, Phase::Over).then_some(BattleEvent::Leave)
     }
@@ -1085,7 +1484,6 @@ impl BattleView {
         let Some(fight) = self.fight.as_mut() else {
             return;
         };
-        fight.close_supplies();
         let fighter = fight.rules.current();
         match order {
             Order::Attack(target) => {
@@ -1099,7 +1497,7 @@ impl BattleView {
                         fighter,
                         left: AID_PAUSE,
                     };
-                    self.show_help(&help);
+                    self.show_help(&help, figures);
                 }
             }
             Order::Defend => {
@@ -1118,6 +1516,17 @@ impl BattleView {
                         left: WAIT_PAUSE,
                     };
                     self.popup(fighter, self.language.tr(WAITING), POPUP_WAIT, 0.0);
+                }
+            }
+            Order::Retreat => {
+                if fight.rules.retreat() {
+                    fight.phase = Phase::Pause {
+                        fighter,
+                        left: WAIT_PAUSE,
+                    };
+                    fight.show_lasts(Some(&[fighter]));
+                    fight.look_ahead(figures, fighter);
+                    self.popup(fighter, self.language.tr(RETREATING), POPUP_WAIT, 0.0);
                 }
             }
             Order::Use { supply, target } => {
@@ -1154,6 +1563,7 @@ impl BattleView {
                 Strike {
                     attacker: user,
                     hits: usage.hits,
+                    drained: Vec::new(),
                 },
                 figures,
             );
@@ -1169,12 +1579,7 @@ impl BattleView {
             fighter: user,
             left: AID_PAUSE,
         };
-        // What it gave, not the rules' health: poison may already have taken more as
-        // the next turn came, which shows when the turn passes.
-        let whole = fight.rules.fighters()[target].max_health;
-        if let Some(shown) = fight.shown_health.get_mut(target) {
-            *shown = shown.saturating_add(healed).min(whole);
-        }
+        fight.show_healed(&[(target, healed)]);
         fight.show_lasts(Some(&[user, target]));
         self.popup(user, name, POPUP_ITEM, 0.0);
         let (text, color) = match usage.effect {
@@ -1230,10 +1635,18 @@ impl BattleView {
         pressed: Option<usize>,
     ) {
         self.hovered = hovered;
-        for (index, button) in self.buttons.iter_mut().enumerate() {
-            let id = Some(BUTTON_BASE + index);
-            button.animate(hovered == id, pressed == id, dt);
+        if dt.is_finite() {
+            self.time += dt.max(0.0);
         }
+        for (index, order) in self.orders.iter_mut().enumerate() {
+            let id = Some(BUTTON_BASE + index);
+            order.animate(hovered == id, pressed == id, dt);
+        }
+        self.window.animate(self.told_of.is_some(), dt);
+        let over = (self.fight.as_ref()).is_some_and(|fight| matches!(fight.phase, Phase::Over));
+        self.outcome.follow(over, dt);
+        let back = Some(BUTTON_BASE + TO_MAP);
+        self.to_map.animate(hovered == back, pressed == back, dt);
         self.popups.retain_mut(|popup| {
             popup.age += dt.max(0.0);
             popup.age < POPUP_LIFE
@@ -1248,10 +1661,13 @@ impl BattleView {
             return;
         }
         let mut lands = None;
+        let mut attacker = None;
         let mut passes = false;
         let mut decides = false;
         match &mut fight.phase {
             Phase::Choose | Phase::Over => {}
+            // The battle waits while the player reads of someone.
+            Phase::Thinks(_) if self.told_of.is_some() => {}
             Phase::Thinks(left) => {
                 *left -= dt;
                 decides = *left <= 0.0;
@@ -1266,6 +1682,7 @@ impl BattleView {
                 until_done,
                 landed,
             } => {
+                attacker = Some(strike.attacker);
                 *until_impact -= dt;
                 *until_done -= dt;
                 if !*landed && *until_impact <= 0.0 {
@@ -1283,17 +1700,22 @@ impl BattleView {
             self.land(&strike, figures);
         }
         if passes {
+            if let Some((attacker, fight)) = attacker.zip(self.fight.as_mut()) {
+                fight.look_ahead(figures, attacker);
+            }
             self.next_turn(figures);
         }
     }
 
-    /// The blow lands: each target flinches (or falls), its card and a number show it.
+    /// The blow lands: each target it hits flinches (or falls), its card and a number show
+    /// it; a word tells of a miss, of a ward that held and of what takes hold of it, and
+    /// numbers of the health the blow gave.
     fn land(&mut self, strike: &Strike, figures: &mut [Figure]) {
         let Some(fight) = self.fight.as_mut() else {
             return;
         };
         let mut lies_still: f32 = 0.0;
-        for hit in &strike.hits {
+        for hit in (strike.hits.iter()).filter(|hit| hit.landing == Landing::Struck) {
             if let Some(body) = fight.body_mut(figures, hit.target) {
                 if hit.fatal {
                     lies_still = lies_still.max(body.fall());
@@ -1307,8 +1729,16 @@ impl BattleView {
                 *shown = shown.saturating_sub(hit.damage);
             }
         }
+        // Whom fear took turns its back at once.
+        for hit in &strike.hits {
+            if (hit.affliction).is_some_and(|affliction| affliction.kind == Ill::Fear) {
+                fight.look_ahead(figures, hit.target);
+            }
+        }
+        fight.show_healed(&strike.drained);
         let touched: Vec<usize> = std::iter::once(strike.attacker)
             .chain(strike.hits.iter().map(|hit| hit.target))
+            .chain(strike.drained.iter().map(|&(index, _)| index))
             .collect();
         fight.show_lasts(Some(&touched));
         // The outcome (or the next turn) waits for the falls to mostly play.
@@ -1316,74 +1746,96 @@ impl BattleView {
             *until_done = until_done.max(lies_still * FALL_SHOWN);
         }
         for hit in &strike.hits {
-            // A binding does no damage: only its paralysis shows.
-            let harmless = hit.damage == 0 && hit.affliction.is_some();
-            if !harmless {
+            let failed = match hit.landing {
+                Landing::Struck => None,
+                Landing::Missed => Some(MISSED),
+                Landing::Warded => Some(WARDED_OFF),
+            };
+            if let Some(word) = failed {
+                self.popup(hit.target, self.language.tr(word), POPUP_WAIT, 0.0);
+                continue;
+            }
+            // (A binding does no damage: only its paralysis shows.)
+            let mut line = 0.0;
+            if hit.damage > 0 {
                 let text = format!("-{}", hit.damage);
-                self.popup(hit.target, &text, POPUP_DAMAGE, 0.0);
+                self.popup(hit.target, &text, POPUP_DAMAGE, line);
+                line = 1.0;
             }
-            let line = if harmless { 0.0 } else { 1.0 };
-            match hit.affliction {
-                Some(Affliction::Poison { .. }) => {
-                    self.popup(hit.target, self.language.tr(POISONED), POPUP_POISON, line);
-                }
-                Some(Affliction::Paralysis { .. }) => {
-                    self.popup(
-                        hit.target,
-                        self.language.tr(PARALYZED),
-                        POPUP_PARALYSIS,
-                        line,
-                    );
-                }
-                None => {}
+            if let Some(affliction) = hit.affliction {
+                let [told, _] = told_ill(affliction.kind);
+                let color = ill_color(affliction.kind);
+                self.popup(hit.target, self.language.tr(told), color, line);
             }
+        }
+        for &(index, healed) in &strike.drained {
+            self.popup(index, &format!("+{healed}"), POPUP_HEAL, 0.0);
         }
     }
 
-    /// A heal shows the health it gave over the healed one's head and on its card; a
-    /// war cry, a cry over the crier's and the strength it gives on the cards.
-    fn show_help(&mut self, help: &Help) {
+    /// An aid shows over the head of each it reached and on its card: the health it gave
+    /// (one that fell gets back up), or a word; a war cry, a cry over the crier's and the
+    /// strength it gives on the cards.
+    fn show_help(&mut self, help: &Help, figures: &mut [Figure]) {
         let Some(fight) = self.fight.as_mut() else {
             return;
         };
         // What it gave, as for a potion (see `show_usage`).
-        for &(index, healed) in &help.helped {
-            let whole = fight.rules.fighters()[index].max_health;
-            if let Some(shown) = fight.shown_health.get_mut(index) {
-                *shown = shown.saturating_add(healed).min(whole);
+        fight.show_healed(&help.helped);
+        if matches!(help.aid, Aid::Revive(_)) {
+            for &(index, _) in &help.helped {
+                if let Some(body) = fight.body_mut(figures, index) {
+                    body.rise();
+                }
             }
         }
         let touched: Vec<usize> = std::iter::once(help.helper)
             .chain(help.helped.iter().map(|&(index, _)| index))
             .collect();
         fight.show_lasts(Some(&touched));
-        match help.aid {
-            Aid::Heal(_) => {
-                for &(index, healed) in &help.helped {
-                    self.popup(index, &format!("+{healed}"), POPUP_HEAL, 0.0);
-                }
-            }
+        let word = match help.aid {
+            Aid::Heal(_) | Aid::HealAll(_) | Aid::Revive(_) => None,
             // The cards tag who it strengthened: a word over each head would crowd
             // the cry's.
             Aid::WarCry { .. } => {
                 self.popup(help.helper, self.language.tr(WAR_CRY), POPUP_RALLY, 0.0);
+                return;
+            }
+            Aid::Cure => Some((CURED, POPUP_HEAL)),
+            Aid::Urge => Some((URGED, POPUP_RALLY)),
+            Aid::Protect(_) => Some((WARD_TAG, POPUP_DEFEND)),
+        };
+        for &(index, healed) in &help.helped {
+            match word {
+                Some((word, color)) => self.popup(index, self.language.tr(word), color, 0.0),
+                None => self.popup(index, &format!("+{healed}"), POPUP_HEAL, 0.0),
             }
         }
     }
 
-    /// What befell fighters as their turns came: poison's damage (or a fall) and lost
-    /// turns, over their heads and on their cards. Returns how long to show it, and
-    /// whose it is (the last one's); `None` if nothing did.
+    /// What befell fighters as their turns came: what poison and the like took (or a fall)
+    /// and lost turns, over their heads and on their cards; those who leave the field are
+    /// gone from it one after another, the rest of it shown before and after. Returns how
+    /// long to show it, and whose it is (the last one's); `None` if nothing is left.
     fn show_ticks(&mut self, figures: &mut [Figure]) -> Option<(usize, f32)> {
         let fight = self.fight.as_mut()?;
-        let ticks = fight.rules.take_ticks();
+        fight.ticks.extend(fight.rules.take_ticks());
+        let ticks = next_shown(&mut fight.ticks);
+        if let [Tick::Fled(fighter)] = *ticks {
+            if let Some(away) = fight.away.get_mut(fighter) {
+                *away = true;
+            }
+            fight.show_lasts(Some(&[fighter]));
+            return Some((fighter, LEAVE_PAUSE));
+        }
         let mut shown = None;
         let mut lies_still: f32 = 0.0;
-        let mut popups = Vec::new();
+        let mut popups: Vec<(usize, String, [u8; 4])> = Vec::new();
         for tick in &ticks {
             match *tick {
-                Tick::Poison {
+                Tick::Eaten {
                     fighter,
+                    ill,
                     damage,
                     fatal,
                 } => {
@@ -1397,27 +1849,40 @@ impl BattleView {
                             body.flinch();
                         }
                     }
-                    popups.push((fighter, format!("-{damage}"), POPUP_POISON));
+                    popups.push((fighter, format!("-{damage}"), ill_color(ill)));
                     shown = Some(fighter);
                 }
-                Tick::Paralyzed(fighter) => {
+                Tick::Held(fighter) => {
                     let text = self.language.tr(LOSES_TURN).to_owned();
                     popups.push((fighter, text, POPUP_PARALYSIS));
                     shown = Some(fighter);
                 }
+                Tick::Retreats(fighter) => {
+                    let text = self.language.tr(RETREATING).to_owned();
+                    popups.push((fighter, text, POPUP_WAIT));
+                    shown = Some(fighter);
+                }
+                // (On its own, above.)
+                Tick::Fled(_) => {}
             }
         }
         let touched: Vec<usize> = ticks
             .iter()
             .map(|tick| match *tick {
-                Tick::Poison { fighter, .. } | Tick::Paralyzed(fighter) => fighter,
+                Tick::Eaten { fighter, .. }
+                | Tick::Held(fighter)
+                | Tick::Retreats(fighter)
+                | Tick::Fled(fighter) => fighter,
             })
             .collect();
         fight.show_lasts(Some(&touched));
-        for (fighter, text, color) in popups {
-            self.popup(fighter, &text, color, 0.0);
+        for (at, (fighter, text, color)) in popups.iter().enumerate() {
+            // (One word under another over the same head.)
+            let above = popups[..at].iter().filter(|(one, ..)| one == fighter);
+            self.popup(*fighter, text, *color, above.count() as f32);
         }
-        shown.map(|fighter| (fighter, TICK_PAUSE.max(lies_still * FALL_SHOWN)))
+        let left = TICK_PAUSE.max(lies_still * FALL_SHOWN);
+        shown.map(|fighter| (fighter, left))
     }
 
     /// The turn passes: to the player's choice, a fighter acting on its own, or the end;
@@ -1460,57 +1925,27 @@ impl BattleView {
         });
     }
 
-    /// The supplies' row `row` (from the top) of those listed over "Item".
-    fn supply_rect(&self, row: usize) -> Rect {
-        let height = self.viewport[1] / self.scale.max(1e-3);
-        let count = self
-            .fight
-            .as_ref()
-            .map_or(0, |fight| fight.supply_rows().len());
-        let [w, h] = SUPPLY_ROW;
-        let bottom = height - ORDER_MARGIN - ORDER_SIZE[1] - ORDER_GAP;
-        let top = bottom - count as f32 * (h + SUPPLY_GAP) + SUPPLY_GAP;
-        widgets::scaled(
-            self.scale,
-            order_left(ITEM),
-            top + row as f32 * (h + SUPPLY_GAP),
-            w,
-            h,
-        )
+    /// The socket at `index` beside the player's face (px).
+    fn socket_rect(&self, index: usize) -> Rect {
+        let Rect { x, y, w, h } = self.places().socket(index);
+        widgets::scaled(self.scale, x, y, w, h)
     }
 
-    /// The card of a fighter at `cell` of `side`'s squad: the player's grid at the left
-    /// edge, the enemy's at the right, front columns towards the middle; a large one
-    /// spans its lane.
+    /// The card of a fighter at `cell` of `side`'s squad (px).
     fn card_rect(&self, side: Side, cell: Cell, large: bool) -> Rect {
-        let width = self.viewport[0] / self.scale.max(1e-3);
-        let grid_width = 2.0 * SLOT[0] + SLOT_GAP;
-        let left = match side {
-            Side::Player => GRID_MARGIN,
-            Side::Enemy => width - GRID_MARGIN - grid_width,
-        };
-        let column = match (side, cell.line) {
-            (Side::Player, Line::Back) | (Side::Enemy, Line::Front) => 0.0,
-            (Side::Player, Line::Front) | (Side::Enemy, Line::Back) => 1.0,
-        };
-        let y = GRID_TOP + cell.lane as f32 * (SLOT[1] + SLOT_GAP);
-        let (x, w) = if large {
-            (left, grid_width)
-        } else {
-            (left + column * (SLOT[0] + SLOT_GAP), SLOT[0])
-        };
-        widgets::scaled(self.scale, x, y, w, SLOT[1])
+        let Rect { x, y, w, h } = self.places().card(side, cell, large);
+        widgets::scaled(self.scale, x, y, w, h)
     }
 
-    /// The battle's interface over the 3D view (group layer).
+    /// The battle's interface over the 3D view (group layer); a supply dragged is where the
+    /// `pointer` is.
     pub fn draw(
         &mut self,
         renderer: &mut UiRenderer,
         frame: &mut UiFrame,
         kit: &UiKit,
-        camera: &IsoCamera,
-        relief: &Relief,
         figures: &[Figure],
+        pointer: Option<[f32; 2]>,
     ) {
         for (label, text) in self.pending_popup_texts.drain(..) {
             renderer.set_label_text(label, &text);
@@ -1520,43 +1955,41 @@ impl BattleView {
         };
         let language = self.language;
         let scale = self.scale;
-        let width = self.viewport[0] / scale.max(1e-3);
-        let height = self.viewport[1] / scale.max(1e-3);
+        let layout = self.places();
+        let Layout { width, height } = layout;
         let at = |x: f32, y: f32, w: f32, h: f32| widgets::scaled(scale, x, y, w, h);
         let text_size = |size: f32| (size * scale).round();
         let fighters = fight.rules.fighters();
 
         let active = fight.active();
+        let round = language.round(fight.rules.round());
         let status = match active {
             Some(index) => {
                 let whose = match fighters[index].side {
                     Side::Player => language.tr(YOUR_TURN),
                     Side::Enemy => language.tr(ENEMY_TURN),
                 };
-                format!("{whose} · {}", language.tr(fight.kinds[index].name))
+                format!("{round} · {whose}")
             }
-            None => String::new(),
+            None => round,
         };
         let targets = fight.targets();
         let aided = fight.aided();
         let current = &fighters[fight.rules.current()];
-        let supply_rows = fight.supply_rows();
         let hint = match fight.phase {
-            Phase::Choose if fight.supplies_open => match fight.chosen_supply() {
-                None => language.tr(PICK_SUPPLY),
-                Some((_, Effect::Heal(_))) => language.tr(PICK_WOUNDED),
-                Some((_, Effect::Cleanse)) => language.tr(PICK_AFFLICTED),
-                Some((_, Effect::Might(_) | Effect::Ward(_))) => language.tr(PICK_OWN),
-                Some((_, Effect::Storm(_))) => language.tr(PICK_STORM),
-                Some((_, Effect::Fire(_) | Effect::Bind)) => language.tr(PICK_ENEMY),
-            },
+            // (How to use it is told beside the sockets.)
+            _ if fight.dragged.is_some() => "",
+            Phase::Choose if fight.rules.is_mending() => language.tr(PICK_LAST_AID),
             Phase::Choose if targets.is_empty() && aided.is_empty() => language.tr(NO_TARGET),
             Phase::Choose if !aided.is_empty() => match current.aid {
-                Some(Aid::Heal(_)) => language.tr(PICK_HEAL),
-                _ => language.tr(PICK_WAR_CRY),
+                Some(Aid::Heal(_) | Aid::HealAll(_)) => language.tr(PICK_HEAL),
+                Some(Aid::WarCry { .. }) => language.tr(PICK_WAR_CRY),
+                _ => language.tr(PICK_AID),
             },
             Phase::Choose if current.reach == Reach::Magic => language.tr(PICK_SPELL),
-            Phase::Choose => language.tr(PICK_TARGET),
+            // (Once is enough for what every fighter does.)
+            Phase::Choose if fight.rules.round() == 1 => language.tr(PICK_TARGET),
+            Phase::Choose => "",
             Phase::Over => "",
             _ if fight.auto => language.tr(AUTO_ON),
             _ => "",
@@ -1564,30 +1997,10 @@ impl BattleView {
         let title = match fight.rules.outcome() {
             Some(Outcome::Victory) => language.tr(VICTORY),
             Some(Outcome::Defeat) => language.tr(DEFEAT),
-            Some(Outcome::Retreat) | None => "",
+            Some(Outcome::Retreat) => language.tr(RETREATED),
+            None => "",
         };
-        let leader_names = [0, 1].map(|slot| {
-            let side = if slot == 0 { Side::Player } else { Side::Enemy };
-            fighters
-                .iter()
-                .zip(&fight.units)
-                .position(|(fighter, unit)| fighter.side == side && unit.is_none())
-                .map_or_else(
-                    // Nobody leads a garrison: its name stands over its cards.
-                    || match fight.leaders[slot] {
-                        None => language.tr(fight.garrison_name).to_owned(),
-                        Some(_) => String::new(),
-                    },
-                    |index| language.tr(fight.kinds[index].name).to_owned(),
-                )
-        });
-        let mut texts = vec![
-            language.round(fight.rules.round()),
-            status,
-            hint.to_owned(),
-            title.to_owned(),
-        ];
-        texts.extend(leader_names);
+        let mut texts = vec![status, hint.to_owned(), title.to_owned()];
         let healths = fighters
             .iter()
             .zip(&fight.shown_health)
@@ -1606,28 +2019,48 @@ impl BattleView {
                 .take(MAX_FIGHTERS),
         );
         texts.extend(summary(fight, language));
-        for row in 0..SUPPLY_ROWS {
-            let shown = supply_rows.get(row).filter(|_| fight.supplies_open);
-            match shown.and_then(|row| Some((row, items::supplying(row.effect)?))) {
-                Some((row, item)) => {
-                    texts.push(language.supply_count(item.name, row.count));
-                    texts.push(language.effect(row.effect));
+        let hovered = self.hovered_fighter();
+        let faced = [Side::Player, Side::Enemy].map(|side| fight.faced(side, hovered));
+        for index in faced {
+            match index {
+                Some(index) => {
+                    texts.push(fight.called(index, language).to_owned());
+                    let whole = fighters[index].max_health;
+                    texts.push(language.hit_points(fight.shown_health[index], whole));
                 }
                 None => texts.extend([String::new(), String::new()]),
             }
         }
-        let labels = [
-            self.round_label,
-            self.status_label,
-            self.hint_label,
-            self.title_label,
-        ]
-        .into_iter()
-        .chain(self.name_labels)
-        .chain(self.health_labels)
-        .chain(self.tag_labels)
-        .chain(self.summary_labels)
-        .chain(self.supply_labels.into_iter().flatten());
+        // The order pointed at, if its medal can be.
+        let pointed = (self.hovered)
+            .and_then(|id| id.checked_sub(BUTTON_BASE))
+            .filter(|order| *order < TO_MAP);
+        texts.push(
+            pointed
+                .map_or("", |order| language.tr(BUTTON_TEXTS[order]))
+                .to_owned(),
+        );
+        // What is told of the supply pointed at or dragged.
+        let told = (fight.dragged)
+            .or_else(|| self.hovered?.checked_sub(SOCKET_BASE))
+            .and_then(|socket| Some((socket, fight.shown_supply(socket, hovered)?)));
+        match told {
+            Some((socket, effect)) => {
+                let name = items::supplying(effect).map_or("", |item| item.name);
+                texts.push(language.tr(name).to_owned());
+                texts.push(language.effect(effect));
+                texts.push(language.tr(fight.how_to_use(socket, effect)).to_owned());
+            }
+            None => texts.extend([const { String::new() }; SUPPLY_LINES.len()]),
+        }
+        let labels = [self.status_label, self.hint_label, self.title_label]
+            .into_iter()
+            .chain(self.health_labels)
+            .chain(self.tag_labels)
+            .chain(self.summary_labels)
+            .chain(self.faced_labels.into_iter().flatten())
+            .chain([self.order_label])
+            .chain(self.supply_labels);
         for ((label, text), shown) in labels.zip(&texts).zip(&mut self.shown_texts) {
             if shown != text {
                 renderer.set_label_text(label, text);
@@ -1635,174 +2068,89 @@ impl BattleView {
             }
         }
 
-        widgets::push_label(
-            frame,
-            self.round_label,
-            at(0.0, 18.0, width, 44.0),
-            text_size(30.0),
-            palette::TEXT,
-            true,
-        );
-        widgets::push_label(
-            frame,
-            self.status_label,
-            at(0.0, 62.0, width, 32.0),
-            text_size(22.0),
-            palette::HEADING,
-            true,
-        );
-        widgets::push_label(
-            frame,
-            self.hint_label,
-            at(0.0, 96.0, width, 28.0),
-            text_size(18.0),
-            palette::TEXT,
-            true,
-        );
-
-        let grid_width = 2.0 * SLOT[0] + SLOT_GAP;
-        let grid_left = [GRID_MARGIN, width - GRID_MARGIN - grid_width];
-        for (slot, side) in [Side::Player, Side::Enemy].into_iter().enumerate() {
-            widgets::push_label(
-                frame,
-                self.name_labels[slot],
-                at(
-                    grid_left[slot] - 20.0,
-                    GRID_TOP - 40.0,
-                    grid_width + 40.0,
-                    32.0,
-                ),
-                text_size(20.0),
-                palette::TEXT,
-                true,
-            );
-            // The empty places first; cards cover the taken ones.
-            for cell in Cell::all() {
-                let rect = self.card_rect(side, cell, false);
-                draw_frame(frame, kit, rect, scale, CARD_EMPTY_BORDER, CARD_EMPTY);
-            }
-        }
-        let hovered_card = self.hovered.and_then(|id| id.checked_sub(CARD_BASE));
+        let art = &kit.gothic;
+        let over = matches!(fight.phase, Phase::Over);
+        let held: Vec<Held> = (fighters.iter().enumerate())
+            .map(|(index, fighter)| Held {
+                side: fighter.side,
+                cell: fighter.cell,
+                large: fighter.large,
+                portrait: fight.portraits[index],
+                health: if fight.stands(index) {
+                    fight.shown_health[index] as f32 / fighter.max_health.max(1) as f32
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+        let faces = faced.map(|index| match index {
+            Some(index) => (fight.faces[index], !fight.stands(index)),
+            None => (None, true),
+        });
+        // (Only a hero has anywhere to keep supplies.)
+        let supplied = faced[0].is_some() && faced[0] == fight.hero();
+        battle_frame::push(frame, kit, &self.art, layout, scale, &held, faces, supplied);
+        let lights = self.lights(fight);
         for (index, fighter) in fighters.iter().enumerate() {
             let rect = self.card_rect(fighter.side, fighter.cell, fighter.large);
-            let hovered = hovered_card == Some(index);
-            let border = if aided.contains(&index) {
-                // Before the active one's own: a crier may rally itself.
-                if hovered {
-                    CARD_AID_HOVER
-                } else {
-                    CARD_AID_BORDER
-                }
-            } else if active == Some(index) {
-                palette::HEADING
-            } else if targets.contains(&index) {
-                if hovered {
-                    CARD_TARGET_HOVER
-                } else {
-                    CARD_TARGET_BORDER
-                }
-            } else {
-                match fighter.side {
-                    Side::Player => palette::ROW_LINE,
-                    Side::Enemy => CARD_ENEMY_BORDER,
-                }
-            };
-            draw_frame(frame, kit, rect, scale, border, CARD_FILL);
-            let inset = (3.0 * scale).round();
-            let inner = Rect::new(
-                rect.x + inset,
-                rect.y + inset,
-                rect.w - 2.0 * inset,
-                rect.h - 2.0 * inset,
-            );
-            // A portrait keeps its shape: centered in a large one's wide card.
-            let picture_width = (inner.h * SLOT[0] / SLOT[1]).min(inner.w).round();
-            let picture = Rect::new(
-                (inner.x + (inner.w - picture_width) / 2.0).round(),
-                inner.y,
-                picture_width,
-                inner.h,
-            );
-            match fight.portraits[index] {
-                Some(portrait) => push_image(
-                    &mut frame.group_sprites,
-                    portrait,
-                    picture,
-                    FULL_UV,
-                    SpriteMaterial::PLAIN,
-                ),
-                None => push_flat(&mut frame.group_sprites, kit, picture, NO_PORTRAIT),
+            if let Some(color) = lights[index] {
+                battle_frame::push_light(frame, kit, rect, scale, color);
             }
-            let band = (HEALTH_BAND * scale).round();
-            let bar = (HEALTH_BAR * scale).round().max(1.0);
-            let band_rect = Rect::new(inner.x, inner.y + inner.h - band, inner.w, band);
-            push_flat(&mut frame.group_sprites, kit, band_rect, [0, 0, 0, 170]);
-            let health = fight.shown_health[index];
-            let share = if fighter.max_health > 0 {
-                health as f32 / fighter.max_health as f32
-            } else {
-                0.0
-            };
-            let bar_rect = Rect::new(inner.x, inner.y + inner.h - bar, inner.w, bar);
-            push_flat(&mut frame.group_sprites, kit, bar_rect, HEALTH_EMPTY);
-            let fill = match fighter.side {
-                Side::Player => HEALTH_PLAYER,
-                Side::Enemy => HEALTH_ENEMY,
-            };
-            push_flat(
-                &mut frame.group_sprites,
-                kit,
-                Rect::new(bar_rect.x, bar_rect.y, (bar_rect.w * share).round(), bar),
-                fill,
-            );
-            if health == 0 {
-                push_flat(&mut frame.group_sprites, kit, inner, CARD_FALLEN);
+            if let Some(&label) = self.health_labels.get(index) {
+                let plate = battle_frame::plate_of(rect, scale);
+                let size = text_size(HEALTH_TEXT_SIZE);
+                widgets::push_label(frame, label, plate, size, gothic::INK, false);
             }
             // What lasts ends with the battle: no tags once it is over.
             let (tag_text, tag_color) = tags(&fight.shown_lasts[index], language);
-            let over = matches!(fight.phase, Phase::Over);
-            if !tag_text.is_empty() && health > 0 && !over {
-                let tag_band = Rect::new(inner.x, inner.y, inner.w, (TAG_BAND * scale).round());
-                push_flat(&mut frame.group_sprites, kit, tag_band, [0, 0, 0, 190]);
+            if !tag_text.is_empty() && fight.stands(index) && !over {
+                let window = battle_frame::portrait_of(rect, scale);
+                let high = (TAG_BAND * scale).round();
+                let band = Rect::new(window.x, window.y + window.h - high, window.w, high);
+                push_flat(&mut frame.group_sprites, kit, band, [0, 0, 0, 200]);
                 if let Some(&label) = self.tag_labels.get(index) {
-                    widgets::push_label(
-                        frame,
-                        label,
-                        tag_band,
-                        text_size(TAG_TEXT_SIZE),
-                        tag_color,
-                        true,
-                    );
+                    let size = text_size(TAG_TEXT_SIZE);
+                    widgets::push_label(frame, label, band, size, tag_color, true);
                 }
             }
-            if let Some(&label) = self.health_labels.get(index) {
-                widgets::push_label(
-                    frame,
-                    label,
-                    Rect::new(band_rect.x, band_rect.y, band_rect.w, band - bar),
-                    text_size(18.0),
-                    palette::TEXT,
-                    true,
-                );
+        }
+        for (slot, side) in [Side::Player, Side::Enemy].into_iter().enumerate() {
+            let name = faced[slot].map_or("", |index| fight.called(index, language));
+            let lines = layout.name_lines(side).into_iter().zip(PLATE_TEXT_SIZES);
+            for ((line, size), (label, text)) in
+                lines.zip(self.faced_labels[slot].into_iter().zip([name, ""]))
+            {
+                let rect = at(line.x, line.y, line.w, line.h);
+                let size = gothic::fitted(text_size(size), text, rect.w);
+                widgets::push_label(frame, label, rect, size, gothic::INK, false);
             }
         }
 
-        if matches!(fight.phase, Phase::Over) {
-            let [panel_width, above] = SUMMARY_PANEL;
-            let panel_height = above + BELOW_SUMMARY + STONE_BUTTON_SIZE[1] + 24.0;
-            draw_frame(
-                frame,
-                kit,
-                at(
-                    (width - panel_width) / 2.0,
-                    height * 0.5 - above,
-                    panel_width,
-                    panel_height,
-                ),
-                scale,
-                palette::ROW_LINE,
-                SUMMARY_FILL,
-            );
+        let [shade_width, shade_height] = TOP_SHADE;
+        let shade = at(
+            (width - shade_width) / 2.0,
+            HINT_ROW[0] - 8.0 - shade_height / 2.0,
+            shade_width,
+            shade_height,
+        );
+        gothic::push_spot(&mut frame.group_sprites, art, shade, [0, 0, 0, 170]);
+        for (label, [top, high, size], color) in [
+            (self.status_label, TURN_ROW, gothic::GOLD),
+            (self.hint_label, HINT_ROW, gothic::SILVER),
+        ] {
+            let rect = at(0.0, top, width, high);
+            widgets::push_label(frame, label, rect, text_size(size), color, true);
+        }
+
+        if over {
+            let window = [self.viewport[0], self.viewport[1]];
+            (self.outcome).draw_popup(frame, kit, OUTCOME_SHADE, window);
+            // (The panel's pieces are drawn into the group.)
+            frame.swap_group_and_popup();
+            let panel = self.outcome_rect();
+            gothic::push_panel(frame, art, panel, scale, 1.0);
+            let middle = panel.x + panel.w / 2.0;
+            gothic::push_crest(frame, art, middle, panel.y + 10.0 * scale, scale);
             widgets::push_label(
                 frame,
                 self.title_label,
@@ -1814,6 +2162,7 @@ impl BattleView {
                 },
                 true,
             );
+            let plain = if fight.rules.spoils().gold > 0 { 2 } else { 1 };
             for (line, label) in self.summary_labels.into_iter().enumerate() {
                 let top = height * 0.5 + SUMMARY_TOP + line as f32 * SUMMARY_STEP;
                 widgets::push_label(
@@ -1821,9 +2170,9 @@ impl BattleView {
                     label,
                     at(0.0, top, width, SUMMARY_STEP - 4.0),
                     text_size(SUMMARY_TEXT_SIZE),
-                    // Who grew and the items taken (after the gold and the
-                    // experience, always there), in gold.
-                    if line >= 2 {
+                    // Who grew and the items taken (after the gold, if any, and the
+                    // experience), in gold.
+                    if line >= plain {
                         palette::HEADING
                     } else {
                         palette::TEXT
@@ -1831,76 +2180,71 @@ impl BattleView {
                     true,
                 );
             }
-            self.buttons[TO_MAP].draw(frame, &kit.button, scale);
-        } else {
-            let shown = self.shown_orders(fight);
-            let enabled = shown.map(|index| self.order_enabled(fight, index));
-            for (index, enabled) in shown.into_iter().zip(enabled) {
-                self.buttons[index].enabled = enabled;
-                self.buttons[index].draw(frame, &kit.button, scale);
-            }
-            if fight.supplies_open {
-                let hovered_row = self.hovered.and_then(|id| id.checked_sub(SUPPLY_BASE));
-                for (row, supply) in supply_rows.iter().enumerate() {
-                    let usable = !fight
-                        .rules
-                        .supplied(fight.rules.current(), supply.first)
-                        .is_empty();
-                    let border = if fight.chosen == Some(supply.first) {
-                        palette::HEADING
-                    } else if usable && hovered_row == Some(row) {
-                        SUPPLY_HOVER
-                    } else if usable {
-                        palette::ROW_LINE
-                    } else {
-                        CARD_EMPTY_BORDER
-                    };
-                    let rect = self.supply_rect(row);
-                    draw_frame(frame, kit, rect, scale, border, CARD_FILL);
-                    let pad = (14.0 * scale).round();
-                    let [name, detail] = self.supply_labels[row];
-                    let text = if usable {
-                        palette::TEXT
-                    } else {
-                        palette::TEXT_DISABLED
-                    };
-                    widgets::push_label(
-                        frame,
-                        name,
-                        Rect::new(
-                            rect.x + pad,
-                            rect.y + 4.0 * scale,
-                            rect.w - 2.0 * pad,
-                            28.0 * scale,
-                        ),
-                        text_size(SUPPLY_NAME_SIZE),
-                        if usable { palette::HEADING } else { text },
-                        true,
-                    );
-                    widgets::push_label(
-                        frame,
-                        detail,
-                        Rect::new(
-                            rect.x + pad,
-                            rect.y + 32.0 * scale,
-                            rect.w - 2.0 * pad,
-                            22.0 * scale,
-                        ),
-                        text_size(SUPPLY_DETAIL_SIZE),
-                        text,
-                        true,
-                    );
+            self.to_map.draw(frame, &kit.button, scale);
+            frame.swap_group_and_popup();
+        }
+        // (Once it is over they stay, dimmed: the hub's picture has others under them.)
+        let shown = self.shown_orders(fight);
+        let enabled = shown.map(|index| self.order_enabled(fight, index));
+        for (index, enabled) in shown.into_iter().zip(enabled) {
+            self.orders[index].enabled = enabled;
+            self.orders[index].draw(frame, art);
+        }
+        if !over {
+            // (One that is dragged is out of its socket.)
+            for socket in (0..SOCKETS.len()).filter(|&socket| fight.dragged != Some(socket)) {
+                let Some(effect) = fight.shown_supply(socket, hovered) else {
+                    continue;
+                };
+                let rect = self.socket_rect(socket);
+                let usable = !fight.takers(socket).is_empty();
+                let sprites = &mut frame.group_sprites;
+                if usable && told.is_some_and(|(pointed, _)| pointed == socket) {
+                    let light = gothic::grown(rect, 0.35 * rect.w);
+                    gothic::push_spot(sprites, art, light, SUPPLY_LIGHT);
                 }
+                gothic::push_supply(sprites, art, rect, supply_icon(effect), usable);
+            }
+            if told.is_some() {
+                let [x, wide] = SUPPLY_TOLD;
+                let [[top, ..], .., [foot, ..]] = SUPPLY_LINES;
+                let shade = at(
+                    x - 90.0,
+                    height - top - 44.0,
+                    wide + 40.0,
+                    top - foot + 88.0,
+                );
+                gothic::push_spot(&mut frame.group_sprites, art, shade, [0, 0, 0, 235]);
+                let colors = [gothic::GOLD, palette::TEXT, gothic::SILVER];
+                for ((label, [up, high, size]), color) in
+                    self.supply_labels.into_iter().zip(SUPPLY_LINES).zip(colors)
+                {
+                    let rect = at(x, height - up - high / 2.0, wide, high);
+                    widgets::push_label(frame, label, rect, text_size(size), color, true);
+                }
+            }
+            if pointed.is_some() {
+                let [up, high, size] = ORDER_NAME;
+                let (x, y) = (width / 2.0, height - up);
+                let rect = at(x - 200.0, y - high / 2.0, 400.0, high);
+                let shade = at(x - 170.0, y - high, 340.0, 2.0 * high);
+                gothic::push_spot(&mut frame.group_sprites, art, shade, [0, 0, 0, 220]);
+                let size = text_size(size);
+                widgets::push_label(frame, self.order_label, rect, size, gothic::GOLD, true);
             }
         }
 
         let Some(fight) = &self.fight else {
             return;
         };
+        let camera = self.camera();
         for popup in &self.popups {
             // Over the fighter's head, or over its card if it has no body.
             let anchor = match fight.body(figures, popup.fighter) {
-                Some(body) => camera.point_to_screen(body.above_head(relief)),
+                Some(body) => {
+                    let head = body.kind().height_tiles * arena::SIZE * 1.1;
+                    camera.point_to_screen(fight.feet(body) + Vec3::Y * head)
+                }
                 None => {
                     let Some(fighter) = fight.rules.fighters().get(popup.fighter) else {
                         continue;
@@ -1931,6 +2275,55 @@ impl BattleView {
                 true,
             );
         }
+
+        // The supply dragged, over everything.
+        let dragged = (fight.dragged)
+            .and_then(|socket| fight.supply(socket))
+            .zip(pointer);
+        if let Some(((_, effect), [x, y])) = dragged {
+            let side = DRAGGED * self.socket_rect(0).w;
+            let rect = Rect::new(x - side / 2.0, y - side / 2.0, side, side);
+            let sprites = &mut frame.overlay_sprites;
+            let light = gothic::grown(rect, 0.2 * side);
+            gothic::push_spot(sprites, &kit.gothic, light, SUPPLY_LIGHT);
+            gothic::push_supply(sprites, &kit.gothic, rect, supply_icon(effect), true);
+        }
+
+        if let Some(index) = self.told_of {
+            let fighter = &fighters[index];
+            // (Nothing lasts on one that is not there any more.)
+            let mut lasts = if fight.stands(index) {
+                tags(&fight.shown_lasts[index], language).0
+            } else {
+                String::new()
+            };
+            if fighter.defending {
+                let defends = language.tr(DEFENDING);
+                lasts = [lasts.as_str(), defends].join(if lasts.is_empty() { "" } else { " · " });
+            }
+            let about = About {
+                kind: fight.kinds[index],
+                name: fight.called(index, language),
+                rank: fight.ranks[index],
+                fighter,
+                health: fight.shown_health[index],
+                lasts,
+                portrait: fight.portraits[index],
+            };
+            (self.window).draw(renderer, frame, kit, &about, [width, height], scale);
+        }
+    }
+}
+
+/// The fighter `index`, whose `body` is dying with its feet at `feet`.
+fn dying_at(index: usize, body: &Figure, feet: Vec3) -> Dying {
+    let tall = body.kind().height_tiles * arena::SIZE;
+    Dying {
+        feet,
+        tall,
+        wide: arena::BODY_SHARE * tall,
+        seed: index as u32,
+        effect: body.kind().death_effect,
     }
 }
 
@@ -1959,21 +2352,43 @@ pub(super) fn draw_frame(
 }
 
 /// What lasts on a fighter, as its card's tag ("Poison 2 · +25%"), in the colour of the
-/// first: poison, paralysis, a war cry.
+/// first: its retreat, what eats and what holds it, what changes its blows, its place in
+/// the round and its armor.
 fn tags(lasts: &Lasts, language: Language) -> (String, [u8; 4]) {
     let mut parts = Vec::new();
     let mut color = None;
-    if let Some(poison) = lasts.poisoned {
-        parts.push(format!("{} {}", language.tr(POISON_TAG), poison.turns));
-        color.get_or_insert(POPUP_POISON);
+    let name = |ill: Ill| language.tr(told_ill(ill)[1]);
+    if lasts.retreating {
+        parts.push(language.tr(RETREATING).to_owned());
+        color.get_or_insert(POPUP_WAIT);
     }
-    if lasts.paralyzed {
-        parts.push(language.tr(PARALYSIS_TAG).to_owned());
-        color.get_or_insert(POPUP_PARALYSIS);
+    for (ill, lasting) in lasts.eaten {
+        if let Some(lasting) = lasting {
+            parts.push(format!("{} {}", name(ill), lasting.turns));
+            color.get_or_insert(ill_color(ill));
+        }
+    }
+    for (holds, ill) in [
+        (lasts.paralyzed, Ill::Paralysis),
+        (lasts.petrified, Ill::Petrify),
+        (lasts.slowed.is_some(), Ill::Slow),
+    ] {
+        if holds {
+            parts.push(name(ill).to_owned());
+            color.get_or_insert(ill_color(ill));
+        }
     }
     if let Some(rally) = lasts.rallied {
         parts.push(format!("+{}%", rally.amount));
         color.get_or_insert(POPUP_RALLY);
+    }
+    if let Some(weakened) = lasts.weakened {
+        parts.push(format!("−{}%", weakened.amount));
+        color.get_or_insert(ill_color(Ill::Weaken));
+    }
+    if lasts.shattered > 0 {
+        parts.push(format!("{} −{}", language.tr(ARMOR_TAG), lasts.shattered));
+        color.get_or_insert(ill_color(Ill::Shatter));
     }
     if let Some(ward) = lasts.warded {
         parts.push(format!("{} {}%", language.tr(WARD_TAG), ward.amount));
@@ -1982,20 +2397,26 @@ fn tags(lasts: &Lasts, language: Language) -> (String, [u8; 4]) {
     (parts.join(" · "), color.unwrap_or(palette::TEXT))
 }
 
-/// The lines under a victory (empty otherwise): the gold taken, the experience each of
-/// the player's fighters left standing gained, and who grew into what.
+/// The lines under a victory or a retreat (none under a defeat): the gold taken, the
+/// experience the player's fighters that live gained, who grew into what, and the items
+/// taken.
 fn summary(fight: &Fight, language: Language) -> [String; SUMMARY_LINES] {
-    let (Some((spoils, growths)), Some(Outcome::Victory)) = (&fight.spoils, fight.rules.outcome())
+    let (Some((spoils, growths)), Some(Outcome::Victory | Outcome::Retreat)) =
+        (&fight.spoils, fight.rules.outcome())
     else {
         return Default::default();
     };
     let fighters = fight.rules.fighters();
+    let gained = (fighters.iter().zip(&spoils.experience))
+        .filter(|(fighter, _)| fighter.side == Side::Player && fighter.is_alive())
+        .map(|(_, &points)| points);
+    let gained = [gained.clone().min(), gained.max()].map(Option::unwrap_or_default);
     let grew: Vec<String> = growths
         .iter()
         .enumerate()
         .filter(|(index, _)| fighters[*index].side == Side::Player)
         .filter_map(|(index, growth)| {
-            let name = language.tr(fight.kinds[index].name);
+            let name = fight.called(index, language);
             match growth {
                 Growth::Same => None,
                 Growth::Level(level) => Some(language.reached_level(name, *level)),
@@ -2006,14 +2427,20 @@ fn summary(fight: &Fight, language: Language) -> [String; SUMMARY_LINES] {
             }
         })
         .collect();
-    let names: Vec<&str> = fight
-        .trophies
-        .iter()
+    // A leader that got away keeps its items.
+    let left = (fighters.iter()).any(|one| one.side == Side::Enemy && one.is_alive());
+    let names: Vec<&str> = (fight.trophies.iter())
+        .filter(|_| !left)
         .map(|item| language.tr(item.name))
         .collect();
+    // (Only a victory brings gold, and only for those that fell.)
+    let gold = match spoils.gold {
+        0 => String::new(),
+        gold => language.trophies(gold),
+    };
     let mut lines = [
-        language.trophies(spoils.gold),
-        language.experience_each(spoils.experience_for(Side::Player)),
+        gold,
+        language.experience_gained(gained),
         grew.join(" · "),
         language.items_taken(&names),
     ]
@@ -2022,124 +2449,141 @@ fn summary(fight: &Fight, language: Language) -> [String; SUMMARY_LINES] {
     std::array::from_fn(|_| lines.next().unwrap_or_default())
 }
 
-/// The screen's right, in map (x, y), for a camera at the start yaw; and towards that
-/// camera (the eye looks from (sin, cos) of its yaw, see `IsoCamera::eye_direction_at`).
-/// An order button's left edge (reference px): its place from the left.
-fn order_left(index: usize) -> f32 {
+/// What [`pick_faced`] needs to know of a fighter: its side, whether it leads it, and
+/// whether its card still shows it standing.
+struct Shown {
+    side: Side,
+    leads: bool,
+    stands: bool,
+}
+
+/// The first of `wanted` that is of `side`; else its leader while it stands, or whoever
+/// does, or the first of the fallen.
+fn pick_faced(crowd: &[Shown], side: Side, wanted: [Option<usize>; 3]) -> Option<usize> {
+    let ours = |index: &usize| crowd.get(*index).is_some_and(|one| one.side == side);
+    let first =
+        |fits: &dyn Fn(&Shown) -> bool| (0..crowd.len()).find(|at| ours(at) && fits(&crowd[*at]));
+    (wanted.into_iter().flatten().find(ours))
+        .or_else(|| first(&|one| one.leads && one.stands))
+        .or_else(|| first(&|one| one.stands))
+        .or_else(|| first(&|_| true))
+}
+
+/// An order's seat in the hub.
+fn seat_of(index: usize) -> usize {
     let index = if index == MANUAL { AUTO } else { index };
-    let place = ORDER_PLACES
-        .iter()
-        .position(|&order| order == index)
-        .unwrap_or(0);
-    ORDER_MARGIN + place as f32 * (ORDER_SIZE[0] + ORDER_GAP)
+    let seat = ORDER_SEATS.iter().position(|&order| order == index);
+    seat.unwrap_or(0)
 }
 
-fn screen_right() -> Vec2 {
-    Vec2::new(START_YAW.cos(), -START_YAW.sin())
-}
-
-fn screen_near() -> Vec2 {
-    Vec2::new(START_YAW.sin(), START_YAW.cos())
-}
-
-/// Which way `side`'s squad faces: the player's to the screen's right.
-fn towards_enemy(side: Side) -> Vec2 {
-    match side {
-        Side::Player => screen_right(),
-        Side::Enemy => -screen_right(),
+/// The pointer over a fighter the one acting could help (`helps`), or else strike, if it is
+/// `offered` now: if not, it tells that nothing comes of a click there.
+fn pointer_over(helps: bool, offered: bool) -> Pointer {
+    match (helps, offered) {
+        (true, true) => Pointer::Heal,
+        (true, false) => Pointer::HealBarred,
+        (false, true) => Pointer::Cast,
+        (false, false) => Pointer::CastBarred,
     }
 }
 
-/// Where a fighter at `cell` of `side`'s squad stands for a battle about map point
-/// `middle`, seen by a camera at the start yaw: the front lines face each other across
-/// the middle, the back lines behind them, the top lane farthest from the camera; a
-/// large one stands between its lane's two places.
-pub fn formation_spot(middle: Vec2, side: Side, cell: Cell, large: bool) -> Vec2 {
-    let across = FRONT_GAP / 2.0
-        + match (large, cell.line) {
-            (true, _) => LINE_GAP / 2.0,
-            (false, Line::Front) => 0.0,
-            (false, Line::Back) => LINE_GAP,
-        };
-    let lane = cell.lane as f32 - (LANES as f32 - 1.0) / 2.0;
-    middle - towards_enemy(side) * across + screen_near() * lane * LANE_GAP
+/// Where a fighter of `side` looks as it stands: at the other squad, or away from it once
+/// it is `leaving`.
+fn stance(side: Side, leaving: bool) -> f32 {
+    let ahead = arena::towards_enemy(side);
+    facing_towards(Vec2::ZERO, if leaving { -ahead } else { ahead }).unwrap_or(0.0)
 }
 
-/// `camera` turned to the start yaw and closed in on world point `middle`, which it
-/// shows at the battle focus.
-fn battle_camera(mut camera: IsoCamera, middle: Vec3, scale: f32) -> IsoCamera {
-    camera.set_yaw(START_YAW);
-    let viewport = camera.viewport();
-    camera.look_at(Vec2::new(middle.x, middle.z));
-    camera.zoom_at(viewport / 2.0, BATTLE_ZOOM * scale);
-    let focus = viewport * Vec2::from(BATTLE_FOCUS);
-    let shown = camera.point_to_screen(middle);
-    camera.pan_screen(focus - shown);
-    camera
+/// Takes what shows next off `ticks`: one who leaves the field alone, else everything up
+/// to the next who does.
+fn next_shown(ticks: &mut VecDeque<Tick>) -> Vec<Tick> {
+    let leaves = |tick: &Tick| matches!(tick, Tick::Fled(_));
+    let together = match ticks.iter().position(leaves) {
+        Some(0) => 1,
+        Some(first) => first,
+        None => ticks.len(),
+    };
+    ticks.drain(..together).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn camera() -> IsoCamera {
-        IsoCamera::new(
-            Vec2::splat(48.0),
-            Vec2::new(1920.0, 1080.0),
-            42.0,
-            22.0,
-            768.0,
-        )
+    #[test]
+    fn the_pointer_tells_a_blow_from_help_and_whom_neither_reaches() {
+        assert_eq!(pointer_over(false, true), Pointer::Cast);
+        assert_eq!(pointer_over(false, false), Pointer::CastBarred);
+        assert_eq!(pointer_over(true, true), Pointer::Heal);
+        assert_eq!(pointer_over(true, false), Pointer::HealBarred);
     }
 
     #[test]
-    fn squads_face_off_across_the_screen_lanes_from_far_to_near() {
-        let middle = Vec2::new(24.0, 25.0);
-        let camera = camera();
-        let on_screen = |side, cell: &str| {
-            let spot = formation_spot(middle, side, Cell::parse(cell).unwrap(), false);
-            camera.point_to_screen(Vec3::new(spot.x, 0.0, spot.y))
+    fn one_that_retreats_turns_its_back() {
+        for side in [Side::Player, Side::Enemy] {
+            let ahead = arena::towards_enemy(side);
+            let front = |facing: f32| Vec2::new(facing.sin(), facing.cos());
+            assert!(front(stance(side, false)).dot(ahead.normalize()) > 0.999);
+            assert!(front(stance(side, true)).dot(ahead.normalize()) < -0.999);
+        }
+    }
+
+    #[test]
+    fn those_who_leave_go_one_after_another() {
+        let mut ticks = VecDeque::from([
+            Tick::Held(1),
+            Tick::Retreats(2),
+            Tick::Fled(0),
+            Tick::Fled(3),
+            Tick::Held(4),
+        ]);
+        assert_eq!(next_shown(&mut ticks), [Tick::Held(1), Tick::Retreats(2)]);
+        assert_eq!(next_shown(&mut ticks), [Tick::Fled(0)]);
+        assert_eq!(next_shown(&mut ticks), [Tick::Fled(3)]);
+        assert_eq!(next_shown(&mut ticks), [Tick::Held(4)]);
+        assert!(next_shown(&mut ticks).is_empty());
+    }
+
+    #[test]
+    fn the_orders_have_a_seat_each() {
+        let mut seats: Vec<usize> = ORDER_SEATS.into_iter().map(seat_of).collect();
+        assert_eq!(seat_of(MANUAL), seat_of(AUTO), "one shows at a time");
+        seats.sort_unstable();
+        assert_eq!(seats, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_corner_shows_whom_the_fight_is_about() {
+        let one = |side, leads, stands| Shown {
+            side,
+            leads,
+            stands,
         };
-        let player_front = on_screen(Side::Player, "front middle");
-        let player_back = on_screen(Side::Player, "back middle");
-        let enemy_front = on_screen(Side::Enemy, "front middle");
-        let enemy_back = on_screen(Side::Enemy, "back middle");
-        // Left to right: the player's back, its front, the enemy's front, its back.
-        assert!(player_back.x < player_front.x);
-        assert!(player_front.x < enemy_front.x);
-        assert!(enemy_front.x < enemy_back.x);
-        assert!((player_front.y - enemy_front.y).abs() < 1e-3);
-        // The top lane is farthest, so highest on screen.
-        let top = on_screen(Side::Player, "front top");
-        let bottom = on_screen(Side::Player, "front bottom");
-        assert!(top.y < player_front.y && player_front.y < bottom.y);
-        assert!((top.x - bottom.x).abs() < 1e-3);
-        // The two squads mirror each other about the middle.
-        let [a, b] = [Side::Player, Side::Enemy]
-            .map(|side| formation_spot(middle, side, Cell::FRONT_MIDDLE, false));
-        assert!(((a + b) / 2.0).abs_diff_eq(middle, 1e-5));
-        assert!((a.distance(b) - FRONT_GAP).abs() < 1e-5);
-        // A large one stands between its lane's places.
-        let front = formation_spot(middle, Side::Enemy, Cell::FRONT_MIDDLE, false);
-        let back_cell = Cell::parse("back middle").unwrap();
-        let back = formation_spot(middle, Side::Enemy, back_cell, false);
-        let large = formation_spot(middle, Side::Enemy, Cell::FRONT_MIDDLE, true);
-        assert!(large.abs_diff_eq((front + back) / 2.0, 1e-5));
-    }
-
-    #[test]
-    fn the_battle_camera_closes_in_on_the_fighters() {
-        let middle = Vec3::new(24.0, 1.5, 25.0);
-        let mut map_camera = camera();
-        map_camera.set_yaw(2.0);
-        let close = battle_camera(map_camera, middle, 1.0);
-        assert_eq!(close.yaw(), START_YAW);
-        assert!((close.zoom() - BATTLE_ZOOM).abs() < 1e-3);
-        let shown = close.point_to_screen(middle);
-        let focus = Vec2::new(1920.0, 1080.0) * Vec2::from(BATTLE_FOCUS);
-        // The camera snaps to whole pixels: up to half a pixel off where the middle was
-        // measured, and half again where the camera came to.
-        assert!(shown.abs_diff_eq(focus, 1.0), "{shown} vs {focus}");
+        let (player, enemy) = (Side::Player, Side::Enemy);
+        let mut crowd = [
+            one(player, false, true),
+            one(player, true, true),
+            one(enemy, false, false),
+            one(enemy, false, true),
+        ];
+        // Acting, then pointed at, then struck, each on its own side only.
+        assert_eq!(
+            pick_faced(&crowd, enemy, [Some(2), Some(0), Some(3)]),
+            Some(2)
+        );
+        assert_eq!(
+            pick_faced(&crowd, player, [Some(2), Some(0), Some(3)]),
+            Some(0)
+        );
+        assert_eq!(pick_faced(&crowd, enemy, [None, Some(0), Some(3)]), Some(3));
+        // Else the leader; with it down (or none), whoever stands.
+        assert_eq!(pick_faced(&crowd, player, [None; 3]), Some(1));
+        crowd[1].stands = false;
+        assert_eq!(pick_faced(&crowd, player, [None; 3]), Some(0));
+        assert_eq!(pick_faced(&crowd, enemy, [None; 3]), Some(3));
+        crowd[3].stands = false;
+        assert_eq!(pick_faced(&crowd, enemy, [None; 3]), Some(2));
+        assert_eq!(pick_faced(&[], enemy, [Some(4), None, None]), None);
     }
 
     #[test]
@@ -2155,28 +2599,36 @@ mod tests {
             PICK_SPELL,
             PICK_HEAL,
             PICK_WAR_CRY,
+            PICK_AID,
+            PICK_LAST_AID,
             WAR_CRY,
-            POISONED,
-            PARALYZED,
+            URGED,
+            RETREATED,
+            RETREATING,
+            MISSED,
+            WARDED_OFF,
             LOSES_TURN,
-            POISON_TAG,
-            PARALYSIS_TAG,
             NO_TARGET,
             AUTO_ON,
-            PICK_SUPPLY,
-            PICK_WOUNDED,
-            PICK_AFFLICTED,
-            PICK_OWN,
-            PICK_ENEMY,
-            PICK_STORM,
+            GIVE_WOUNDED,
+            GIVE_AFFLICTED,
+            GIVE_OWN,
+            GIVE_ENEMY,
+            GIVE_STORM,
+            NOT_NEEDED,
+            HERO_USES,
             CURED,
             WARD_TAG,
+            ARMOR_TAG,
         ]) {
+            assert!(crate::game::locale::is_translated(text), "{text}");
+        }
+        for text in Ill::ALL.into_iter().flat_map(told_ill) {
             assert!(crate::game::locale::is_translated(text), "{text}");
         }
         assert_eq!(Language::Ukrainian.round(3), "Раунд 3");
         assert_eq!(Language::English.round(3), "Round 3");
-        for item in &items::ITEMS {
+        for item in items::all() {
             if let Use::Supply(effect) = item.kind {
                 assert!(
                     !Language::Ukrainian.effect(effect).is_empty(),
@@ -2188,20 +2640,9 @@ mod tests {
     }
 
     #[test]
-    fn the_orders_and_the_supplies_fit_the_screen() {
+    fn an_orders_name_stands_over_the_hub() {
         const {
-            // Six orders in a row, on the narrowest screen the game lays out (4:3).
-            assert!(ORDER_MARGIN + 6.0 * ORDER_SIZE[0] + 5.0 * ORDER_GAP <= 1440.0);
-            // Every kind of supply listed over the orders, under the hint.
-            let listed = SUPPLY_ROWS as f32 * (SUPPLY_ROW[1] + SUPPLY_GAP);
-            assert!(1080.0 - ORDER_MARGIN - ORDER_SIZE[1] - ORDER_GAP - listed > 130.0);
+            assert!(ORDER_NAME[0] - ORDER_NAME[1] / 2.0 > battle_frame::HUB_TOP);
         }
-        let kinds = items::ITEMS
-            .iter()
-            .filter(|item| matches!(item.kind, Use::Supply(_)))
-            .count();
-        assert!(kinds <= SUPPLY_ROWS, "a row for every kind");
-        assert_eq!(order_left(MANUAL), order_left(AUTO));
-        assert!(order_left(ITEM) > order_left(WAIT) && order_left(ITEM) < order_left(RETREAT));
     }
 }

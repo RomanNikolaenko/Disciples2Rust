@@ -1,0 +1,608 @@
+# The lands: what each piece of a map is made of, the look of its ground, what grows on it by
+# itself, and its weather. Every map uses them: its own file only says which land each
+# tile is, by the land's `letter`. Read by src/game/world/landscape.rs.
+#
+# A new land is one more [[land]] with a key, names and a letter of its own; in game the keys
+# 1-9 over a tile try the lands out on the tiles around it, in the order they stand here.
+#
+# [[land.ground]]: its surfaces (see assets/textures/lands/SOURCES.md), with real depth and
+# shadows, lit by the sun, painted in order, each over the ones before. `cover` is the share
+# of the land it takes (1: all of it), in patches about `patch` tiles wide that fade out
+# gradually by `edge` (0..1); `size` is how many tiles one repeat of its textures covers and
+# `depth` how many tiles lie between its lowest and its highest place. `turn` (0..1) is how
+# far its tiling may turn it about: less for surfaces with a direction. `saturation`
+# (0: gray) and `tint` change its color; `glow` is how strongly it shines where its texture
+# says so (lava); `drift` and `mist` (0..1) are how much snow the wind blows over it and how
+# much mist lies on it; `grain` (0..1) is how strongly the `fine` texture, the grain of soil
+# and stone, shows on it from close by. `terrain` names what it lies on (["plains"] when not
+# given). Where surfaces meet, the higher one shows through. All lands together have 8 at
+# most.
+#
+# [[land.grows]]: what stands or lies on it by itself: whatever is not the ground is a model of
+# its own, placed at random by these rules. `kinds` are props by their keys in props.toml
+# (one is picked each time; named twice, it comes twice as often); `chance` the share of tiles
+# that get any, `per_tile` how many (at most 25), `spread` how far from the middle (tiles);
+# `size`, `stretch` (height) and `tint` (brightness) are ranges, the least and the most.
+# `cover` puts them in patches: that share of the land, in patches about `patch` tiles wide
+# that thin out over `edge` (0..1); `chance` then holds inside them. `stray` moves all the
+# props of a tile together, so far from its middle (tiles): with a small `spread` they make a
+# bunch. `even` covers each tile like a lawn, `per_tile` props in rows and columns shaken by
+# `spread`. `color` multiplies the model's colors (red, green, blue), to match the ground.
+# `snow` is the share of them with snow lying on them, `snow_depth` how much of it (a range
+# in 0..1). `terrain` is the one it grows on ("plains" when not given).
+# `places` names the places they stand in: lands naming the same ones share them, so a tile
+# that changes hands keeps what stood there, turned into the new land's own (only a part of it
+# where the new land's `cover` is smaller).
+
+# `brightness` multiplies the surfaces' colors, `relief` their slopes. Two lands blend over
+# about `border` tiles where they meet, along a torn edge that strays off the tiles' grid.
+brightness = 1.3
+relief = 1.0
+fine = "textures/lands/grain_fine.webp"
+border = 1.2
+
+[[land]]
+key = "green"
+name = "Green land"
+uk = "Зелена земля"
+letter = "g"
+
+# Thick low grass, the "Emerald Carpet" (see assets/models/carpet) as seen
+# from above. Its longer blades are the kind "carpet" below.
+[[land.ground]]
+color = "textures/lands/carpet_color.webp"
+normal = "textures/lands/carpet_normal.webp"
+size = 1.7
+depth = 0.037
+tint = [0.075, 0.088, 0.153]
+
+# Mostly the bare carpet, as the user asked, with a little tall grass on it
+# (about 7.5 % of what first covered the land) and daisies, in patches. The carpet's longer
+# blades wait with a chance of 0, to be added back where they are wanted.
+[[land.grows]]
+places = "tufts"
+kinds = ["grass"]
+chance = 0.5
+per_tile = 9
+spread = 0.6
+size = [0.6, 1.1]
+stretch = [1.1, 1.35]
+tint = [0.85, 1.1]
+color = [0.1, 0.29, 0.12]
+cover = 0.15
+patch = 3.0
+edge = 0.7
+
+[[land.grows]]
+places = "carpet"
+kinds = ["carpet"]
+chance = 0.0
+per_tile = 1
+even = true
+spread = 0.4
+size = [0.9, 1.1]
+tint = [0.9, 1.1]
+color = [0.52, 0.38, 0.30]
+
+[[land.grows]]
+places = "flowers"
+kinds = ["daisies"]
+chance = 0.7
+per_tile = 3
+spread = 0.5
+size = [0.7, 1.15]
+tint = [0.75, 0.95]
+color = [0.8, 0.85, 0.75]
+cover = 0.14
+patch = 4.0
+edge = 0.6
+
+[[land.grows]]
+places = "stalks"
+kinds = ["tall_grass"]
+chance = 0.05
+per_tile = 3
+spread = 0.45
+size = [0.7, 1.15]
+tint = [0.8, 1.1]
+color = [0.30, 0.40, 0.17]
+cover = 0.10
+patch = 4.0
+edge = 0.6
+
+# Mossy rocks lie in the grass in ones and twos.
+[[land.grows]]
+places = "rocks"
+kinds = ["rock_1", "rock_2", "rock_3", "rock_4"]
+chance = 0.5
+per_tile = 2
+spread = 0.42
+size = [0.4, 1.0]
+stretch = [0.75, 1.0]
+tint = [0.8, 1.05]
+cover = 0.09
+patch = 2.4
+edge = 0.6
+
+# Fallen branches under moss.
+[[land.grows]]
+places = "branches"
+kinds = ["branch_1", "branch_2"]
+chance = 0.5
+per_tile = 1
+spread = 0.4
+size = [0.7, 1.15]
+tint = [0.8, 1.1]
+cover = 0.07
+patch = 2.2
+edge = 0.6
+
+[[land]]
+key = "burning"
+name = "Burning land"
+uk = "Палаюча земля"
+letter = "b"
+
+# Even, rough black rock, lava flowing in a few cracks (how it flows: `lava_heat`
+# in shaders/ground.wgsl).
+[[land.ground]]
+color = "textures/lands/lava_color.webp"
+normal = "textures/lands/lava_normal.webp"
+size = 4.0
+depth = 0.1
+grain = 1.0
+glow = 1.2
+
+# Rocks and stones of its own black.
+[[land.grows]]
+places = "rocks"
+kinds = ["bare_rock_1", "bare_rock_2", "bare_rock_3", "bare_rock_4"]
+chance = 0.5
+per_tile = 2
+spread = 0.42
+size = [0.4, 1.0]
+stretch = [0.75, 1.0]
+tint = [0.8, 1.2]
+color = [0.30, 0.28, 0.285]
+cover = 0.09
+patch = 2.4
+edge = 0.6
+
+[[land.grows]]
+places = "stones"
+kinds = ["stone_1", "stone_2", "stone_3", "stone_4", "stone_5", "stone_6", "stone_7"]
+chance = 0.5
+per_tile = 4
+spread = 0.45
+size = [0.35, 0.9]
+tint = [0.8, 1.2]
+color = [0.26, 0.24, 0.24]
+cover = 0.09
+patch = 2.6
+edge = 0.6
+
+# Plants burnt down to the stem.
+[[land.grows]]
+places = "tufts"
+kinds = ["burnt_stalks_1", "burnt_stalks_2"]
+chance = 0.5
+per_tile = 5
+spread = 0.55
+size = [0.65, 1.1]
+stretch = [0.8, 1.1]
+tint = [0.8, 1.2]
+cover = 0.1
+patch = 3.0
+edge = 0.7
+
+[[land.grows]]
+places = "flowers"
+kinds = ["burnt_flowers"]
+chance = 0.6
+per_tile = 2
+spread = 0.5
+size = [0.7, 1.1]
+tint = [0.8, 1.1]
+cover = 0.07
+patch = 4.0
+edge = 0.6
+
+[[land.grows]]
+places = "stalks"
+kinds = ["burnt_stalks_1", "burnt_stalks_2"]
+chance = 0.4
+per_tile = 2
+spread = 0.45
+size = [1.0, 1.5]
+tint = [0.8, 1.2]
+cover = 0.1
+patch = 4.0
+edge = 0.6
+
+# Charred little trees, stumps and branches.
+[[land.grows]]
+places = "trees"
+kinds = ["burnt_tree_1", "burnt_tree_2", "burnt_stump"]
+chance = 0.4
+per_tile = 1
+spread = 0.4
+size = [1.0, 1.5]
+stretch = [0.9, 1.15]
+tint = [0.8, 1.15]
+cover = 0.1
+patch = 2.8
+edge = 0.6
+
+[[land.grows]]
+places = "branches"
+kinds = ["burnt_branch_1", "burnt_branch_2"]
+chance = 0.5
+per_tile = 1
+spread = 0.4
+size = [0.7, 1.15]
+tint = [0.8, 1.15]
+cover = 0.06
+patch = 2.2
+edge = 0.6
+
+[[land]]
+key = "dead"
+name = "Dead land"
+uk = "Мертва земля"
+letter = "d"
+
+# The burning land's rock gone cold and ash gray, with dried mud, pale dust
+# and a little mold on it, under creeping mist.
+[[land.ground]]
+color = "textures/lands/undead_color.webp"
+normal = "textures/lands/undead_normal.webp"
+size = 4.0
+depth = 0.1
+grain = 0.7
+mist = 0.5
+
+# Gray rocks, and in a few places bones.
+[[land.grows]]
+places = "rocks"
+kinds = ["bare_rock_1", "bare_rock_2", "bare_rock_3", "bare_rock_4"]
+chance = 0.5
+per_tile = 2
+spread = 0.42
+size = [0.4, 1.0]
+stretch = [0.75, 1.0]
+tint = [0.8, 1.1]
+color = [0.85, 0.78, 0.70]
+cover = 0.09
+patch = 2.4
+edge = 0.6
+
+[[land.grows]]
+places = "bones"
+kinds = ["skull", "skull", "bone", "bone", "bone", "ribs"]
+chance = 0.5
+per_tile = 3
+spread = 0.24
+stray = 0.25
+size = [0.8, 1.15]
+tint = [0.75, 1.05]
+cover = 0.09
+patch = 2.0
+edge = 0.6
+
+# Bare broken stalks and dry flowers where plants stood.
+[[land.grows]]
+places = "tufts"
+kinds = ["dead_stalks_1", "dead_stalks_2"]
+chance = 0.5
+per_tile = 6
+spread = 0.55
+size = [0.65, 1.15]
+stretch = [0.8, 1.15]
+tint = [0.7, 1.1]
+cover = 0.11
+patch = 3.0
+edge = 0.7
+
+[[land.grows]]
+places = "flowers"
+kinds = ["dead_flowers"]
+chance = 0.6
+per_tile = 2
+spread = 0.5
+size = [0.7, 1.15]
+tint = [0.75, 1.05]
+cover = 0.07
+patch = 4.0
+edge = 0.6
+
+[[land.grows]]
+places = "stalks"
+kinds = ["dead_stalks_1", "dead_stalks_2"]
+chance = 0.5
+per_tile = 2
+spread = 0.45
+size = [1.1, 1.6]
+tint = [0.7, 1.1]
+cover = 0.09
+patch = 4.0
+edge = 0.6
+
+# Gnarled little trees long dead, stumps, bleached branches and claws of bone.
+[[land.grows]]
+places = "trees"
+kinds = ["dead_tree_1", "dead_tree_2", "dead_stump"]
+chance = 0.4
+per_tile = 1
+spread = 0.4
+size = [1.0, 1.6]
+stretch = [0.9, 1.15]
+tint = [0.85, 1.15]
+cover = 0.12
+patch = 2.8
+edge = 0.6
+
+[[land.grows]]
+places = "branches"
+kinds = ["dead_branch_1", "dead_branch_2"]
+chance = 0.5
+per_tile = 1
+spread = 0.4
+size = [0.8, 1.3]
+tint = [0.8, 1.1]
+cover = 0.07
+patch = 2.2
+edge = 0.6
+
+[[land.grows]]
+places = "claws"
+kinds = ["claws"]
+chance = 0.35
+per_tile = 1
+spread = 0.35
+size = [0.7, 1.15]
+tint = [0.75, 1.0]
+cover = 0.05
+patch = 2.2
+edge = 0.6
+
+[[land]]
+key = "snow"
+name = "Snowy land"
+uk = "Снігова земля"
+letter = "s"
+
+# A scan of real snow, blown about by the wind.
+[[land.ground]]
+color = "textures/lands/snow_color.webp"
+normal = "textures/lands/snow_normal.webp"
+size = 4.0
+depth = 0.08
+tint = [0.78, 0.775, 0.785]
+drift = 0.4
+
+# A few groups of stones and rocks, some of them under snow, and here and there
+# lavender.
+[[land.grows]]
+places = "rocks"
+kinds = ["bare_rock_1", "bare_rock_2", "bare_rock_3", "bare_rock_4"]
+chance = 0.5
+per_tile = 2
+spread = 0.42
+size = [0.4, 1.0]
+stretch = [0.75, 1.0]
+tint = [0.85, 1.1]
+snow = 0.7
+snow_depth = [0.4, 0.8]
+cover = 0.09
+patch = 2.4
+edge = 0.6
+
+[[land.grows]]
+places = "stones"
+kinds = ["stone_1", "stone_2", "stone_3", "stone_4", "stone_5", "stone_6", "stone_7"]
+chance = 0.5
+per_tile = 4
+spread = 0.45
+size = [0.4, 1.3]
+stretch = [0.75, 0.95]
+tint = [0.95, 1.2]
+snow = 0.4
+snow_depth = [0.4, 0.8]
+cover = 0.14
+patch = 2.6
+edge = 0.6
+
+[[land.grows]]
+places = "lavender"
+kinds = ["lavender"]
+chance = 0.55
+per_tile = 5
+spread = 0.13
+stray = 0.35
+size = [0.65, 1.15]
+stretch = [0.95, 1.1]
+tint = [1.0, 1.25]
+snow = 0.4
+snow_depth = [0.3, 0.7]
+cover = 0.08
+patch = 2.4
+edge = 0.6
+
+# Now and then a snowstorm gathers over a random place of the land, blows for `seconds`,
+# drifting slowly with the wind, and dies down; then it is quiet for `calm` seconds. Its
+# `radius` is in tiles, `flakes` is how many fly over each tile. The pairs are the least and
+# the most, drawn at random each time. One land may have them.
+[land.snowstorms]
+radius = [3.6, 5.4]
+seconds = [16.0, 26.0]
+calm = [25.0, 60.0]
+flakes = 50.0
+
+[[land]]
+key = "neutral"
+name = "Neutral land"
+uk = "Нейтральна земля"
+letter = "n"
+
+# The green land's grass dried to dull olive and hay; and over it wide
+# patches still a little green.
+[[land.ground]]
+color = "textures/lands/neutral_color.webp"
+normal = "textures/lands/carpet_normal.webp"
+size = 1.7
+depth = 0.037
+
+[[land.ground]]
+color = "textures/lands/neutral_color.webp"
+normal = "textures/lands/carpet_normal.webp"
+size = 1.7
+depth = 0.037
+tint = [0.76, 0.90, 0.70]
+cover = 0.4
+patch = 3.4
+edge = 1.0
+
+# Olive tufts, a few stalks, rocks under dried moss and small stones.
+[[land.grows]]
+places = "rocks"
+kinds = ["dry_rock_1", "dry_rock_2", "dry_rock_3", "dry_rock_4"]
+chance = 0.5
+per_tile = 2
+spread = 0.42
+size = [0.4, 1.0]
+stretch = [0.75, 1.0]
+tint = [0.65, 0.9]
+cover = 0.09
+patch = 2.4
+edge = 0.6
+
+[[land.grows]]
+places = "stones"
+kinds = ["stone_1", "stone_2", "stone_3", "stone_4", "stone_5", "stone_6", "stone_7"]
+chance = 0.5
+per_tile = 4
+spread = 0.45
+size = [0.35, 0.9]
+tint = [0.7, 1.0]
+color = [1.0, 0.85, 0.62]
+cover = 0.06
+patch = 2.6
+edge = 0.6
+
+[[land.grows]]
+places = "tufts"
+kinds = ["lawn"]
+chance = 0.5
+per_tile = 9
+spread = 0.6
+size = [0.45, 0.85]
+tint = [0.55, 0.9]
+color = [0.60, 0.37, 0.95]
+cover = 0.17
+patch = 3.0
+edge = 0.7
+
+[[land.grows]]
+places = "stalks"
+kinds = ["tall_grass"]
+chance = 0.6
+per_tile = 3
+spread = 0.45
+size = [0.7, 1.15]
+tint = [0.8, 1.1]
+color = [1.2, 1.05, 0.75]
+cover = 0.14
+patch = 4.0
+edge = 0.6
+
+# A dry branch here and there.
+[[land.grows]]
+places = "branches"
+kinds = ["dead_branch_1", "dead_branch_2"]
+chance = 0.5
+per_tile = 1
+spread = 0.4
+size = [0.7, 1.15]
+tint = [0.75, 1.0]
+color = [1.0, 0.85, 0.62]
+cover = 0.04
+patch = 2.2
+edge = 0.6
+
+[[land]]
+key = "autumn"
+name = "Autumn land"
+uk = "Осіння земля"
+letter = "a"
+
+# The green land's grass turned russet, orange and gold; and over it wide
+# patches of the same grass still olive.
+[[land.ground]]
+color = "textures/lands/autumn_color.webp"
+normal = "textures/lands/carpet_normal.webp"
+size = 1.7
+depth = 0.037
+
+[[land.ground]]
+color = "textures/lands/autumn_color.webp"
+normal = "textures/lands/carpet_normal.webp"
+size = 1.7
+depth = 0.037
+tint = [0.66, 0.92, 0.75]
+cover = 0.45
+patch = 3.2
+edge = 1.0
+
+# Golden stalks, and rocks whose moss has turned with the grass.
+[[land.grows]]
+places = "rocks"
+kinds = ["dry_rock_1", "dry_rock_2", "dry_rock_3", "dry_rock_4"]
+chance = 0.5
+per_tile = 2
+spread = 0.42
+size = [0.4, 1.0]
+stretch = [0.75, 1.0]
+tint = [0.65, 0.9]
+color = [1.15, 0.86, 0.58]
+cover = 0.09
+patch = 2.4
+edge = 0.6
+
+[[land.grows]]
+places = "stalks"
+kinds = ["tall_grass"]
+chance = 0.7
+per_tile = 3
+spread = 0.45
+size = [0.7, 1.2]
+tint = [0.8, 1.1]
+color = [1.6, 0.95, 0.55]
+cover = 0.16
+patch = 4.0
+edge = 0.6
+
+# Fallen branches, and leaves the wind has blown together.
+[[land.grows]]
+places = "branches"
+kinds = ["autumn_branch_1", "autumn_branch_2"]
+chance = 0.5
+per_tile = 1
+spread = 0.4
+size = [0.7, 1.15]
+tint = [0.8, 1.1]
+cover = 0.08
+patch = 2.2
+edge = 0.6
+
+[[land.grows]]
+places = "leaves"
+kinds = ["leaves_1", "leaves_1", "leaves_2"]
+chance = 0.6
+per_tile = 2
+spread = 0.5
+size = [0.7, 1.2]
+tint = [0.6, 0.95]
+color = [0.92, 0.90, 0.72]
+cover = 0.16
+patch = 2.6
+edge = 0.7

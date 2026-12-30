@@ -15,11 +15,12 @@ use super::figure::FigureKind;
 use super::squad::LANES;
 use super::training::{Pupil, Standing, Trainee};
 use crate::engine::render::ui_renderer::{
-    LabelId, SpriteMaterial, TextAlign, TextStyle, TextureSetId, UiFrame, UiRenderer,
+    LabelId, SpriteMaterial, TextAlign, TextStyle, UiFrame, UiRenderer,
 };
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, HitShape, HitTarget, topmost_hit};
 use crate::game::locale::Language;
+use crate::game::menus::gothic::Portrait;
 use crate::game::menus::widgets::{
     self, FULL_UV, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette,
     push_flat, push_image,
@@ -91,14 +92,15 @@ pub struct TrainingView {
     /// Texts the labels show now, in [`Self::labels`] order.
     shown: Vec<String>,
     back: StoneButton,
-    /// As last refreshed: the hero and its fighters, and the treasury's gold.
+    /// As last refreshed: what the hero is called, it and its fighters, and the treasury's
+    /// gold.
+    hero: String,
     pupils: Vec<Pupil>,
     treasury_gold: u32,
     /// What the last lesson did, until the next click.
     note: Option<String>,
     scale: f32,
     origin: [f32; 2],
-    viewport: [f32; 2],
 }
 
 impl TrainingView {
@@ -123,12 +125,12 @@ impl TrainingView {
             states: [(); ROWS].map(|_| renderer.create_label("", centered)),
             shown: Vec::new(),
             back,
+            hero: String::new(),
             pupils: Vec::new(),
             treasury_gold: 0,
             note: None,
             scale: 1.0,
             origin: [0.0; 2],
-            viewport: [0.0; 2],
         };
         view.shown = vec![String::new(); view.labels().count()];
         view
@@ -154,9 +156,12 @@ impl TrainingView {
         self.note = Some(text);
     }
 
-    /// The hero and its fighters with their lessons (see [`super::training::pupils`]),
-    /// and the treasury's `gold`.
-    pub fn refresh(&mut self, mut pupils: Vec<Pupil>, gold: u32) {
+    /// The hero, called `hero`, and its fighters with their lessons (see
+    /// [`super::training::pupils`]), and the treasury's `gold`.
+    pub fn refresh(&mut self, hero: &str, mut pupils: Vec<Pupil>, gold: u32) {
+        if self.hero != hero {
+            hero.clone_into(&mut self.hero);
+        }
         pupils.truncate(ROWS);
         self.pupils = pupils;
         self.treasury_gold = gold;
@@ -164,7 +169,6 @@ impl TrainingView {
 
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2], kit: &UiKit) {
         self.scale = scale;
-        self.viewport = viewport;
         self.origin = canvas_origin(scale, viewport);
         let [w, h] = STONE_BUTTON_SIZE;
         let rect = self.at(CENTER_X - w / 2.0, BACK_TOP, w, h);
@@ -212,19 +216,13 @@ impl TrainingView {
         frame: &mut UiFrame,
         kit: &UiKit,
         hovered: Option<usize>,
-        portraits: &[(&'static FigureKind, TextureSetId)],
+        portraits: &[(&'static FigureKind, Portrait)],
     ) {
         if !self.open {
             return;
         }
         let scale = self.scale;
         let language = self.language;
-        push_flat(
-            &mut frame.group_sprites,
-            kit,
-            Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
-            palette::OVERLAY,
-        );
 
         // Texts: set again only when they change.
         let mut texts = vec![
@@ -235,7 +233,9 @@ impl TrainingView {
         ];
         let pupil = |index: usize| self.pupils.get(index);
         texts.extend(
-            (0..ROWS).map(|index| pupil(index).map_or_else(String::new, |p| name(p, language))),
+            (0..ROWS).map(|index| {
+                pupil(index).map_or_else(String::new, |p| name(p, &self.hero, language))
+            }),
         );
         texts.extend((0..ROWS).map(|index| {
             pupil(index).map_or_else(String::new, |p| {
@@ -289,7 +289,7 @@ impl TrainingView {
             let portrait = portraits
                 .iter()
                 .find(|(known, _)| std::ptr::eq(*known, pupil.kind))
-                .map(|(_, texture)| *texture);
+                .map(|(_, portrait)| portrait.picture);
             match portrait {
                 Some(texture) => push_image(
                     &mut frame.group_sprites,
@@ -336,13 +336,17 @@ impl TrainingView {
     }
 }
 
-/// A pupil's name, level and experience: "Aegis Knight · Level 1 · 30 / 100".
-fn name(pupil: &Pupil, language: Language) -> String {
+/// A pupil's name (`hero` the hero's), level and experience: "Aegis Knight · Level 1 · 30 /
+/// 100".
+fn name(pupil: &Pupil, hero: &str, language: Language) -> String {
     let rank = pupil.rank;
     let needed = experience::needed(pupil.kind, rank.level);
     format!(
         "{} · {}",
-        language.tr(pupil.kind.name),
+        match pupil.trainee {
+            Trainee::Hero => hero,
+            Trainee::Unit(_) => language.tr(pupil.kind.name),
+        },
         language.rank(rank.level, rank.experience, needed)
     )
 }
@@ -394,7 +398,15 @@ mod tests {
         );
         let english = Language::English;
         let hero = &pupils[0];
-        assert_eq!(name(hero, english), "Paladin · Level 1 · 40 / 150");
+        let called = "Paladin the Bold";
+        assert_eq!(
+            name(hero, called, english),
+            "Paladin the Bold · Level 1 · 40 / 150"
+        );
+        assert_eq!(
+            name(&pupils[1], called, english),
+            "Aegis Knight · Level 1 · 30 / 100"
+        );
         assert_eq!(
             english.lesson(hero.lesson.points, &grows_into(hero.lesson.growth, english)),
             "+110 experience → level 2"

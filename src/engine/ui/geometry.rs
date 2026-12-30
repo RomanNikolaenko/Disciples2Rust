@@ -75,6 +75,17 @@ impl NineSliceLayout {
         } else {
             1.0
         };
+        Self::with_border_scale(rect, texture_size, borders, scale)
+    }
+
+    /// The same with borders drawn `scale` pixels to a texel whatever the rectangle's
+    /// height: for frames of any shape, whose middle stretches both ways.
+    pub fn with_border_scale(
+        rect: Rect,
+        texture_size: [f32; 2],
+        borders: NineSlice,
+        scale: f32,
+    ) -> Self {
         let (xs, us) = axis_stops(
             rect.x,
             rect.w,
@@ -216,6 +227,20 @@ mod tests {
         assert!(rect.contains(39.9, 59.9));
         assert!(!rect.contains(40.0, 30.0));
         assert!(!rect.contains(15.0, 60.0));
+    }
+
+    #[test]
+    fn a_frame_keeps_its_borders_whatever_its_shape() {
+        for size in [[600.0, 200.0], [200.0, 600.0]] {
+            let rect = Rect::new(10.0, 20.0, size[0], size[1]);
+            let layout = NineSliceLayout::with_border_scale(rect, [512.0, 128.0], BORDERS, 0.5);
+            let [u, v] = layout.texel_at(20.0, 28.0).unwrap();
+            assert!(approx(u, 20.0) && approx(v, 16.0), "{size:?}: {u}, {v}");
+            let [u, v] = layout
+                .texel_at(10.0 + size[0] / 2.0, 20.0 + size[1] / 2.0)
+                .unwrap();
+            assert!(approx(u, 256.0) && approx(v, 64.0), "{size:?}: {u}, {v}");
+        }
     }
 
     #[test]

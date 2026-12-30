@@ -15,7 +15,7 @@ use crate::game::locale::Language;
 const CREDITS: [(&str, &[&str]); 4] = [
     ("GAME DESIGN", &["Roman Nikolaienko"]),
     ("PROGRAMMING", &["Roman Nikolaienko"]),
-    ("ART", &["Roman Nikolaienko", "Quixel Megascans"]),
+    ("ART", &["Roman Nikolaienko"]),
     ("SOUND DESIGN", &["Roman Nikolaienko", "Freesound.org"]),
 ];
 

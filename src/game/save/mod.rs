@@ -61,6 +61,8 @@
 //! - 21: diplomacy between the two sides (`diplomacy`): war, peace or an alliance and
 //!   the day it began, war declared and by whom, an offer waiting for its answer and
 //!   the news a side is yet to learn. An older save loads at war, nothing under way.
+//! - 22: a figure's own `name`, given by the player. In an older save everyone goes by its
+//!   kind's.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -70,7 +72,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Current format version, written on save.
-pub const SAVE_VERSION: u32 = 21;
+pub const SAVE_VERSION: u32 = 22;
 const AUTOSAVE: &str = "autosave.toml";
 const PREFIX: &str = "save-";
 const EXTENSION: &str = "toml";
@@ -273,6 +275,9 @@ pub struct SavedCapital {
 pub struct SavedFigure {
     /// The kind, as maps name it (see `game::world::figure::kind_named`).
     pub kind: String,
+    /// What the player calls it, if not by its kind's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub tile: [usize; 2],
     pub player: bool,
     /// Nobody's: a guard that never leaves its tile (a figure neither the player's nor
@@ -647,6 +652,7 @@ mod tests {
             figures: vec![
                 SavedFigure {
                     kind: "paladin".into(),
+                    name: Some("Морґул \"Сірий\"".into()),
                     tile: [24, 24],
                     player: true,
                     neutral: false,
@@ -680,6 +686,7 @@ mod tests {
                 },
                 SavedFigure {
                     kind: "aegis_knight".into(),
+                    name: None,
                     tile: [30, 22],
                     player: false,
                     neutral: true,

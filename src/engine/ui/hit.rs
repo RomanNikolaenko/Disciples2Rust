@@ -52,6 +52,8 @@ impl AlphaMask {
 pub enum HitShape<'a> {
     /// The whole rectangle (e.g. a slider track with padding).
     Rectangle(Rect),
+    /// The ellipse filling the rectangle (a round button).
+    Ellipse(Rect),
     /// Only texels whose alpha reaches `threshold`, mapped through the 9-slice layout the
     /// widget is drawn with. `mask` is the shape mask, not the glow mask.
     Alpha {
@@ -62,9 +64,15 @@ pub enum HitShape<'a> {
 }
 
 impl HitShape<'_> {
-    fn contains(&self, x: f32, y: f32) -> bool {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
         match *self {
             Self::Rectangle(rect) => rect.contains(x, y),
+            Self::Ellipse(rect) => {
+                let across = (x - rect.x - rect.w / 2.0) / (rect.w / 2.0);
+                let down = (y - rect.y - rect.h / 2.0) / (rect.h / 2.0);
+                // (An empty rectangle gives no number, and holds nothing.)
+                across * across + down * down < 1.0
+            }
             Self::Alpha {
                 layout,
                 mask,
@@ -178,6 +186,23 @@ mod tests {
         assert_eq!(mask.alpha_at(1.5, 1.5), 255);
         assert_eq!(mask.alpha_at(-3.0, 9.0), 0);
         assert_eq!(mask.alpha_at(99.0, 0.0), 255);
+    }
+
+    #[test]
+    fn a_round_shape_leaves_its_corners_to_what_is_behind() {
+        let round = |rect| {
+            [HitTarget {
+                id: 3,
+                shape: HitShape::Ellipse(rect),
+                interactive: true,
+            }]
+        };
+        let rect = Rect::new(10.0, 10.0, 80.0, 80.0);
+        assert_eq!(topmost_hit(round(rect), 50.0, 50.0), Hit::Interactive(3));
+        assert_eq!(topmost_hit(round(rect), 50.0, 11.0), Hit::Interactive(3));
+        assert_eq!(topmost_hit(round(rect), 14.0, 14.0), Hit::Nothing);
+        let empty = Rect::new(10.0, 10.0, 0.0, 0.0);
+        assert_eq!(topmost_hit(round(empty), 10.0, 10.0), Hit::Nothing);
     }
 
     #[test]

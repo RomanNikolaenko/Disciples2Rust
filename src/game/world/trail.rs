@@ -1,60 +1,95 @@
 //! How a planned way is drawn over the map: dashes that march from the figure towards the
-//! goal, a numbered diamond where each turn's walk ends, and a ring round the goal.
+//! goal, a diamond on each tile between them, and over each step the movement points the
+//! way there takes in all. What this turn's points do not reach is gray. (The circles at
+//! its ends lie on the ground: see [`super::rune_circle`].)
 //!
-//! The look (marching dashes with a dark outline, diamonds with the turns' numbers, the
-//! ellipse at the goal) follows Gallean's path overlay (Apache-2.0, see
-//! licenses/GALLEAN.md).
+//! The look and what the numbers count follow Gallean's (WorldPathGeometry, its path
+//! overlay and theme; Apache-2.0, see licenses/GALLEAN.md), whose lengths were set for a map
+//! of [`UNITS_PER_TILE`] pixels a tile.
+
+use std::f32::consts::{SQRT_2, TAU};
 
 use glam::{Vec2, Vec3};
 
 use super::figure;
 use super::marks::{self, Marks};
 use super::relief::Relief;
+use super::rune_circle::{self, Tells};
 use crate::engine::render::ui_renderer::{LabelId, TextAlign, TextStyle, UiFrame, UiRenderer};
-use crate::engine::scene::iso_camera::{IsoCamera, PITCH};
+use crate::engine::scene::iso_camera::IsoCamera;
 use crate::engine::ui::geometry::Rect;
 use crate::game::menus::widgets;
 
-/// A dash and the gap after it, the stroke's width and its outline's (reference px), and
-/// how fast the dashes march (reference px a second).
-const DASH: f32 = 11.0;
-const GAP: f32 = 8.0;
-const WIDTH: f32 = 3.4;
-const OUTLINE: f32 = 6.2;
-const MARCH: f32 = 16.0;
+/// Lengths below are in units: this many of them are a tile's width on the screen, until
+/// the view comes so near that one would be larger than the second (reference px).
+const UNITS_PER_TILE: f32 = 64.0;
+const LARGEST_UNIT: f32 = 3.0;
+/// A dash and the gap after it, the stroke's width, that of its bright middle and its
+/// outline's, how far the outline sticks out at the ends, and how fast the dashes march (a
+/// second).
+const DASH: f32 = 4.0;
+const GAP: f32 = 3.0;
+const WIDTH: f32 = 1.6;
+const MIDDLE: f32 = 0.7;
+const OUTLINE: f32 = 2.8;
+const OVERHANG: f32 = 0.4;
+const MARCH: f32 = 6.0;
 /// The line is cut into this many pieces a step, to follow the relief.
 const PIECES: usize = 4;
-/// The numbered diamond's side: a share of a tile's width on screen, kept between two
-/// sizes (reference px); and the number's height, a share of it.
-const STOP: (f32, [f32; 2]) = (0.5, [26.0, 60.0]);
-const NUMBER: f32 = 0.42;
-/// The ring round the goal: its width in tiles.
-const GOAL: f32 = 0.95;
-/// Colors (sRGB): steps taken this turn and later, an attack's ring, the outlines and
-/// the numbers.
-const NOW: [u8; 4] = [246, 206, 120, 245];
-const LATER: [u8; 4] = [204, 122, 92, 235];
-const ATTACK: [u8; 4] = [232, 74, 48, 245];
-const RIM: [u8; 4] = [24, 16, 8, 200];
-const DIGITS: [u8; 4] = [30, 20, 10, 255];
+/// A diamond's size, its outline's width, and how large its layers are, from the rim in:
+/// the change from the outer color to the inner, the dark ground, and the middle.
+const DIAMOND: Vec2 = Vec2::new(13.2, 10.4);
+const DIAMOND_OUTLINE: f32 = 2.6;
+const DIAMOND_LAYERS: [f32; 3] = [0.8, 0.55, 0.25];
+/// The dashes keep this far from a diamond's middle, and from the circles at the way's
+/// start and end (shares of a circle's radius).
+const CLEAR_OF_DIAMOND: f32 = 9.0;
+const CLEAR_OF_CIRCLES: [f32; 2] = [0.5625, 0.6875];
+/// A number's size and its outline's reach, and the gap between it and what is under it.
+const NUMBER: f32 = 9.0;
+const NUMBER_OUTLINE: f32 = 1.2;
+const NUMBER_GAP: f32 = 2.0;
+/// How high the digits are (a share of the text's size).
+const DIGITS_HEIGHT: f32 = 0.73;
+/// Colors (sRGB): the outlines, and the ground within a diamond. The others are the
+/// circles' (see [`Tells::colors`]).
+const RIM: [u8; 4] = [30, 21, 12, 210];
+const GROUND: [u8; 4] = [56, 40, 24, 255];
 
-/// A way to draw.
-pub struct Trail<'a> {
-    /// Its tiles, the figure's own first.
-    pub tiles: &'a [(usize, usize)],
-    /// The turn each of its steps is taken in, 0 now (see
-    /// [`super::turns::turns_of_steps`]).
-    pub turns: &'a [u32],
-    /// It ends in an attack.
-    pub attack: bool,
+/// One step of a way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    /// Where it leads.
+    pub tile: (usize, usize),
+    /// The movement points of the way up to its end.
+    pub spent: u32,
+    /// What its colors tell: [`Tells::Goal`], [`Tells::Attack`] or [`Tells::Later`].
+    pub tells: Tells,
+}
+
+/// The steps along `tiles` (the figure's own first), costing `costs` and taken in `turns`
+/// (0: this one; see [`super::turns::turns_of_steps`]); at the end it may be to `attack`.
+pub fn steps(tiles: &[(usize, usize)], costs: &[u32], turns: &[u32], attack: bool) -> Vec<Step> {
+    let mut spent = 0_u32;
+    (tiles.iter().skip(1).zip(costs).zip(turns))
+        .map(|((&tile, &cost), &turn)| {
+            spent = spent.saturating_add(cost);
+            let tells = match (turn, attack) {
+                (0, false) => Tells::Goal,
+                (0, true) => Tells::Attack,
+                _ => Tells::Later,
+            };
+            Step { tile, spent, tells }
+        })
+        .collect()
 }
 
 /// Draws ways; keeps the numbers' labels and the march's time.
 #[derive(Debug, Default)]
 pub struct TrailView {
-    /// Label `n` reads `n + 1`.
+    /// One a step.
     numbers: Vec<LabelId>,
-    /// How far the dashes have marched, reference px (within one dash and gap).
+    /// How far the dashes have marched, units (within one dash and gap).
     marched: f32,
 }
 
@@ -65,176 +100,143 @@ impl TrailView {
         }
     }
 
+    /// The way from the tile `from` along `steps`.
     pub fn draw(
         &mut self,
         renderer: &mut UiRenderer,
         frame: &mut UiFrame,
         marks: &Marks,
-        view: (&IsoCamera, &Relief),
+        (camera, relief): (&IsoCamera, &Relief),
         scale: f32,
-        trail: &Trail<'_>,
+        (from, steps): ((usize, usize), &[Step]),
     ) {
-        let (camera, relief) = view;
         let on_screen = |point: Vec2| {
             camera.point_to_screen(Vec3::new(point.x, relief.height(point.x, point.y), point.y))
         };
+        // How large a tile is on the screen, seen from its corner as the map usually is.
+        let unit = (camera.zoom() * SQRT_2 / UNITS_PER_TILE).min(LARGEST_UNIT * scale);
         let viewport = camera.viewport();
-        let visible = |at: Vec2, margin: f32| {
-            at.cmpge(Vec2::splat(-margin)).all() && at.cmple(viewport + margin).all()
-        };
-        let Some(&goal) = trail.tiles.last() else {
-            return;
-        };
+        let margin = Vec2::splat(DIAMOND.x.max(3.0 * NUMBER) * unit);
+        let visible =
+            |low: Vec2, high: Vec2| high.cmpge(-margin).all() && low.cmple(viewport + margin).all();
+        let last = steps.len().saturating_sub(1);
+        let sprites = &mut frame.group_sprites;
 
-        // The goal's ring lies on the ground, under the dashes.
-        let color_of = |turn: u32| if turn == 0 { NOW } else { LATER };
-        let last_turn = trail.turns.last().copied().unwrap_or(0);
-        let goal_at = on_screen(figure::tile_center(goal));
-        let across = camera.zoom() * GOAL;
-        let ring = Vec2::new(across, across * PITCH.sin());
-        if visible(goal_at, across) {
-            let color = if trail.attack {
-                ATTACK
-            } else {
-                color_of(last_turn)
-            };
-            let sprites = &mut frame.group_sprites;
-            marks::push_mark(sprites, marks.ring, goal_at, ring * 1.06, RIM);
-            marks::push_mark(sprites, marks.ring, goal_at, ring, color);
-        }
-
-        // The line over the ground, each piece with the step it belongs to.
-        let mut line = Vec::with_capacity(trail.tiles.len() * PIECES);
-        for (step, pair) in trail.tiles.windows(2).enumerate() {
-            let [from, to] = [pair[0], pair[1]].map(figure::tile_center);
-            for piece in 0..PIECES {
-                let t = piece as f32 / PIECES as f32;
-                line.push((on_screen(from.lerp(to, t)), step));
-            }
-        }
-        line.push((goal_at, trail.tiles.len().saturating_sub(2)));
-        let marching = dashes(
-            &line,
-            DASH * scale,
-            GAP * scale,
-            self.marched * scale,
-            |a, b| visible((a + b) / 2.0, a.distance(b) + DASH * scale),
-        );
-        for (width, outline) in [(OUTLINE * scale, true), (WIDTH * scale, false)] {
-            // The outline sticks out past the dash's ends as well.
-            let more = if outline {
-                (OUTLINE - WIDTH) / 2.0 * scale
-            } else {
-                0.0
-            };
-            for dash in &marching {
-                let along = (dash.to - dash.from).normalize_or_zero() * more;
-                let turn = trail.turns.get(dash.step).copied().unwrap_or(0);
-                marks::push_line(
-                    &mut frame.group_sprites,
-                    marks.line,
-                    [dash.from - along, dash.to + along],
-                    width,
-                    if outline { RIM } else { color_of(turn) },
-                );
-            }
-        }
-
-        // Where each turn's walk ends, its number; a way walked at once needs none.
-        if last_turn == 0 {
-            return;
-        }
-        let (share, [low, high]) = STOP;
-        let stop = (camera.zoom() * share).clamp(low * scale, high * scale);
-        for (index, &turn) in trail.turns.iter().enumerate() {
-            if trail.turns.get(index + 1) == Some(&turn) {
+        let mut start = figure::tile_center(from);
+        for (index, step) in steps.iter().enumerate() {
+            let (a, b) = (start, figure::tile_center(step.tile));
+            start = b;
+            let (seen_a, seen_b) = (on_screen(a), on_screen(b));
+            if !visible(seen_a.min(seen_b), seen_a.max(seen_b)) {
                 continue;
             }
-            let Some(&tile) = trail.tiles.get(index + 1) else {
-                break;
+            let clear = |circle: Option<f32>| match circle {
+                Some(share) => share * rune_circle::RADIUS / a.distance(b),
+                None => CLEAR_OF_DIAMOND * unit / seen_a.distance(seen_b),
             };
-            let at = on_screen(figure::tile_center(tile));
-            if !visible(at, stop) {
+            let [first, end] = CLEAR_OF_CIRCLES;
+            let begins = clear((index == 0).then_some(first));
+            let ends = 1.0 - clear((index == last).then_some(end));
+            // (Not a number, too: seen from beside, a step along the view has no length.)
+            if begins.is_nan() || ends.is_nan() || begins >= ends {
                 continue;
             }
-            let sprites = &mut frame.group_sprites;
-            marks::push_mark(sprites, marks.diamond, at, Vec2::splat(stop), RIM);
-            marks::push_mark(
-                sprites,
-                marks.diamond,
-                at,
-                Vec2::splat(stop * 0.84),
-                color_of(turn),
-            );
-            let label = self.number(renderer, turn as usize);
-            let size = (stop * NUMBER).round();
-            widgets::push_label(
-                frame,
-                label,
-                Rect::new(
-                    (at.x - stop / 2.0).round(),
-                    (at.y - size * 0.62).round(),
-                    stop.round(),
-                    (size * 1.3).round(),
-                ),
-                size,
-                DIGITS,
-                false,
-            );
+            let line: Vec<Vec2> = (0..=PIECES)
+                .map(|piece| begins + (ends - begins) * piece as f32 / PIECES as f32)
+                .map(|along| on_screen(a.lerp(b, along)))
+                .collect();
+            let marching = dashes(&line, DASH * unit, GAP * unit, self.marched * unit);
+            let [inner, outer] = step.tells.colors();
+            for (width, color, more) in [
+                (OUTLINE, RIM, OVERHANG),
+                (WIDTH, outer, 0.0),
+                (MIDDLE, inner, 0.0),
+            ] {
+                for &[from, to] in &marching {
+                    let more = (to - from).normalize_or_zero() * more * unit;
+                    let stroke = [from - more, to + more];
+                    marks::push_line(sprites, marks.line, stroke, width * unit, color);
+                }
+            }
         }
-    }
 
-    /// The label of turn `turn` (0: this one, "1").
-    fn number(&mut self, renderer: &mut UiRenderer, turn: usize) -> LabelId {
-        while self.numbers.len() <= turn {
-            let text = (self.numbers.len() + 1).to_string();
-            self.numbers.push(renderer.create_label(
-                &text,
-                TextStyle {
-                    bold: true,
-                    align: TextAlign::Center,
-                },
-            ));
+        for step in &steps[..last] {
+            let at = on_screen(figure::tile_center(step.tile));
+            if !visible(at, at) {
+                continue;
+            }
+            let [inner, outer] = step.tells.colors();
+            let [change, ground, middle] = DIAMOND_LAYERS;
+            let mut soft = inner;
+            soft[3] /= 2;
+            let outlined = DIAMOND + DIAMOND_OUTLINE * SQRT_2;
+            for (size, color) in [
+                (outlined, RIM),
+                (DIAMOND, outer),
+                (DIAMOND * change, soft),
+                (DIAMOND * ground, GROUND),
+                (DIAMOND * middle, inner),
+            ] {
+                marks::push_mark(sprites, marks.diamond, at, size * unit, color);
+            }
         }
-        self.numbers[turn]
+
+        while self.numbers.len() < steps.len() {
+            let style = TextStyle {
+                bold: false,
+                align: TextAlign::Center,
+            };
+            self.numbers.push(renderer.create_label("", style));
+        }
+        let size = (NUMBER * unit).round();
+        for (index, (step, &label)) in steps.iter().zip(&self.numbers).enumerate() {
+            let middle = figure::tile_center(step.tile);
+            let at = on_screen(middle);
+            if !visible(at, at) {
+                continue;
+            }
+            // How far up the screen what it stands over reaches.
+            let under = if index == last {
+                let radius = CLEAR_OF_CIRCLES[1] * rune_circle::RADIUS;
+                let [across, down] =
+                    [Vec2::X, Vec2::Y].map(|way| on_screen(middle + way * radius).y - at.y);
+                across.hypot(down)
+            } else {
+                DIAMOND.y / 2.0 * unit
+            };
+            let line = at.y - under - NUMBER_GAP * unit - DIGITS_HEIGHT * size / 2.0;
+            let rect = Rect::new(
+                at.x - 2.0 * size,
+                line - 0.65 * size,
+                4.0 * size,
+                1.3 * size,
+            );
+            renderer.set_label_text(label, &step.spent.to_string());
+            for way in 0..8 {
+                let off = Vec2::from_angle(way as f32 / 8.0 * TAU) * NUMBER_OUTLINE * unit;
+                let rect = Rect::new(rect.x + off.x, rect.y + off.y, rect.w, rect.h);
+                widgets::push_label(frame, label, rect, size, RIM, false);
+            }
+            let [color, _] = step.tells.colors();
+            widgets::push_label(frame, label, rect, size, color, false);
+        }
     }
 }
 
-/// One dash of a line, and the step it lies on (where it starts).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Dash {
-    from: Vec2,
-    to: Vec2,
-    step: usize,
-}
-
-/// `line` (its points, each with the step its piece ahead belongs to) cut into dashes
-/// `dash` long and `gap` apart, moved `marched` along it. Pieces `shown` says no to have
-/// none (they keep their length, so the dashes elsewhere stay put).
-fn dashes(
-    line: &[(Vec2, usize)],
-    dash: f32,
-    gap: f32,
-    marched: f32,
-    shown: impl Fn(Vec2, Vec2) -> bool,
-) -> Vec<Dash> {
+/// `line` cut into dashes `dash` long and `gap` apart, moved `marched` along it.
+fn dashes(line: &[Vec2], dash: f32, gap: f32, marched: f32) -> Vec<[Vec2; 2]> {
     let period = dash + gap;
-    let mut found: Vec<Dash> = Vec::new();
-    if dash.is_nan() || dash <= 0.0 || gap.is_nan() || gap < 0.0 || !marched.is_finite() {
+    let mut found: Vec<[Vec2; 2]> = Vec::new();
+    if dash.is_nan() || dash <= 0.0 || gap.is_nan() || gap <= 0.0 || !marched.is_finite() {
         return found;
     }
     // Where the piece starts in the pattern: 0..dash inside a dash, then the gap.
     let mut along = (-marched).rem_euclid(period);
     let mut open = false;
     for pair in line.windows(2) {
-        let ((from, step), (to, _)) = (pair[0], pair[1]);
+        let (from, to) = (pair[0], pair[1]);
         let length = from.distance(to);
         if !length.is_finite() || length <= 0.0 {
-            continue;
-        }
-        if !shown(from, to) {
-            along = (along + length).rem_euclid(period);
-            open = false;
             continue;
         }
         let direction = (to - from) / length;
@@ -247,12 +249,8 @@ fn dashes(
                 let (a, b) = (from + direction * at, from + direction * end);
                 match found.last_mut().filter(|_| open) {
                     // A dash round a bend of the line goes straight across it.
-                    Some(last) => last.to = b,
-                    None => found.push(Dash {
-                        from: a,
-                        to: b,
-                        step,
-                    }),
+                    Some(last) => last[1] = b,
+                    None => found.push([a, b]),
                 }
             }
             let whole = at + left <= length;
@@ -264,9 +262,6 @@ fn dashes(
             // Cut by the piece's end, the dash goes on in the next one.
             open = inside && !whole;
             at = end;
-            if gap <= 0.0 && along >= period {
-                along = 0.0;
-            }
         }
     }
     found
@@ -276,54 +271,58 @@ fn dashes(
 mod tests {
     use super::*;
 
-    fn all(_: Vec2, _: Vec2) -> bool {
-        true
+    #[test]
+    fn steps_count_the_points_of_the_whole_way() {
+        let tiles = [(1, 1), (2, 1), (3, 2), (4, 2)];
+        let (costs, turns) = ([10, 15, 10], [0, 0, 1]);
+        let told = |attack| {
+            steps(&tiles, &costs, &turns, attack)
+                .iter()
+                .map(|step| (step.tile, step.spent, step.tells))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            told(false),
+            [
+                ((2, 1), 10, Tells::Goal),
+                ((3, 2), 25, Tells::Goal),
+                ((4, 2), 35, Tells::Later),
+            ]
+        );
+        // An attack is red as far as this turn goes.
+        assert_eq!(told(true)[1], ((3, 2), 25, Tells::Attack));
+        assert_eq!(told(true)[2].2, Tells::Later);
+        assert!(steps(&tiles[..1], &[], &[], false).is_empty());
+        assert!(steps(&[], &[], &[], true).is_empty());
     }
 
     #[test]
     fn dashes_repeat_along_the_line_and_march() {
-        let line = [(Vec2::ZERO, 0), (Vec2::new(40.0, 0.0), 0)];
-        let found = dashes(&line, 6.0, 4.0, 0.0, all);
+        let line = [Vec2::ZERO, Vec2::new(40.0, 0.0)];
+        let found = dashes(&line, 6.0, 4.0, 0.0);
         assert_eq!(found.len(), 4);
-        assert_eq!((found[1].from.x, found[1].to.x), (10.0, 16.0));
+        assert_eq!(found[1].map(|end| end.x), [10.0, 16.0]);
         // Marched on by 3: each starts 3 farther, the last of the one before coming in.
-        let moved = dashes(&line, 6.0, 4.0, 3.0, all);
-        assert_eq!((moved[0].from.x, moved[0].to.x), (3.0, 9.0));
-        let more = dashes(&line, 6.0, 4.0, 7.0, all);
-        assert_eq!((more[0].from.x, more[0].to.x), (0.0, 3.0));
+        let moved = dashes(&line, 6.0, 4.0, 3.0);
+        assert_eq!(moved[0].map(|end| end.x), [3.0, 9.0]);
+        let more = dashes(&line, 6.0, 4.0, 7.0);
+        assert_eq!(more[0].map(|end| end.x), [0.0, 3.0]);
         // A whole period on, it looks the same.
-        assert_eq!(dashes(&line, 6.0, 4.0, 10.0, all), found);
+        assert_eq!(dashes(&line, 6.0, 4.0, 10.0), found);
     }
 
     #[test]
-    fn a_dash_goes_round_a_bend_and_keeps_its_step() {
-        let line = [
-            (Vec2::ZERO, 0),
-            (Vec2::new(12.0, 0.0), 1),
-            (Vec2::new(12.0, 20.0), 1),
-        ];
-        let found = dashes(&line, 6.0, 4.0, 0.0, all);
-        assert_eq!(found[1].from, Vec2::new(10.0, 0.0));
-        assert!(found[1].to.abs_diff_eq(Vec2::new(12.0, 4.0), 1e-4));
-        assert_eq!((found[1].step, found[2].step), (0, 1));
-        assert!(found[2].from.abs_diff_eq(Vec2::new(12.0, 8.0), 1e-4));
-    }
+    fn a_dash_goes_round_a_bend_and_nonsense_draws_nothing() {
+        let line = [Vec2::ZERO, Vec2::new(12.0, 0.0), Vec2::new(12.0, 20.0)];
+        let found = dashes(&line, 6.0, 4.0, 0.0);
+        assert_eq!(found[1][0], Vec2::new(10.0, 0.0));
+        assert!(found[1][1].abs_diff_eq(Vec2::new(12.0, 4.0), 1e-4));
+        assert!(found[2][0].abs_diff_eq(Vec2::new(12.0, 8.0), 1e-4));
 
-    #[test]
-    fn hidden_pieces_have_none_and_nonsense_draws_nothing() {
-        let line = [
-            (Vec2::ZERO, 0),
-            (Vec2::new(25.0, 0.0), 1),
-            (Vec2::new(60.0, 0.0), 1),
-        ];
-        let whole = dashes(&line, 6.0, 4.0, 0.0, all);
-        let part = dashes(&line, 6.0, 4.0, 0.0, |from, _| from.x > 1.0);
-        assert!(part.iter().all(|dash| dash.from.x >= 25.0));
-        // The ones still shown stand where they stood.
-        assert_eq!(part.last(), whole.last());
-        assert!(dashes(&line, 0.0, 4.0, 0.0, all).is_empty());
-        assert!(dashes(&line, f32::NAN, 4.0, 0.0, all).is_empty());
-        assert!(dashes(&line[..1], 6.0, 4.0, 0.0, all).is_empty());
-        assert!(dashes(&[(Vec2::ONE, 0), (Vec2::ONE, 0)], 6.0, 4.0, 0.0, all).is_empty());
+        assert!(dashes(&line, 0.0, 4.0, 0.0).is_empty());
+        assert!(dashes(&line, f32::NAN, 4.0, 0.0).is_empty());
+        assert!(dashes(&line, 6.0, 0.0, 0.0).is_empty());
+        assert!(dashes(&line[..1], 6.0, 4.0, 0.0).is_empty());
+        assert!(dashes(&[Vec2::ONE, Vec2::ONE], 6.0, 4.0, 0.0).is_empty());
     }
 }

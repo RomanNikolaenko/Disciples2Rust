@@ -45,7 +45,7 @@ impl Treasure {
     }
 
     /// Gives what it holds, once: riches into the side's `treasury`, goods into the
-    /// hero's bag (`gear`; worn items too, to put on from the equipment screen). False
+    /// hero's bag (`gear`; worn items too, to put on in its own window). False
     /// when it was taken already.
     pub fn take(&mut self, treasury: &mut Treasury, gear: &mut Gear) -> bool {
         if self.taken {

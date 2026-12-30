@@ -14,7 +14,7 @@ use std::path::Path;
 
 use super::widgets;
 use crate::engine::assets::RgbaImage;
-use crate::engine::render::GpuContext;
+use crate::engine::render::Gpu;
 use crate::engine::render::ui_renderer::{Sprite, SpriteMaterial, TextureSetId, UiRenderer};
 use crate::engine::ui::geometry::{Rect, cover_uv};
 
@@ -55,8 +55,8 @@ pub struct MenuBackground {
 }
 
 impl MenuBackground {
-    pub fn load(gpu: &GpuContext, renderer: &mut UiRenderer, ui_dir: &Path) -> Self {
-        let (device, queue) = (gpu.device(), gpu.queue());
+    pub fn load(gpu: Gpu<'_>, renderer: &mut UiRenderer, ui_dir: &Path) -> Self {
+        let (device, queue) = (gpu.device, gpu.queue);
         let image = widgets::load_color(
             &ui_dir.join("menu_background.webp"),
             [1, 1],

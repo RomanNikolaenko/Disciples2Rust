@@ -243,7 +243,7 @@ mod tests {
         assert_eq!(treasury.gold, 500 - 185);
         assert_eq!(camp.left(), [Mercenary::new(&CRIMSON_HARBINGER, 1)]);
         let unit = &squad.units()[0];
-        assert!(std::ptr::eq(unit.kind, &UNDERDARK_BLADE_DANCER));
+        assert!(std::ptr::eq(unit.kind, *UNDERDARK_BLADE_DANCER));
         assert_eq!(unit.rank.level, 2);
         assert_eq!(unit.health, 110);
         // A blade fighter takes the front line, the leader's middle being taken.

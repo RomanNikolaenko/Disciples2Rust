@@ -14,11 +14,12 @@ use super::camps::{Camp, MOST_MERCENARIES, Mercenary};
 use super::figure::FigureKind;
 use super::hire::Standing;
 use crate::engine::render::ui_renderer::{
-    LabelId, SpriteMaterial, TextAlign, TextStyle, TextureSetId, UiFrame, UiRenderer,
+    LabelId, SpriteMaterial, TextAlign, TextStyle, UiFrame, UiRenderer,
 };
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, HitShape, HitTarget, topmost_hit};
 use crate::game::locale::Language;
+use crate::game::menus::gothic::Portrait;
 use crate::game::menus::widgets::{
     self, FULL_UV, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette,
     push_flat, push_image,
@@ -105,7 +106,6 @@ pub struct CampView {
     note: Option<String>,
     scale: f32,
     origin: [f32; 2],
-    viewport: [f32; 2],
 }
 
 impl CampView {
@@ -137,7 +137,6 @@ impl CampView {
             note: None,
             scale: 1.0,
             origin: [0.0; 2],
-            viewport: [0.0; 2],
         };
         view.shown = vec![String::new(); view.labels().count()];
         view
@@ -182,7 +181,6 @@ impl CampView {
 
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2], kit: &UiKit) {
         self.scale = scale;
-        self.viewport = viewport;
         self.origin = canvas_origin(scale, viewport);
         let [w, h] = STONE_BUTTON_SIZE;
         let rect = self.at(CENTER_X - w / 2.0, BACK_TOP, w, h);
@@ -229,19 +227,13 @@ impl CampView {
         frame: &mut UiFrame,
         kit: &UiKit,
         hovered: Option<usize>,
-        portraits: &[(&'static FigureKind, TextureSetId)],
+        portraits: &[(&'static FigureKind, Portrait)],
     ) {
         if !self.open {
             return;
         }
         let scale = self.scale;
         let language = self.language;
-        push_flat(
-            &mut frame.group_sprites,
-            kit,
-            Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
-            palette::OVERLAY,
-        );
 
         // Texts: set again only when they change.
         let header = self.header;
@@ -315,7 +307,7 @@ impl CampView {
             let portrait = portraits
                 .iter()
                 .find(|(known, _)| std::ptr::eq(*known, mercenary.kind))
-                .map(|(_, texture)| *texture);
+                .map(|(_, portrait)| portrait.picture);
             match portrait {
                 Some(texture) => push_image(
                     &mut frame.group_sprites,

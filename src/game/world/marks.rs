@@ -4,7 +4,7 @@
 use glam::Vec2;
 
 use crate::engine::assets::RgbaImage;
-use crate::engine::render::GpuContext;
+use crate::engine::render::Gpu;
 use crate::engine::render::ui_renderer::{
     Sprite, SpriteMaterial, SpriteShape, TextureSetId, UiRenderer,
 };
@@ -17,8 +17,6 @@ const SIDE: u32 = 64;
 const SOFT: f32 = 3.5;
 /// A line's picture: a few pixels, as lines are drawn a few pixels wide.
 const LINE: [u32; 2] = [16, 8];
-/// The ring's inner radius, a share of its outer one.
-const RING_HOLE: f32 = 0.8;
 
 /// The pictures on the GPU.
 #[derive(Debug, Clone, Copy)]
@@ -28,22 +26,20 @@ pub struct Marks {
     /// Points up.
     pub triangle: TextureSetId,
     pub square: TextureSetId,
-    pub ring: TextureSetId,
     /// A soft-edged stroke, along its picture's width (see [`push_line`]).
     pub line: TextureSetId,
 }
 
 impl Marks {
-    pub fn new(gpu: &GpuContext, renderer: &mut UiRenderer) -> Self {
+    pub fn new(gpu: Gpu<'_>, renderer: &mut UiRenderer) -> Self {
         let mut upload = |name: &str, image: &RgbaImage| {
-            renderer.create_texture_set(gpu.device(), gpu.queue(), name, image, None)
+            renderer.create_texture_set(gpu.device, gpu.queue, name, image, None)
         };
         Self {
             disc: upload("map mark: disc", &shape_image(disc)),
             diamond: upload("map mark: diamond", &shape_image(diamond)),
             triangle: upload("map mark: triangle", &shape_image(triangle)),
             square: upload("map mark: square", &shape_image(square)),
-            ring: upload("map mark: ring", &shape_image(ring)),
             line: upload("map mark: line", &line_image()),
         }
     }
@@ -68,10 +64,6 @@ fn triangle(at: Vec2, radius: f32) -> f32 {
     let side = Vec2::new(2.0, 1.0).normalize();
     let slanted = (at.y + radius) * side.y - at.x.abs() * side.x;
     slanted.min(radius - at.y)
-}
-
-fn ring(at: Vec2, radius: f32) -> f32 {
-    (radius - at.length()).min(at.length() - radius * RING_HOLE)
 }
 
 /// A white picture of a shape filling it, its edge fading out inwards (straight alpha).
@@ -185,10 +177,6 @@ mod tests {
         let up = shape_image(triangle);
         assert_eq!(alpha(&up, 6, 6), 0);
         assert_eq!(alpha(&up, 10, SIDE - 8), 255);
-        // The ring is open in the middle.
-        let round = shape_image(ring);
-        assert_eq!(alpha(&round, middle, middle), 0);
-        assert!(alpha(&round, 3, middle) > 200);
         assert_eq!(alpha(&shape_image(square), 6, 6), 255);
     }
 

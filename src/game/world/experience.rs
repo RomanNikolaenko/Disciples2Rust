@@ -1,6 +1,6 @@
 //! Experience and levels (docs/design.md, "Experience").
 //!
-//! The fighters left standing after a battle share the worth of the foes that fell (see
+//! Each foe that falls in a battle is worth experience to those still fighting it (see
 //! [`super::battle::Battle::spoils`]). A fighter's experience fills a bar; a full bar
 //! makes it the next kind of its branch (the Aegis Knight becomes the Gilded Aegis),
 //! starting again from the first level, or, for a kind at the end of its branch, raises
@@ -117,6 +117,13 @@ pub fn needed(kind: &FigureKind, level: u32) -> u32 {
     (kind.experience.saturating_mul(level.max(1) + 1) / 2).max(1)
 }
 
+/// How much of `points` a fighter of `kind` at `rank` takes that got away from a battle:
+/// it learns, but short of the next step.
+pub fn short_of_growing(kind: &FigureKind, rank: Rank, points: u32) -> u32 {
+    let room = needed(kind, rank.level).saturating_sub(rank.experience);
+    points.min(room.saturating_sub(1))
+}
+
 /// Adds `points` to a fighter of `kind` at `rank`. Each full bar makes it the next kind
 /// of its branch, back at the first level, or else (at the end of its branch, or a hero)
 /// raises its level; what is left over counts towards the next bar. A branch `branches`
@@ -196,15 +203,25 @@ mod tests {
     }
 
     #[test]
+    fn one_that_got_away_learns_short_of_the_next_step() {
+        let bar = needed(&AEGIS_KNIGHT, 1);
+        let short =
+            |experience, points| short_of_growing(&AEGIS_KNIGHT, Rank::new(1, experience), points);
+        assert_eq!(short(0, 10), 10);
+        assert_eq!(short(bar - 5, 10), 4);
+        assert_eq!(short(bar, 10), 0, "a full bar that waits stays as it is");
+    }
+
+    #[test]
     fn a_full_bar_makes_the_next_kind_of_the_branch() {
         let mut rank = Rank::new(1, 10);
         let bar = needed(&AEGIS_KNIGHT, 1);
         let (kind, growth) = gain(&AEGIS_KNIGHT, &mut rank, bar - 11, Branches::Open);
-        assert!(std::ptr::eq(kind, &AEGIS_KNIGHT));
+        assert!(std::ptr::eq(kind, *AEGIS_KNIGHT));
         assert_eq!((growth, rank), (Growth::Same, Rank::new(1, bar - 1)));
 
         let (kind, growth) = gain(&AEGIS_KNIGHT, &mut rank, 6, Branches::Open);
-        assert!(std::ptr::eq(kind, &GILDED_AEGIS));
+        assert!(std::ptr::eq(kind, *GILDED_AEGIS));
         assert_eq!(growth, Growth::Became(&GILDED_AEGIS));
         assert_eq!(rank, Rank::new(1, 5), "what is left over counts");
     }
@@ -215,7 +232,7 @@ mod tests {
         let mut rank = Rank::FIRST;
         let points = needed(&GILDED_AEGIS, 1) + needed(&GILDED_AEGIS, 2);
         let (kind, growth) = gain(&GILDED_AEGIS, &mut rank, points, Branches::Open);
-        assert!(std::ptr::eq(kind, &GILDED_AEGIS));
+        assert!(std::ptr::eq(kind, *GILDED_AEGIS));
         assert_eq!((growth, rank), (Growth::Level(3), Rank::new(3, 0)));
 
         // A hero whose kind had a next one would still only gain levels.
@@ -226,7 +243,7 @@ mod tests {
             needed(&AEGIS_KNIGHT, 1),
             Branches::Hero,
         );
-        assert!(std::ptr::eq(kind, &AEGIS_KNIGHT));
+        assert!(std::ptr::eq(kind, *AEGIS_KNIGHT));
         assert_eq!(growth, Growth::Level(2));
 
         let mut rank = Rank::FIRST;
@@ -235,13 +252,13 @@ mod tests {
 
     #[test]
     fn a_closed_branch_waits_with_a_full_bar_until_its_building_stands() {
-        use crate::game::world::buildings::GILDED_HALL;
         use crate::game::world::economy::Treasury;
+        use crate::game::world::samples::GILDED_HALL;
         let mut buildings = Buildings::default();
         let bar = needed(&AEGIS_KNIGHT, 1);
         let mut rank = Rank::new(1, bar - 10);
         let (kind, growth) = gain(&AEGIS_KNIGHT, &mut rank, 40, Branches::Built(&buildings));
-        assert!(std::ptr::eq(kind, &AEGIS_KNIGHT));
+        assert!(std::ptr::eq(kind, *AEGIS_KNIGHT));
         assert_eq!(growth, Growth::Waits(&GILDED_AEGIS));
         assert!(!growth.grew());
         assert_eq!(rank, Rank::new(1, bar), "full, the rest lost");
@@ -257,7 +274,7 @@ mod tests {
             .build(&GILDED_HALL, &mut Treasury::of_gold(GILDED_HALL.price))
             .unwrap();
         let (kind, growth) = gain(&AEGIS_KNIGHT, &mut rank, 0, Branches::Built(&buildings));
-        assert!(std::ptr::eq(kind, &GILDED_AEGIS));
+        assert!(std::ptr::eq(kind, *GILDED_AEGIS));
         assert_eq!((growth, rank), (Growth::Became(&GILDED_AEGIS), Rank::FIRST));
         // Short of a full bar a closed branch changes nothing; nor does it at the end
         // of a branch.
@@ -283,7 +300,7 @@ mod tests {
         let mut rank = Rank::FIRST;
         let points = needed(&AEGIS_KNIGHT, 1) + needed(&GILDED_AEGIS, 1);
         let (kind, growth) = gain(&AEGIS_KNIGHT, &mut rank, points, Branches::Open);
-        assert!(std::ptr::eq(kind, &GILDED_AEGIS));
+        assert!(std::ptr::eq(kind, *GILDED_AEGIS));
         assert_eq!(
             (growth, rank),
             (Growth::Became(&GILDED_AEGIS), Rank::new(2, 0))

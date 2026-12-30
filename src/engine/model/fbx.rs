@@ -27,8 +27,8 @@
 //! (leaves). Textures that cannot be found are reported, and their materials keep their
 //! color, or the one [`LoadOptions::material_colors`] gives them. Textures are scaled
 //! down to at most [`MAX_TEXTURE_SIDE`]; a [`TextureCache`] shared by several loads
-//! decodes each file once, and [`LoadOptions::texture_substitutes`] can swap a file for
-//! another (art meant to be recolored by its author's shader).
+//! decodes each file once, and [`LoadOptions::look`] can put other files in the place
+//! of those a model names (the same stone with moss on it and without).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -68,8 +68,9 @@ pub struct LoadOptions<'a> {
     /// Linear RGB colors by material name, for materials without a usable texture (a
     /// file whose textures were not shipped).
     pub material_colors: &'a [(&'a str, [f32; 3])],
-    /// Texture file names to load instead of the ones the file names: `(named, used)`.
-    pub texture_substitutes: &'a [(&'a str, &'a str)],
+    /// Another look of the same model: `<name>_<look>_color` is loaded instead of each
+    /// texture `<name>_color` the file names.
+    pub look: Option<&'a str>,
     /// Texture files (relative to the model's folder) by material name, for materials
     /// the file links to no color texture although their meshes are mapped for one.
     pub material_textures: &'a [(&'a str, &'a str)],
@@ -437,11 +438,7 @@ impl Textures<'_> {
 
     /// The slot of `texture` among the model's textures, loading it on first use.
     fn use_texture(&mut self, material: &ufbx::Material, texture: &ufbx::Texture) -> Option<usize> {
-        let (key, data) = locate(
-            texture,
-            self.source.dir,
-            self.source.options.texture_substitutes,
-        );
+        let (key, data) = locate(texture, self.source.dir, self.source.options.look);
         if let Some(slot) = self.loaded.iter().position(|loaded| loaded.key == key) {
             return Some(slot);
         }
@@ -514,22 +511,21 @@ enum TextureData<'a> {
 fn locate<'a>(
     texture: &'a ufbx::Texture,
     dir: &Path,
-    substitutes: &[(&str, &str)],
+    look: Option<&str>,
 ) -> (String, Option<TextureData<'a>>) {
     let named = [&texture.relative_filename, &texture.filename]
         .into_iter()
         .find_map(|path| file_name(path))
         .unwrap_or(&texture.element.name);
-    let name = substitutes
-        .iter()
-        .find(|(from, _)| *from == named)
-        .map_or(named, |(_, to)| to)
-        .to_string();
+    let name = match look {
+        Some(look) => named.replacen("_color", &format!("_{look}_color"), 1),
+        None => named.to_string(),
+    };
     let embedded = [&texture.content]
         .into_iter()
         .chain(texture.video.as_ref().map(|video| &video.content))
         .find(|content| !content.is_empty());
-    if let Some(content) = embedded {
+    if let (Some(content), None) = (embedded, look) {
         return (
             format!("{name} (embedded)"),
             Some(TextureData::Embedded(content)),

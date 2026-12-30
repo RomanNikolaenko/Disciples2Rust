@@ -16,7 +16,7 @@ use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, HitShape, HitTarget, topmost_hit};
 use crate::game::locale::Language;
 use crate::game::menus::widgets::{
-    self, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette, push_flat,
+    self, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette,
 };
 
 /// Pointer ids from the base: "Back", then the spells' rows.
@@ -89,7 +89,6 @@ pub struct TowerView {
     note: Option<String>,
     scale: f32,
     origin: [f32; 2],
-    viewport: [f32; 2],
 }
 
 impl TowerView {
@@ -122,7 +121,6 @@ impl TowerView {
             note: None,
             scale: 1.0,
             origin: [0.0; 2],
-            viewport: [0.0; 2],
         };
         view.shown = vec![String::new(); view.labels().count()];
         view
@@ -161,7 +159,6 @@ impl TowerView {
 
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2], kit: &UiKit) {
         self.scale = scale;
-        self.viewport = viewport;
         self.origin = canvas_origin(scale, viewport);
         let [w, h] = STONE_BUTTON_SIZE;
         let rect = self.at(CENTER_X - w / 2.0, BACK_TOP, w, h);
@@ -214,12 +211,6 @@ impl TowerView {
         }
         let scale = self.scale;
         let language = self.language;
-        push_flat(
-            &mut frame.group_sprites,
-            kit,
-            Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
-            palette::OVERLAY,
-        );
 
         // Texts: set again only when they change.
         let mut texts = vec![
@@ -329,7 +320,7 @@ fn offer_text(spell: &Spell, offer: Offer, language: Language) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::world::spells::{HAILSTORM, SUNLANCE};
+    use crate::game::world::samples::{HAILSTORM, SUNLANCE};
 
     #[test]
     fn every_text_is_translated() {

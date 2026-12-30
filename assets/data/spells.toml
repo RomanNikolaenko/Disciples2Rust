@@ -1,0 +1,103 @@
+# Spells: a faction's spell book, and the neutral spells only wizard's towers sell.
+# The rules are in docs/design.md ("Spells"). Change a number, save the file and start the
+# game again: nothing has to be rebuilt.
+#
+#   key     the name maps and saves use; never change it once a map or a save has it
+#   name    the name players read, in English; `uk` the same in Ukrainian
+#   level   1 or 2; a building of the capital opens the second (see buildings.toml)
+#   mana    whose book it is in: "dawn" (the Order of Dawn) or "ash" (the Ash Forge);
+#           leave it out for a neutral spell
+#   learn   the mana learning it from the book costs; leave it out for a neutral spell
+#   cast    the mana each cast costs
+#   price   the gold a wizard's tower asks for it
+#   does    one of:  { strike = 25 }   damage to everyone of an enemy squad
+#                    { mend = 40 }     health back to everyone of a squad of one's own
+#                    { ward = 25 }     a squad of one's own takes so many percent less
+#                                      damage until the caster's next turn
+#                    { reveal = 5 }    lifts the fog so many tiles around
+
+# The Order of Dawn's book
+
+[[spell]]
+key = "sunlance"
+name = "Sunlance"
+uk = "Сонячний спис"
+level = 1
+mana = "dawn"
+learn = 20
+cast = 10
+price = 150
+does = { strike = 25 }
+
+[[spell]]
+key = "healing_light"
+name = "Healing Light"
+uk = "Цілюще світло"
+level = 1
+mana = "dawn"
+learn = 20
+cast = 10
+price = 150
+does = { mend = 40 }
+
+[[spell]]
+key = "morning_clarity"
+name = "Morning Clarity"
+uk = "Ранкова ясність"
+level = 1
+mana = "dawn"
+learn = 15
+cast = 5
+price = 100
+does = { reveal = 5 }
+
+[[spell]]
+key = "shield_of_first_light"
+name = "Shield of First Light"
+uk = "Щит першого світла"
+level = 2
+mana = "dawn"
+learn = 40
+cast = 20
+price = 300
+does = { ward = 25 }
+
+[[spell]]
+key = "radiant_judgement"
+name = "Radiant Judgement"
+uk = "Сяйний присуд"
+level = 2
+mana = "dawn"
+learn = 50
+cast = 25
+price = 400
+does = { strike = 50 }
+
+# Neutral spells
+
+[[spell]]
+key = "hawks_eye"
+name = "Hawk's Eye"
+uk = "Око яструба"
+level = 1
+cast = 10
+price = 200
+does = { reveal = 8 }
+
+[[spell]]
+key = "gentle_rain"
+name = "Gentle Rain"
+uk = "Лагідний дощ"
+level = 2
+cast = 20
+price = 300
+does = { mend = 70 }
+
+[[spell]]
+key = "hailstorm"
+name = "Hailstorm"
+uk = "Градова буря"
+level = 2
+cast = 20
+price = 350
+does = { strike = 35 }

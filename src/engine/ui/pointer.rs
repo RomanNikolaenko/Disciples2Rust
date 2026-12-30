@@ -66,6 +66,12 @@ impl PointerPosition {
         self.current
     }
 
+    /// Where it was last seen, even if it was reported to have left since: a pointer that
+    /// holds something down is still the window's.
+    pub fn last(&self) -> Option<[f32; 2]> {
+        self.last
+    }
+
     pub fn moved(&mut self, position: [f32; 2]) {
         self.current = Some(position);
         self.last = Some(position);
@@ -103,6 +109,7 @@ mod tests {
         pointer.moved([10.0, 20.0]);
         pointer.left();
         assert_eq!(pointer.get(), None, "no hover after leaving");
+        assert_eq!(pointer.last(), Some([10.0, 20.0]));
         // A mode switch under a resting cursor: enter without a move.
         pointer.entered();
         assert_eq!(pointer.get(), Some([10.0, 20.0]));

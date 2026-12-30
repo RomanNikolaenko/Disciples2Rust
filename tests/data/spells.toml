@@ -1,0 +1,89 @@
+# Spells for the tests of the rules: a copy of the shipped ones as they were on 2026-12-28.
+# It stays as it is, so that the game's own numbers can change without breaking a test.
+# What each line means is told in assets/data/spells.toml.
+
+# The Order of Dawn's book
+
+[[spell]]
+key = "sunlance"
+name = "Sunlance"
+uk = "Сонячний спис"
+level = 1
+mana = "dawn"
+learn = 20
+cast = 10
+price = 150
+does = { strike = 25 }
+
+[[spell]]
+key = "healing_light"
+name = "Healing Light"
+uk = "Цілюще світло"
+level = 1
+mana = "dawn"
+learn = 20
+cast = 10
+price = 150
+does = { mend = 40 }
+
+[[spell]]
+key = "morning_clarity"
+name = "Morning Clarity"
+uk = "Ранкова ясність"
+level = 1
+mana = "dawn"
+learn = 15
+cast = 5
+price = 100
+does = { reveal = 5 }
+
+[[spell]]
+key = "shield_of_first_light"
+name = "Shield of First Light"
+uk = "Щит першого світла"
+level = 2
+mana = "dawn"
+learn = 40
+cast = 20
+price = 300
+does = { ward = 25 }
+
+[[spell]]
+key = "radiant_judgement"
+name = "Radiant Judgement"
+uk = "Сяйний присуд"
+level = 2
+mana = "dawn"
+learn = 50
+cast = 25
+price = 400
+does = { strike = 50 }
+
+# Neutral spells
+
+[[spell]]
+key = "hawks_eye"
+name = "Hawk's Eye"
+uk = "Око яструба"
+level = 1
+cast = 10
+price = 200
+does = { reveal = 8 }
+
+[[spell]]
+key = "gentle_rain"
+name = "Gentle Rain"
+uk = "Лагідний дощ"
+level = 2
+cast = 20
+price = 300
+does = { mend = 70 }
+
+[[spell]]
+key = "hailstorm"
+name = "Hailstorm"
+uk = "Градова буря"
+level = 2
+cast = 20
+price = 350
+does = { strike = 35 }

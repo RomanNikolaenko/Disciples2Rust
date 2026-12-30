@@ -3,7 +3,7 @@
 //! their prices; on the right, the hero's bag with what the merchant pays for each, each
 //! a page at a time. A click on a ware buys it (a ware the treasury cannot pay for shows
 //! its price in red and takes no clicks); a click on an item of the bag sells it. Worn
-//! items are taken off on the equipment screen first. "Back" or Esc returns to the map.
+//! items are taken off in the hero's own window first. "Back" or Esc returns to the map.
 //!
 //! UI coordinates are 1920x1080 reference pixels on the centered canvas (see
 //! [`widgets::canvas_origin`]).
@@ -18,7 +18,6 @@ use crate::engine::ui::hit::{Hit, HitShape, HitTarget, topmost_hit};
 use crate::game::locale::Language;
 use crate::game::menus::widgets::{
     self, FlatButton, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette,
-    push_flat,
 };
 
 /// Pointer ids from the base: "Back", the wares' "Previous" and "Next", the bag's, then
@@ -40,7 +39,7 @@ const WARES: &str = "Wares";
 const BAG: &str = "Bag";
 const SOLD_OUT: &str = "Nothing is left for sale";
 const EMPTY_BAG: &str = "The bag is empty";
-const HINT: &str = "Click a ware to buy it, or an item of the bag to sell it; worn items come off on the equipment screen";
+const HINT: &str = "Click a ware to buy it, or an item of the bag to sell it; worn items come off in the hero's window";
 const BACK_TEXT: &str = "Back";
 const PREVIOUS_TEXT: &str = "Previous";
 const NEXT_TEXT: &str = "Next";
@@ -137,7 +136,6 @@ pub struct MerchantView {
     note: Option<(String, bool)>,
     scale: f32,
     origin: [f32; 2],
-    viewport: [f32; 2],
 }
 
 impl MerchantView {
@@ -195,7 +193,6 @@ impl MerchantView {
             note: None,
             scale: 1.0,
             origin: [0.0; 2],
-            viewport: [0.0; 2],
         };
         view.shown = vec![String::new(); view.labels().count()];
         view
@@ -236,7 +233,7 @@ impl MerchantView {
         self.bag.extend_from_slice(figure.gear.bag());
         self.hero_text = self
             .language
-            .reached_level(self.language.tr(figure.kind().name), figure.rank.level);
+            .reached_level(figure.called(self.language), figure.rank.level);
         self.treasury_gold = gold;
         self.wares_page_index = self.wares_page_index.min(pages(self.wares.len()) - 1);
         self.bag_page_index = self.bag_page_index.min(pages(self.bag.len()) - 1);
@@ -255,7 +252,6 @@ impl MerchantView {
 
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2], kit: &UiKit) {
         self.scale = scale;
-        self.viewport = viewport;
         self.origin = canvas_origin(scale, viewport);
         let [w, h] = STONE_BUTTON_SIZE;
         let rect = self.at(CENTER_X - w / 2.0, BACK_TOP, w, h);
@@ -364,12 +360,6 @@ impl MerchantView {
         }
         let scale = self.scale;
         let language = self.language;
-        push_flat(
-            &mut frame.group_sprites,
-            kit,
-            Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
-            palette::OVERLAY,
-        );
 
         // Texts: set again only when they change.
         let wares = self.on_page(Column::Wares).to_vec();

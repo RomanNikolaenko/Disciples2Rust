@@ -70,7 +70,7 @@ impl Ruin {
 
     /// Gives what lies inside, once, when nobody of the guard stands: the gold into the
     /// side's `treasury`, the items into the hero's bag (`gear`; worn items too, to put
-    /// on from the equipment screen). `None` while the guard stands or once looted.
+    /// on in the hero's window). `None` while the guard stands or once looted.
     pub fn loot(&mut self, treasury: &mut Treasury, gear: &mut Gear) -> Option<Loot> {
         if self.looted || !self.guard.units().is_empty() {
             return None;

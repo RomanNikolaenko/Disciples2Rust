@@ -30,6 +30,23 @@
 // field (see `field_wind`), waves that run downwind through a gust: a blade leans as the
 // wave reaches it, its tip after its foot, springs back past upright and settles, each
 // blade in its own time; between gusts it only breathes.
+//
+// Snow (snow.w above 0) lies on what faces up (see `snow_cover`), thicker in one place and
+// gone in another, so it makes caps with uneven edges and never a white coat. It hides the
+// surface's own color, and the surface is a little darker right under its edge. On a still
+// copy, a stone, the cap follows its whole shape more than its facets, or it would end in
+// straight lines along them. A plant keeps it on its upper part only: its foot stands in
+// its own shelter.
+//
+// A still copy dug into the ground (see `VertexInput::sway`) does not end where its shape
+// meets the ground's plane, a line as clean as a cut: the ground climbs its foot, higher in
+// one place than in the next (what it covers is not drawn, so the ground shows there), and
+// the stone right above it lies in shade and dirt. It climbs a hair's breadth only
+// (DUG_MOST): more would be a gap, seen from beside, and the stone would hang over it.
+//
+// The wind blows now and then: gusts come only in windy spells (see `windy_spell`), the
+// same ones that blow the snow about in shaders/ground.wgsl. A place has wind about a
+// sixth of the time, some ten seconds of it and then a longer calm.
 
 struct Frame {
     clip_from_world: mat4x4<f32>,
@@ -41,33 +58,37 @@ struct Frame {
     // x, y: the map's size along world x and z (0: no fade); z: fade width; w: 1 to
     // darken what the sight map has not seen (see shaders/ground.wgsl).
     map: vec4<f32>,
-    // The ground square and the line of sight (see shaders/ground.wgsl); unused here.
-    square: vec4<f32>,
-    square_color: vec4<f32>,
+    // The line of sight (see shaders/ground.wgsl); unused here.
     sight: vec4<f32>,
     // x, y: the unit world (x, z) direction the wind blows towards; z: its time, seconds.
     wind: vec4<f32>,
-    // The ground ring (see shaders/ground.wgsl); unused here.
-    ring: vec4<f32>,
-    ring_color: vec4<f32>,
+    // The ground's round marks (see shaders/ground.wgsl); unused here.
+    marks: array<vec4<f32>, 9>,
+    // The snowstorm (see shaders/snowfall.wgsl): x, y its middle (world x, z), z its radius,
+    // w its strength (0: none); storm_flight: y, its age, seconds.
+    storm: vec4<f32>,
+    storm_flight: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var sight: texture_2d<f32>;
 @group(0) @binding(2) var sight_sampler: sampler;
 
-// What the player has not seen keeps this much of its light (see `sight` below).
-const UNSEEN_LIGHT: f32 = 0.1;
+// What the player has not seen is black. What they have is clear to its tiles' edges, or
+// nearly (a tile's edge lies where `sight` is a half), and the dark closes in past them.
+const SEEN_CLEAR: f32 = 0.45;
+// What a snowstorm leaves of the light (see shaders/ground.wgsl).
+const STORM_SHADE: vec3<f32> = vec3<f32>(0.60, 0.655, 0.72);
 
 // How much of its light a point keeps under the fog of war: the sight map's first byte
-// of each tile, sampled between tile middles; the edge eases in over about a tile. Sampled at
+// of each tile, sampled between tile middles; the edge eases in over about half a tile. Sampled at
 // level 0, as the map has no mips, so it may run in non-uniform control flow too.
 fn sight_light(at: vec2<f32>) -> f32 {
     if (frame.map.w < 0.5 || frame.map.x <= 0.0 || frame.map.y <= 0.0) {
         return 1.0;
     }
     let seen = textureSampleLevel(sight, sight_sampler, at / frame.map.xy, 0.0).r;
-    return mix(UNSEEN_LIGHT, 1.0, smoothstep(0.0, 1.0, seen));
+    return smoothstep(0.0, SEEN_CLEAR, seen);
 }
 @group(1) @binding(0) var base_color: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
@@ -86,11 +107,14 @@ struct VertexInput {
     @location(9) tint: vec4<f32>,
     // x: how far the wind moves the copy's top (world units, 0: still); y: its phase
     // (radians); z: 1 / its top's height (model units, the model standing on its origin);
-    // w: 1 when it bends blade by blade.
+    // w: 1 when it bends blade by blade. A still copy dug into the ground: y, how deep, and
+    // z, 1 / how much of it is above (both model units; 0: not dug in).
     @location(10) sway: vec4<f32>,
     // The vertex's strand (a blade, a stem): xyz, its root (model space); w, its length.
     // Only copies that bend blade by blade have one.
     @location(11) strand: vec4<f32>,
+    // The snow lying on the copy: rgb, its color; w, how much of it (0..1, 0: none).
+    @location(12) snow: vec4<f32>,
 }
 
 struct VertexOutput {
@@ -103,6 +127,18 @@ struct VertexOutput {
     @location(5) unlit: f32,
     // -1..1: how a leaf patch has turned in the wind (0: still), brightening or dimming it.
     @location(6) rustle: f32,
+    // Where the vertex is with no wind (world space): the snow rides along with the plant.
+    @location(7) rest: vec3<f32>,
+    // See `VertexInput::snow`.
+    @location(8) @interpolate(flat) snow: vec4<f32>,
+    // On a still copy: which way the whole of it faces here (world space), told by where
+    // the vertex is from its foot, and SNOW_ROUND. On a plant: y, how high up it is (0..1);
+    // w, 0.
+    @location(9) round: vec4<f32>,
+    // On a copy dug into the ground: xyz, where on it, in heights of what shows of it; y is
+    // 0 at the ground's plane and 1 at its top; w, what shows of it in tiles. On others w
+    // is 0.
+    @location(10) dug: vec4<f32>,
 }
 
 // The air (see `wind_strength`): how fast it drifts downwind (tiles per second, some 3.6
@@ -133,6 +169,10 @@ const FIELD_SPEED: f32 = 1.1;
 const FIELD_GUST: vec2<f32> = vec2<f32>(5.0, 4.0);
 const FIELD_WAVE: vec2<f32> = vec2<f32>(0.9, 2.2);
 const FIELD_CALM: f32 = 0.09;
+// The windy spells (see `windy_spell`): their size (tiles, along the wind and across it)
+// and how fast they pass (tiles per second). shaders/ground.wgsl has the same.
+const SPELL_SIZE: vec2<f32> = vec2<f32>(24.0, 16.0);
+const SPELL_SPEED: f32 = 1.1;
 // How a blade answers (see `bend`): how much later its tip feels the wind than its foot
 // (seconds), how it rings (radians per second) and how far (per the lean), and how much
 // the lean catches the light.
@@ -144,6 +184,38 @@ const BLADE_GLINT: f32 = 1.0;
 // the copy's height) all of it is back.
 const ROOT_LIGHT: f32 = 0.4;
 const ROOT_HEIGHT: f32 = 0.25;
+// The share of the rim light that still things keep.
+const RIM_STILL: f32 = 0.15;
+// The ground around what is dug into it, all per the height of what shows of it: how much
+// higher it climbs at most and how many of its lumps lie along that height; how high its
+// crumbs lie on the foot over that, and how many of them there are; and over how much of the
+// height the shade of the foot lifts, from how much light. DUG_MOST: how high both reach
+// together, tiles.
+const DUG_UNEVEN: f32 = 0.16;
+const DUG_LUMPS: f32 = 1.7;
+const DUG_CRUMBS: f32 = 0.06;
+const DUG_CRUMB: f32 = 15.0;
+const DUG_MOST: f32 = 0.008;
+const DUG_SHADE_HEIGHT: f32 = 0.35;
+const DUG_LIGHT: f32 = 0.42;
+// The snow on things (see `snow_cover`): how many of its lumps lie along a tile, how steep
+// a side it holds on (the normal's upward part; the first for a dusting, the second for
+// all it can hold), how much its lumps shift that (on a stone, on a plant, where they are
+// what lies on one flower and not on the next) and how much their crumbs, how sharp its
+// edge is, and how much its thin places are dimmer than its thick ones.
+const SNOW_LUMPS: f32 = 22.0;
+const SNOW_HOLDS: vec2<f32> = vec2<f32>(1.05, 0.45);
+const SNOW_UNEVEN: vec2<f32> = vec2<f32>(0.3, 0.8);
+const SNOW_CRUMBS: f32 = 0.12;
+const SNOW_EDGE: f32 = 0.05;
+const SNOW_THIN: f32 = 0.16;
+// How far under the snow's edge the surface is dark, and how dark.
+const SNOW_SHADE_REACH: f32 = 0.12;
+const SNOW_SHADE: f32 = 0.4;
+// How much a still copy's cap follows its whole shape, not its facets.
+const SNOW_ROUND: f32 = 0.8;
+// Where up a plant (per its height) its snow begins, and where all of it lies.
+const SNOW_SHELTER: vec2<f32> = vec2<f32>(0.3, 0.6);
 
 /// A well-mixed number in 0..1 from a lattice point and a seed (integer hash: the same
 /// on every GPU).
@@ -185,11 +257,13 @@ struct Wind {
 /// lulls and puffs as it has drifted downwind by now (see the Wind note at the top).
 fn wind_strength(at: vec3<f32>, t: f32) -> f32 {
     let air = at - vec3<f32>(frame.wind.x, 0.0, frame.wind.y) * (t * AIR_SPEED);
-    // A gust blows over about a third of the map at any time; within it, about half the
+    // In a windy spell a gust blows over about a third of the ground; within it, about half the
     // air is a puff, the rest nearly still.
     let gust = smoothstep(0.55, 0.85, noise3(air / GUST_SIZE, 3u));
     let puff = smoothstep(0.35, 0.75, noise3(air / PUFF_SIZE, 7u));
-    return CALM + (1.0 - CALM) * gust * (0.15 + 0.85 * puff);
+    let storm = storm_over(at.xz);
+    let blows = max(windy_spell(at.xz, t) * gust, storm);
+    return CALM + (1.0 - CALM) * blows * (0.15 + 0.85 * puff);
 }
 
 // How the wind moves a vertex at `position` (model space; `world` once placed) of a
@@ -261,6 +335,31 @@ fn noise2(p: vec2<f32>, seed: u32) -> f32 {
     return mix(low, high, s.y);
 }
 
+/// How much of a windy spell (0..1) is over map point `at` at time `t`.
+/// shaders/ground.wgsl has the same.
+fn windy_spell(at: vec2<f32>, t: f32) -> f32 {
+    let along = dot(at, frame.wind.xy) - t * SPELL_SPEED;
+    let across = dot(at, vec2<f32>(-frame.wind.y, frame.wind.x));
+    return smoothstep(0.5, 0.7, noise2(vec2<f32>(along, across) / SPELL_SIZE, 0u));
+}
+
+/// How much of the snowstorm (0..1) is over map point `at`: all of it in its middle,
+/// nothing at its ragged rim. shaders/ground.wgsl has
+/// the same.
+fn storm_over(at: vec2<f32>) -> f32 {
+    if (frame.storm.w <= 0.0) {
+        return 0.0;
+    }
+    let step = at - frame.storm.xy;
+    let away = length(step) / frame.storm.z;
+    if (away > 1.2) {
+        return 0.0;
+    }
+    let drifted = step - frame.wind.xy * (frame.storm_flight.y * 0.9);
+    let torn = noise2(drifted / 2.1 + vec2<f32>(512.0), 97u) - 0.5;
+    return frame.storm.w * (1.0 - smoothstep(0.1, 1.05, away + torn * 0.35));
+}
+
 /// The wind's strength (0..1) over the grass at map point `at` at time `t`: gusts with
 /// lulls between them, and in a gust waves, long across the wind, one after another.
 fn field_wind(at: vec2<f32>, t: f32) -> f32 {
@@ -269,7 +368,8 @@ fn field_wind(at: vec2<f32>, t: f32) -> f32 {
     let air = vec2<f32>(along, across);
     let gust = smoothstep(0.35, 0.75, noise2(air / FIELD_GUST, 3u));
     let wave = smoothstep(0.2, 0.8, noise2(air / FIELD_WAVE, 7u));
-    return FIELD_CALM + (1.0 - FIELD_CALM) * gust * (0.2 + 0.8 * wave);
+    let blows = max(windy_spell(at, t) * gust, storm_over(at));
+    return FIELD_CALM + (1.0 - FIELD_CALM) * blows * (0.2 + 0.8 * wave);
 }
 
 struct Bent {
@@ -324,6 +424,29 @@ fn bend(
     );
 }
 
+struct SnowCover {
+    // 0..1: whether snow lies here.
+    lies: f32,
+    // 0..1: how thick.
+    thick: f32,
+    // 0..1: how close under the snow's edge a bare place is.
+    under: f32,
+}
+
+/// The snow, `amount` of it (0..1), on a surface at `at` (world space) whose normal
+/// points up by `up` (-1..1); `uneven`: see SNOW_UNEVEN.
+fn snow_cover(at: vec3<f32>, up: f32, amount: f32, uneven: f32) -> SnowCover {
+    let lumps = smoothstep(0.2, 0.8, noise3(at * SNOW_LUMPS, 53u)) - 0.5;
+    let crumbs = noise3(at * SNOW_LUMPS * 4.3, 59u) - 0.5;
+    let holds = mix(SNOW_HOLDS.x, SNOW_HOLDS.y, amount);
+    let depth = up + lumps * uneven + crumbs * SNOW_CRUMBS - holds;
+    return SnowCover(
+        smoothstep(-SNOW_EDGE, SNOW_EDGE, depth),
+        smoothstep(0.0, 0.45, depth),
+        smoothstep(-SNOW_SHADE_REACH, 0.0, depth),
+    );
+}
+
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
     let world_from_model = mat4x4<f32>(input.model_0, input.model_1, input.model_2, input.model_3);
@@ -355,25 +478,80 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.world = world.xyz;
     output.unlit = input.tint.a;
     output.rustle = rustle;
+    output.rest = rest.xyz;
+    output.snow = input.snow;
+    let from_foot = rest.xyz - world_from_model[3].xyz;
+    output.round = vec4<f32>(from_foot / max(length(from_foot), 1e-6), SNOW_ROUND);
+    output.dug = vec4<f32>(0.0);
+    if (input.sway.x > 0.0) {
+        output.round = vec4<f32>(0.0, input.position.y * input.sway.z, 0.0, 0.0);
+    } else if (input.sway.z > 0.0) {
+        let above = input.position - vec3<f32>(0.0, input.sway.y, 0.0);
+        let shows = length(world_from_model[1].xyz) / input.sway.z;
+        output.dug = vec4<f32>(above * input.sway.z, shows);
+    }
     return output;
 }
 
+struct FragmentOutput {
+    @location(0) color: vec4<f32>,
+    // Which of the pixel's samples are drawn: the ground's edge on what is dug into it is as
+    // smooth as the edges of shapes.
+    @builtin(sample_mask) samples: u32,
+}
+
 @fragment
-fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main(input: VertexOutput) -> FragmentOutput {
     let texel = textureSample(base_color, base_sampler, input.uv);
     if (input.texture_weight > 0.5 && texel.a < 0.25) {
         discard;
     }
     let length_n = length(input.normal);
-    let n = select(vec3<f32>(0.0, 0.0, 1.0), input.normal / length_n, length_n > 1e-6);
+    var n = select(vec3<f32>(0.0, 0.0, 1.0), input.normal / length_n, length_n > 1e-6);
+    var albedo = input.color * mix(vec3<f32>(1.0), texel.rgb, input.texture_weight);
+    var samples = 0xffffffffu;
+    let pixel = max(fwidth(input.dug.y), 1e-6);
+    if (input.dug.w > 0.0) {
+        let lumps = smoothstep(0.15, 0.85, noise3(input.dug.xyz * DUG_LUMPS, 61u));
+        let crumbs = noise3(input.dug.xyz * DUG_CRUMB, 67u);
+        let most = min(DUG_MOST / (input.dug.w * (DUG_UNEVEN + DUG_CRUMBS)), 1.0);
+        let climbs = most * (DUG_UNEVEN * lumps + DUG_CRUMBS * crumbs * crumbs);
+        let above = input.dug.y - climbs;
+        let covered = u32(round(clamp(above / pixel + 0.5, 0.0, 1.0) * 4.0));
+        if (covered == 0u) {
+            discard;
+        }
+        samples = select((1u << covered) - 1u, 0xffffffffu, covered == 4u);
+        albedo *= mix(DUG_LIGHT, 1.0, smoothstep(0.0, DUG_SHADE_HEIGHT, above));
+    }
+    if (input.snow.w > 0.0) {
+        // Up, in the lighting frame.
+        let up = frame.light_from_world[1].xyz;
+        let faces_up = mix(dot(n, up), input.round.y, input.round.w);
+        let plant = input.round.w <= 0.0;
+        let uneven = select(SNOW_UNEVEN.x, SNOW_UNEVEN.y, plant);
+        let open = smoothstep(SNOW_SHELTER.x, SNOW_SHELTER.y, input.round.y);
+        let amount = input.snow.w * select(1.0, open, plant);
+        let snow = snow_cover(input.rest, faces_up, amount, uneven);
+        let white = input.snow.rgb * (1.0 - SNOW_THIN * (1.0 - snow.thick));
+        albedo = mix(
+            albedo * (1.0 - SNOW_SHADE * snow.under),
+            white * frame.surface.rgb,
+            snow.lies,
+        );
+        // Its caps are rounder than what they lie on.
+        let whole = (frame.light_from_world * vec4<f32>(input.round.xyz, 0.0)).xyz;
+        n = normalize(mix(n, select(whole, up, plant), 0.75 * snow.lies));
+    }
     // Half-Lambert keeps the shaded sides readable from far away.
     let wrap = dot(n, frame.light.xyz) * 0.5 + 0.5;
     let ambient = frame.light.w;
     // A leaf patch turning in the wind catches the light, or turns from it.
     let glint = 1.0 + LEAF_GLINT * input.rustle;
     let lit = mix(ambient + (1.0 - ambient) * wrap * wrap, 1.0, input.unlit) * glint;
-    let rim = pow(clamp(1.0 - n.z, 0.0, 1.0), 3.0) * frame.surface.w * (1.0 - input.unlit);
-    let albedo = input.color * mix(vec3<f32>(1.0), texel.rgb, input.texture_weight);
+    // What does not sway lies on the ground: a full rim would make a floating ball of a rock.
+    let edge = select(1.0, RIM_STILL, input.round.w > 0.0) * frame.surface.w;
+    let rim = pow(clamp(1.0 - n.z, 0.0, 1.0), 3.0) * edge * (1.0 - input.unlit);
 
     var fade = 1.0;
     if (frame.map.x > 0.0 && frame.map.z > 0.0) {
@@ -381,6 +559,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         let inside = min(min(at.x, at.y), min(frame.map.x - at.x, frame.map.y - at.y));
         fade = smoothstep(0.0, frame.map.z, inside);
     }
-    let light = fade * sight_light(input.world.xz);
-    return vec4<f32>((albedo * lit + vec3<f32>(rim)) * light, 1.0);
+    let shade = mix(vec3<f32>(1.0), STORM_SHADE, storm_over(input.world.xz));
+    let light = fade * sight_light(input.world.xz) * shade;
+    return FragmentOutput(vec4<f32>((albedo * lit + vec3<f32>(rim)) * light, 1.0), samples);
 }

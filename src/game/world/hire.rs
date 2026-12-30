@@ -4,6 +4,7 @@
 //! first kind of each of its faction's branches and its heroes; the later kinds of a
 //! branch come only with experience (see [`super::experience`]).
 
+use super::data;
 use super::economy::Treasury;
 use super::experience::Rank;
 use super::figure::FigureKind;
@@ -16,15 +17,16 @@ pub struct Offer {
     pub price: u32,
 }
 
-/// The fighters the capital hires, the first kind of each of its faction's branches, and
-/// the heroes it hires. *None yet:* they come with the new units (see
-/// [`super::figure::kind_named`]); the tests hire the first ones.
-#[cfg(not(test))]
-pub static FIGHTERS: [Offer; 0] = [];
-#[cfg(not(test))]
-pub static HEROES: [Offer; 0] = [];
-#[cfg(test)]
-pub use super::sample_kinds::{FIGHTERS, HEROES};
+/// The fighters the capital hires: the first kind of each of its faction's branches
+/// (`hire` in `assets/data/units.toml`, see [`super::data`]).
+pub fn fighters() -> &'static [Offer] {
+    &data::get().fighters
+}
+
+/// The heroes the capital hires.
+pub fn heroes() -> &'static [Offer] {
+    &data::get().heroes
+}
 
 /// Whether an offer can be hired now, as the hiring window tells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,7 +132,7 @@ mod tests {
 
     #[test]
     fn a_fighter_comes_whole_at_the_first_level_for_its_gold() {
-        let offer = &FIGHTERS[0];
+        let offer = &fighters()[0];
         let mut treasury = Treasury::of_gold(100);
         let mut garrison = Garrison::default();
         Ranks::Garrison(&mut garrison)
@@ -146,7 +148,7 @@ mod tests {
 
     #[test]
     fn nothing_is_paid_for_a_fighter_that_cannot_come() {
-        let offer = &FIGHTERS[0];
+        let offer = &fighters()[0];
         let mut garrison = Garrison::default();
         let mut poor = Treasury::of_gold(offer.price - 1);
         assert_eq!(
@@ -169,7 +171,7 @@ mod tests {
 
     #[test]
     fn a_squad_takes_no_more_than_its_leadership() {
-        let offer = &FIGHTERS[0];
+        let offer = &fighters()[0];
         let mut treasury = Treasury::of_gold(100 * offer.price);
         let mut squad = Squad::new(&PALADIN, Cell::FRONT_MIDDLE);
         let free: Vec<Cell> = Cell::all()
@@ -192,7 +194,7 @@ mod tests {
 
     #[test]
     fn a_hero_needs_the_capital_free_and_its_gold() {
-        let offer = &HEROES[0];
+        let offer = &heroes()[0];
         assert_eq!(hero_standing(offer, offer.price, false), Standing::Ready);
         assert_eq!(
             hero_standing(offer, offer.price - 1, false),
@@ -206,11 +208,9 @@ mod tests {
 
     #[test]
     fn the_capital_hires_first_kinds_and_heroes_by_name() {
-        for offer in FIGHTERS.iter().chain(&HEROES) {
+        for offer in fighters().iter().chain(heroes()) {
             assert!(offer.price > 0);
-            assert!(
-                figure::kind_named(&offer.kind.name.to_lowercase().replace(' ', "_")).is_some()
-            );
+            assert!(figure::kind_named(offer.kind.key).is_some());
             assert!(
                 crate::game::locale::is_translated(offer.kind.name),
                 "{}",
@@ -219,9 +219,9 @@ mod tests {
         }
         // A later kind of a branch is grown into, not hired.
         assert!(
-            !FIGHTERS
+            !fighters()
                 .iter()
-                .any(|offer| std::ptr::eq(offer.kind, &GILDED_AEGIS))
+                .any(|offer| std::ptr::eq(offer.kind, *GILDED_AEGIS))
         );
         for text in [TAKEN, NO_LEADERSHIP, NO_PLACE, OCCUPIED] {
             assert!(crate::game::locale::is_translated(text), "{text}");

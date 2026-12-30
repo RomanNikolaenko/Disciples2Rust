@@ -13,7 +13,7 @@ use crate::engine::render::ui_renderer::{LabelId, TextAlign, TextStyle, UiFrame,
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, HitShape, HitTarget, topmost_hit};
 use crate::game::locale::Language;
-use crate::game::menus::widgets::{self, UiKit, canvas_origin, canvas_scaled, palette, push_flat};
+use crate::game::menus::widgets::{self, UiKit, canvas_origin, canvas_scaled, palette};
 
 const TITLE: &str = "NEW SKILL";
 const HINT: &str = "Choose a skill to learn";
@@ -43,7 +43,7 @@ const CARD_HOVER_BORDER: [u8; 4] = [190, 140, 86, 255];
 pub struct SkillView {
     /// The figure choosing (an index into the world screen's figures), and its offer.
     open: Option<usize>,
-    offer: Vec<Skill>,
+    offer: Vec<&'static Skill>,
     base: usize,
     language: Language,
     title: LabelId,
@@ -56,7 +56,6 @@ pub struct SkillView {
     shown: Vec<String>,
     scale: f32,
     origin: [f32; 2],
-    viewport: [f32; 2],
 }
 
 impl SkillView {
@@ -81,7 +80,6 @@ impl SkillView {
             shown: vec![String::new(); 2 + 2 * OFFERED],
             scale: 1.0,
             origin: [0.0; 2],
-            viewport: [0.0; 2],
         }
     }
 
@@ -91,7 +89,7 @@ impl SkillView {
     }
 
     /// Offers `offer` (at most [`OFFERED`] skills) to `figure`.
-    pub fn open(&mut self, figure: usize, mut offer: Vec<Skill>) {
+    pub fn open(&mut self, figure: usize, mut offer: Vec<&'static Skill>) {
         offer.truncate(OFFERED);
         self.open = Some(figure);
         self.offer = offer;
@@ -104,7 +102,6 @@ impl SkillView {
 
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2]) {
         self.scale = scale;
-        self.viewport = viewport;
         self.origin = canvas_origin(scale, viewport);
     }
 
@@ -119,7 +116,7 @@ impl SkillView {
     }
 
     /// The skill a click on `id` (from [`Self::hit_test`]) chooses, if any.
-    pub fn click(&self, id: Option<usize>) -> Option<Skill> {
+    pub fn click(&self, id: Option<usize>) -> Option<&'static Skill> {
         let local = id?.checked_sub(self.base)?;
         self.offer.get(local).copied()
     }
@@ -135,22 +132,16 @@ impl SkillView {
     ) {
         let scale = self.scale;
         let language = self.language;
-        push_flat(
-            &mut frame.group_sprites,
-            kit,
-            Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
-            palette::OVERLAY,
-        );
 
         // Texts: set again only when they change.
-        let hero = language.reached_level(language.tr(figure.kind().name), figure.rank.level);
+        let hero = language.reached_level(figure.called(language), figure.rank.level);
         let known = known_skills(&figure.skills, language);
         let mut texts = vec![hero, known];
         let mut names = vec![String::new(); OFFERED];
         let mut descriptions = vec![String::new(); OFFERED];
         for (index, skill) in self.offer.iter().enumerate() {
-            names[index] = language.tr(skill.name()).to_owned();
-            descriptions[index] = language.tr(skill.description()).to_owned();
+            names[index] = language.tr(skill.name).to_owned();
+            descriptions[index] = language.tr(skill.description).to_owned();
         }
         texts.extend(names);
         texts.extend(descriptions);
@@ -236,27 +227,25 @@ impl SkillView {
 }
 
 /// "Skills: Might · Pathfinder" for the skills a hero knows (empty if none).
-pub fn known_skills(skills: &[Skill], language: Language) -> String {
+pub fn known_skills(skills: &[&Skill], language: Language) -> String {
     if skills.is_empty() {
         return String::new();
     }
-    let names: Vec<&str> = skills
-        .iter()
-        .map(|skill| language.tr(skill.name()))
-        .collect();
+    let names: Vec<&str> = skills.iter().map(|skill| language.tr(skill.name)).collect();
     format!("{}: {}", language.tr(SKILLS), names.join(" · "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::world::skills;
 
     #[test]
     fn every_text_is_translated() {
         let mut texts = vec![TITLE, HINT, SKILLS];
-        for skill in Skill::ALL {
-            texts.push(skill.name());
-            texts.push(skill.description());
+        for skill in skills::all() {
+            texts.push(skill.name);
+            texts.push(skill.description);
         }
         for text in texts {
             assert_ne!(Language::Ukrainian.tr(text), text, "{text}");
@@ -267,7 +256,10 @@ mod tests {
     fn the_known_skills_read_as_one_line() {
         assert_eq!(known_skills(&[], Language::English), "");
         assert_eq!(
-            known_skills(&[Skill::Might, Skill::ShieldWall], Language::English),
+            known_skills(
+                &["might", "shield_wall"].map(|key| skills::named(key).unwrap()),
+                Language::English
+            ),
             "Skills: Might · Shield Wall"
         );
     }

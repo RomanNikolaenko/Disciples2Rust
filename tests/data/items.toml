@@ -1,0 +1,126 @@
+# Items for the tests of the rules: a copy of the shipped ones as they were on 2026-12-28.
+# It stays as it is, so that the game's own numbers can change without breaking a test.
+# What each line means is told in assets/data/items.toml.
+
+# Weapons
+
+[[item]]
+key = "tempered_sword"
+name = "Tempered Sword"
+uk = "Загартований меч"
+price = 150
+slot = "weapon"
+gives = { strength = 15 }
+
+[[item]]
+key = "dawnsteel_blade"
+name = "Dawnsteel Blade"
+uk = "Клинок світанкової сталі"
+price = 400
+slot = "weapon"
+gives = { strength = 30 }
+
+# Armor
+
+[[item]]
+key = "riveted_hauberk"
+name = "Riveted Hauberk"
+uk = "Клепана кольчуга"
+price = 150
+slot = "armor"
+gives = { health = 15 }
+
+[[item]]
+key = "bastion_plate"
+name = "Bastion Plate"
+uk = "Обладунок-бастіон"
+price = 300
+slot = "armor"
+gives = { armor = 15 }
+
+# Amulets
+
+[[item]]
+key = "wayfarer_charm"
+name = "Wayfarer's Charm"
+uk = "Оберіг мандрівника"
+price = 250
+slot = "amulet"
+gives = { steps = 2 }
+
+[[item]]
+key = "quickening_locket"
+name = "Quickening Locket"
+uk = "Медальйон прудкості"
+price = 200
+slot = "amulet"
+gives = { initiative = 15 }
+
+[[item]]
+key = "seal_of_command"
+name = "Seal of Command"
+uk = "Печатка проводиря"
+price = 350
+slot = "amulet"
+gives = { leadership = 1 }
+
+[[item]]
+key = "warding_stone"
+name = "Warding Stone"
+uk = "Камінь-оберіг"
+price = 200
+slot = "amulet"
+gives = { armor = 10 }
+
+# Potions
+
+[[item]]
+key = "healing_draught"
+name = "Healing Draught"
+uk = "Цілюще зілля"
+price = 50
+does = { heal = 50 }
+
+[[item]]
+key = "purifying_draught"
+name = "Purifying Draught"
+uk = "Очисне зілля"
+price = 40
+does = "cleanse"
+
+[[item]]
+key = "draught_of_might"
+name = "Draught of Might"
+uk = "Зілля сили"
+price = 75
+does = { might = { amount = 25, turns = 3 } }
+
+[[item]]
+key = "stoneskin_draught"
+name = "Stoneskin Draught"
+uk = "Зілля кам'яної шкіри"
+price = 75
+does = { ward = { amount = 30, turns = 3 } }
+
+# Scrolls
+
+[[item]]
+key = "scroll_of_fire"
+name = "Scroll of Fire"
+uk = "Сувій вогню"
+price = 100
+does = { fire = 45 }
+
+[[item]]
+key = "scroll_of_storm"
+name = "Scroll of Storm"
+uk = "Сувій бурі"
+price = 150
+does = { storm = 25 }
+
+[[item]]
+key = "scroll_of_binding"
+name = "Scroll of Binding"
+uk = "Сувій скування"
+price = 120
+does = "bind"

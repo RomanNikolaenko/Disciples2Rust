@@ -35,6 +35,38 @@ pub fn walkable(terrain: Terrain) -> bool {
     ground_cost(terrain).is_some()
 }
 
+/// The eight ways from a tile, clockwise from north.
+const AROUND: [(isize, isize); 8] = [
+    (0, -1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+    (-1, -1),
+];
+
+/// The tile beside `at` onto which one beaten from `foe` steps back: straight away from it
+/// or as near to that as it can, on ground it can stand on that is not `taken`; `None` with
+/// nowhere to go. (It follows Gallean's; Apache-2.0, see licenses/GALLEAN.md.)
+pub fn step_back(
+    map: &TerrainMap,
+    at: (usize, usize),
+    foe: (usize, usize),
+    taken: impl Fn((usize, usize)) -> bool,
+) -> Option<(usize, usize)> {
+    let away = |own: usize, foe: usize| (own as isize - foe as isize).signum();
+    let away = (away(at.0, foe.0), away(at.1, foe.1));
+    let straight = AROUND.iter().position(|&way| way == away)?;
+    [0, 7, 1, 6, 2, 5, 3, 4].into_iter().find_map(|turn| {
+        let (dx, dy) = AROUND[(straight + turn) % AROUND.len()];
+        let tile = (at.0.checked_add_signed(dx)?, at.1.checked_add_signed(dy)?);
+        let open = map.get(tile.0, tile.1).is_some_and(walkable) && !taken(tile);
+        open.then_some(tile)
+    })
+}
+
 /// What a step from `from` onto its neighbour `to` costs on `map`: the ground there, by
 /// [`DIAGONAL`] / [`STRAIGHT`] more across a corner (ground nobody walks counts as open).
 pub fn step_cost(map: &TerrainMap, from: (usize, usize), to: (usize, usize)) -> u32 {
@@ -244,6 +276,20 @@ mod tests {
             Some((0, 2))
         );
         assert_eq!(nearest_free(&map, (1, 1), |_| true), None);
+    }
+
+    #[test]
+    fn the_beaten_step_straight_away_or_as_near_to_that_as_they_can() {
+        let map = TerrainMap::from_rows(&["....", ".^..", "....", "~~~~"]);
+        let open = |_| false;
+        assert_eq!(step_back(&map, (2, 1), (1, 1), open), Some((3, 1)));
+        assert_eq!(step_back(&map, (1, 0), (0, 0), open), Some((2, 0)));
+        let taken = |tile| tile == (3, 1);
+        assert_eq!(step_back(&map, (2, 1), (1, 1), taken), Some((3, 0)));
+        // At the edge, before water and by a mountain: along them.
+        assert_eq!(step_back(&map, (3, 0), (2, 1), open), Some((2, 0)));
+        assert_eq!(step_back(&map, (1, 2), (0, 1), open), Some((2, 2)));
+        assert_eq!(step_back(&map, (2, 1), (1, 1), |_| true), None);
     }
 
     fn way(

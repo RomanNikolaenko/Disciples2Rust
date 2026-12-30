@@ -1,0 +1,442 @@
+# The props: every 3D model that can stand on a map. Lands grow them by themselves
+# (lands.toml), and a map can stand any of them anywhere by hand, by its `key`
+# (`[[props]]` in the map's own file). Read by src/game/world/landscape.rs.
+#
+# `model` is its FBX, relative to the assets folder. `size` scales it on top of 6 model
+# meters per tile; `sink` is how deep it sits in the ground, in the model's own meters
+# (dig rocks in past their widest place, or they seem to float); `shadow` is its contact
+# shadow's radius in tiles; `always_drawn` keeps it when the camera zooms out; `faces_road`
+# turns its front to a road; `sway` bends it in the wind, its top moving that share of its
+# height at full gust; with `blades` each blade and stem bends from its own root, as grass
+# does. `far` lists simpler models, each drawn while the zoom (pixels per tile) is `below`
+# its number. Each of its `looks` is one more prop, "<look>_<key>", the same but for its
+# pictures: `<picture>_<look>_color.webp` beside its own.
+
+# The user's plants (made with Meshy AI, made light for the game, see SOURCES.md in their
+# folder): a tuft of grass, the lawn (the same tuft
+# made light enough to cover a whole land; it looks right only among its like, so single
+# tufts are "grass"), daisies in the grass, dry tall grass and lavender. The carpet is low
+# grass. All are CC0. Each has simpler models for when the camera is far.
+[[prop]]
+key = "grass"
+model = "models/plants/grass.fbx"
+far = [
+    { model = "models/plants/grass_mid.fbx", below = 680 },
+    { model = "models/plants/grass_far.fbx", below = 260 },
+    { model = "models/plants/grass_farther.fbx", below = 130 },
+    { model = "models/plants/grass_farthest.fbx", below = 55 },
+]
+size = 1.4
+sink = 0.28
+shadow = 0.17
+always_drawn = true
+sway = 0.5
+blades = true
+
+[[prop]]
+key = "lawn"
+model = "models/plants/lawn.fbx"
+far = [
+    { model = "models/plants/lawn_far.fbx", below = 600 },
+    { model = "models/plants/lawn_farther.fbx", below = 190 },
+]
+size = 1.8
+sink = 0.15
+always_drawn = true
+sway = 0.5
+blades = true
+
+[[prop]]
+key = "carpet"
+model = "models/carpet/carpet.fbx"
+far = [
+    { model = "models/carpet/carpet_far.fbx", below = 420 },
+    { model = "models/carpet/carpet_farther.fbx", below = 150 },
+]
+size = 4.41
+sway = 0.4
+blades = true
+
+[[prop]]
+key = "daisies"
+model = "models/plants/meadow.fbx"
+far = [
+    { model = "models/plants/meadow_far.fbx", below = 200 },
+    { model = "models/plants/meadow_farther.fbx", below = 60 },
+]
+size = 2.3
+sink = 0.15
+shadow = 0.13
+sway = 0.45
+blades = true
+
+[[prop]]
+key = "tall_grass"
+model = "models/plants/tall.fbx"
+far = [
+    { model = "models/plants/tall_far.fbx", below = 200 },
+    { model = "models/plants/tall_farther.fbx", below = 60 },
+]
+size = 1.6
+sink = 0.42
+shadow = 0.15
+sway = 0.5
+blades = true
+
+[[prop]]
+key = "lavender"
+model = "models/plants/lavender.fbx"
+far = [
+    { model = "models/plants/lavender_far.fbx", below = 170 },
+    { model = "models/plants/lavender_farther.fbx", below = 65 },
+]
+size = 1.2
+sink = 0.18
+shadow = 0.05
+always_drawn = true
+sway = 0.18
+blades = true
+
+# Stones cut out of a model of the user's (see SOURCES.md in their folder), CC0.
+[[prop]]
+key = "stone_1"
+model = "models/stones/stone_1.fbx"
+size = 8.0
+sink = 0.035
+shadow = 0.032
+always_drawn = true
+
+[[prop]]
+key = "stone_2"
+model = "models/stones/stone_2.fbx"
+size = 8.0
+sink = 0.024
+shadow = 0.024
+always_drawn = true
+
+[[prop]]
+key = "stone_3"
+model = "models/stones/stone_3.fbx"
+size = 8.0
+sink = 0.026
+shadow = 0.021
+always_drawn = true
+
+[[prop]]
+key = "stone_4"
+model = "models/stones/stone_4.fbx"
+size = 8.0
+sink = 0.023
+shadow = 0.018
+always_drawn = true
+
+[[prop]]
+key = "stone_5"
+model = "models/stones/stone_5.fbx"
+size = 8.0
+sink = 0.022
+shadow = 0.023
+always_drawn = true
+
+[[prop]]
+key = "stone_6"
+model = "models/stones/stone_6.fbx"
+size = 8.0
+sink = 0.023
+shadow = 0.016
+always_drawn = true
+
+[[prop]]
+key = "stone_7"
+model = "models/stones/stone_7.fbx"
+size = 8.0
+sink = 0.019
+shadow = 0.018
+always_drawn = true
+
+# Rocks out of a model of the user's, CC0, and what lies about the dead land, made for the
+# game (see SOURCES.md in their folders). Each rock wears green moss, the moss dried up, or
+# none.
+[[prop]]
+key = "rock_1"
+model = "models/stones/rock_1.fbx"
+looks = ["dry", "bare"]
+far = [{ model = "models/stones/rock_1_far.fbx", below = 90 }]
+size = 2.6
+sink = 0.32
+shadow = 0.135
+always_drawn = true
+
+[[prop]]
+key = "rock_2"
+model = "models/stones/rock_2.fbx"
+looks = ["dry", "bare"]
+far = [{ model = "models/stones/rock_2_far.fbx", below = 90 }]
+size = 2.6
+sink = 0.26
+shadow = 0.08
+always_drawn = true
+
+[[prop]]
+key = "rock_3"
+model = "models/stones/rock_3.fbx"
+looks = ["dry", "bare"]
+far = [{ model = "models/stones/rock_3_far.fbx", below = 90 }]
+size = 2.6
+sink = 0.14
+shadow = 0.08
+always_drawn = true
+
+[[prop]]
+key = "rock_4"
+model = "models/stones/rock_4.fbx"
+looks = ["dry", "bare"]
+far = [{ model = "models/stones/rock_4_far.fbx", below = 90 }]
+size = 2.6
+sink = 0.19
+shadow = 0.08
+always_drawn = true
+
+[[prop]]
+key = "skull"
+model = "models/bones/skull.fbx"
+far = [{ model = "models/bones/skull_far.fbx", below = 110 }]
+size = 1.25
+sink = 0.07
+shadow = 0.075
+always_drawn = true
+
+[[prop]]
+key = "bone"
+model = "models/bones/bone.fbx"
+far = [{ model = "models/bones/bone_far.fbx", below = 110 }]
+size = 1.5
+sink = 0.02
+shadow = 0.035
+always_drawn = true
+
+[[prop]]
+key = "ribs"
+model = "models/bones/ribs.fbx"
+far = [{ model = "models/bones/ribs_far.fbx", below = 110 }]
+size = 1.7
+sink = 0.07
+shadow = 0.075
+always_drawn = true
+
+# What is left of plants on the dead land and on the burning one: bare broken stalks, flowers
+# hung dry, gnarled little trees and stumps. Models of their own, made for the game (see
+# SOURCES.md in their folder), and stiff: they hardly stir in the wind.
+
+[[prop]]
+key = "dead_stalks_1"
+model = "models/dead/dead_stalks_1.fbx"
+far = [
+    { model = "models/dead/dead_stalks_1_far.fbx", below = 200 },
+    { model = "models/dead/dead_stalks_1_farther.fbx", below = 60 },
+]
+size = 3.6
+sink = 0.012
+shadow = 0.034
+always_drawn = true
+sway = 0.1
+blades = true
+
+[[prop]]
+key = "dead_stalks_2"
+model = "models/dead/dead_stalks_2.fbx"
+far = [
+    { model = "models/dead/dead_stalks_2_far.fbx", below = 200 },
+    { model = "models/dead/dead_stalks_2_farther.fbx", below = 60 },
+]
+size = 3.6
+sink = 0.012
+shadow = 0.034
+always_drawn = true
+sway = 0.1
+blades = true
+
+[[prop]]
+key = "dead_flowers"
+model = "models/dead/dead_flowers.fbx"
+far = [
+    { model = "models/dead/dead_flowers_far.fbx", below = 200 },
+    { model = "models/dead/dead_flowers_farther.fbx", below = 60 },
+]
+size = 3.8
+sink = 0.012
+shadow = 0.03
+always_drawn = true
+sway = 0.14
+blades = true
+
+[[prop]]
+key = "dead_tree_1"
+model = "models/dead/dead_tree_1.fbx"
+far = [
+    { model = "models/dead/dead_tree_1_far.fbx", below = 200 },
+    { model = "models/dead/dead_tree_1_farther.fbx", below = 60 },
+]
+size = 5.0
+sink = 0.02
+shadow = 0.03
+always_drawn = true
+
+[[prop]]
+key = "dead_tree_2"
+model = "models/dead/dead_tree_2.fbx"
+far = [
+    { model = "models/dead/dead_tree_2_far.fbx", below = 200 },
+    { model = "models/dead/dead_tree_2_farther.fbx", below = 60 },
+]
+size = 5.0
+sink = 0.02
+shadow = 0.03
+always_drawn = true
+
+[[prop]]
+key = "dead_stump"
+model = "models/dead/dead_stump.fbx"
+far = [{ model = "models/dead/dead_stump_far.fbx", below = 110 }]
+size = 3.2
+sink = 0.02
+shadow = 0.036
+always_drawn = true
+
+[[prop]]
+key = "burnt_stalks_1"
+model = "models/dead/burnt_stalks_1.fbx"
+far = [
+    { model = "models/dead/burnt_stalks_1_far.fbx", below = 200 },
+    { model = "models/dead/burnt_stalks_1_farther.fbx", below = 60 },
+]
+size = 4.0
+sink = 0.012
+shadow = 0.034
+always_drawn = true
+sway = 0.04
+blades = true
+
+[[prop]]
+key = "burnt_stalks_2"
+model = "models/dead/burnt_stalks_2.fbx"
+far = [
+    { model = "models/dead/burnt_stalks_2_far.fbx", below = 200 },
+    { model = "models/dead/burnt_stalks_2_farther.fbx", below = 60 },
+]
+size = 4.0
+sink = 0.012
+shadow = 0.034
+always_drawn = true
+sway = 0.04
+blades = true
+
+[[prop]]
+key = "burnt_flowers"
+model = "models/dead/burnt_flowers.fbx"
+far = [
+    { model = "models/dead/burnt_flowers_far.fbx", below = 200 },
+    { model = "models/dead/burnt_flowers_farther.fbx", below = 60 },
+]
+size = 3.8
+sink = 0.012
+shadow = 0.03
+always_drawn = true
+sway = 0.05
+blades = true
+
+[[prop]]
+key = "burnt_tree_1"
+model = "models/dead/burnt_tree_1.fbx"
+far = [
+    { model = "models/dead/burnt_tree_1_far.fbx", below = 200 },
+    { model = "models/dead/burnt_tree_1_farther.fbx", below = 60 },
+]
+size = 5.0
+sink = 0.02
+shadow = 0.03
+always_drawn = true
+
+[[prop]]
+key = "burnt_tree_2"
+model = "models/dead/burnt_tree_2.fbx"
+far = [
+    { model = "models/dead/burnt_tree_2_far.fbx", below = 200 },
+    { model = "models/dead/burnt_tree_2_farther.fbx", below = 60 },
+]
+size = 5.0
+sink = 0.02
+shadow = 0.03
+always_drawn = true
+
+[[prop]]
+key = "burnt_stump"
+model = "models/dead/burnt_stump.fbx"
+far = [{ model = "models/dead/burnt_stump_far.fbx", below = 110 }]
+size = 3.2
+sink = 0.02
+shadow = 0.036
+always_drawn = true
+
+# What lies about in the woods: fallen branches, under moss, brown, bleached or charred, made
+# for the game; and drifts of the user's own leaves, CC0, a thick one and a few scattered
+# (see SOURCES.md in their folder).
+
+[[prop]]
+key = "branch_1"
+model = "models/woods/branch_1.fbx"
+looks = ["autumn", "dead", "burnt"]
+far = [
+    { model = "models/woods/branch_1_far.fbx", below = 200 },
+    { model = "models/woods/branch_1_farther.fbx", below = 60 },
+]
+size = 3.3
+shadow = 0.034
+always_drawn = true
+
+[[prop]]
+key = "branch_2"
+model = "models/woods/branch_2.fbx"
+looks = ["autumn", "dead", "burnt"]
+far = [
+    { model = "models/woods/branch_2_far.fbx", below = 200 },
+    { model = "models/woods/branch_2_farther.fbx", below = 60 },
+]
+size = 3.3
+shadow = 0.034
+always_drawn = true
+
+[[prop]]
+key = "leaves_1"
+model = "models/woods/leaves_1.fbx"
+far = [
+    { model = "models/woods/leaves_1_far.fbx", below = 200 },
+    { model = "models/woods/leaves_1_farther.fbx", below = 60 },
+]
+size = 4.0
+shadow = 0.05
+always_drawn = true
+
+[[prop]]
+key = "leaves_2"
+model = "models/woods/leaves_2.fbx"
+far = [
+    { model = "models/woods/leaves_2_far.fbx", below = 200 },
+    { model = "models/woods/leaves_2_farther.fbx", below = 60 },
+]
+size = 4.0
+always_drawn = true
+
+# A hand of bone reaching out of the earth, made for the game.
+
+[[prop]]
+key = "claws"
+model = "models/bones/claws.fbx"
+far = [
+    { model = "models/bones/claws_far.fbx", below = 200 },
+    { model = "models/bones/claws_farther.fbx", below = 60 },
+]
+size = 4.2
+sink = 0.03
+shadow = 0.055
+always_drawn = true

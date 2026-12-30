@@ -1,22 +1,32 @@
 //! Interface languages and the menu translations.
 //!
 //! The English text doubles as the translation key: `language.tr("Apply")`. A missing
-//! translation falls back to English; tests list the texts that must have one. Language
+//! translation falls back to English; tests list the texts that must have one. The names
+//! of items, spells, units and the like stand with their translations in the data files
+//! (see [`super::world::data`]). Language
 //! names are always shown in their own language; setting names ("Anti-Aliasing",
 //! "V-Sync", ...) and proper names (credits) are never translated.
 
 use serde::{Deserialize, Serialize};
 
 use super::settings::OptionValue;
-use super::world::battle::{Effect, Reach};
+use super::world::battle::{Affliction, Aid, Drain, Effect, Ill, Reach};
+use super::world::data;
 use super::world::economy::{Mana, Treasury};
 use super::world::items::Boost;
+use super::world::path;
 use super::world::spells::{Cast, SpellEffect};
 
-/// The interface font (Inter, SIL Open Font License, `assets/fonts/Inter-LICENSE.txt`),
-/// relative to the assets directory: regular and bold. It must cover every language's
-/// text (tested below).
-pub const UI_FONTS: [&str; 2] = ["fonts/Inter-Regular.ttf", "fonts/Inter-Bold.ttf"];
+/// The interface font (Inter) and the one of the gothic windows (Alegreya), relative to
+/// the assets directory: regular and bold of each. Both are under the SIL Open Font
+/// License (`assets/fonts/*-LICENSE.txt`) and must cover every language's text (tested
+/// below).
+pub const UI_FONTS: [&str; 4] = [
+    "fonts/Inter-Regular.ttf",
+    "fonts/Inter-Bold.ttf",
+    "fonts/Alegreya-Regular.ttf",
+    "fonts/Alegreya-Bold.ttf",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Language {
@@ -41,7 +51,9 @@ impl Language {
     pub fn tr(self, english: &'static str) -> &'static str {
         match self {
             Self::English => english,
-            Self::Ukrainian => ukrainian(english).unwrap_or(english),
+            Self::Ukrainian => ukrainian(english)
+                .or_else(|| data::ukrainian(english))
+                .unwrap_or(english),
         }
     }
 
@@ -74,14 +86,6 @@ impl Language {
         match self {
             Self::English => format!("{version} will be downloaded and the game will restart."),
             Self::Ukrainian => format!("{version} буде завантажено, і гра перезапуститься."),
-        }
-    }
-
-    /// A land of the world map by its number (1: the first): "Land 3".
-    pub fn land(self, number: usize) -> String {
-        match self {
-            Self::English => format!("Land {number}"),
-            Self::Ukrainian => format!("Земля {number}"),
         }
     }
 
@@ -336,11 +340,14 @@ impl Language {
         }
     }
 
-    /// The experience a battle gave: "Experience: +50 to each fighter left standing".
-    pub fn experience_each(self, points: u32) -> String {
+    /// The experience a battle gave to the one who took the `least` and to the one who took
+    /// the `most`: "Experience: +50 to each who lived", "Experience: from +12 to +50".
+    pub fn experience_gained(self, [least, most]: [u32; 2]) -> String {
         match self {
-            Self::English => format!("Experience: +{points} to each fighter left standing"),
-            Self::Ukrainian => format!("Досвід: +{points} кожному, хто вистояв"),
+            Self::English if least == most => format!("Experience: +{most} to each who lived"),
+            Self::English => format!("Experience: from +{least} to +{most}"),
+            Self::Ukrainian if least == most => format!("Досвід: +{most} кожному, хто вцілів"),
+            Self::Ukrainian => format!("Досвід: від +{least} до +{most}"),
         }
     }
 
@@ -629,8 +636,10 @@ impl Language {
             Boost::Armor(percent) => format!("Броня +{percent}%"),
             Boost::Initiative(percent) if english => format!("Initiative +{percent}%"),
             Boost::Initiative(percent) => format!("Ініціатива +{percent}%"),
-            Boost::Moves(points) if english => format!("Movement points +{points}"),
-            Boost::Moves(points) => format!("Очки руху +{points}"),
+            Boost::Steps(steps) if english => {
+                format!("Movement points +{}", steps * path::STRAIGHT)
+            }
+            Boost::Steps(steps) => format!("Очки руху +{}", steps * path::STRAIGHT),
             Boost::Leadership(more) if english => format!("Leadership +{more}"),
             Boost::Leadership(more) => format!("Лідерство +{more}"),
         }
@@ -673,6 +682,79 @@ impl Language {
         }
     }
 
+    /// What a blow leaves on whom it hits, named `name` in this language, and how often:
+    /// "Poison: 6 health a turn, 2–4 turns (93%)".
+    pub fn affliction(self, name: &str, affliction: &Affliction, chance: u32) -> String {
+        let english = self == Self::English;
+        let power = affliction.power;
+        let what = match affliction.kind {
+            Ill::Poison | Ill::Frostbite | Ill::Blister if english => {
+                Some(format!("{power} health a turn"))
+            }
+            Ill::Poison | Ill::Frostbite | Ill::Blister => Some(format!("{power} здоров'я за хід")),
+            Ill::Weaken if english => Some(format!("blows −{power}%")),
+            Ill::Weaken => Some(format!("удари −{power}%")),
+            Ill::Slow if english => Some(format!("initiative −{power}%")),
+            Ill::Slow => Some(format!("ініціатива −{power}%")),
+            Ill::Shatter if english => Some(format!("−{power}% till the battle's end")),
+            Ill::Shatter => Some(format!("−{power}% до кінця бою")),
+            Ill::Paralysis | Ill::Petrify | Ill::Fear => None,
+        };
+        let [least, most] = affliction.turns;
+        let lasts = match affliction.kind {
+            // These two last as long as the battle does.
+            Ill::Shatter | Ill::Fear => None,
+            _ if least < most => Some(format!("{least}–{}", self.turns(most))),
+            _ => Some(self.turns(most)),
+        };
+        let told: Vec<String> = what.into_iter().chain(lasts).collect();
+        let colon = if told.is_empty() { "" } else { ": " };
+        let mut text = format!("{name}{colon}{}", told.join(", "));
+        if chance < 100 {
+            text += &format!(" ({chance}%)");
+        }
+        text
+    }
+
+    /// What a fighter's blows give it.
+    pub fn drain(self, drain: Drain) -> String {
+        let percent = drain.percent;
+        match (self, drain.shared) {
+            (Self::English, false) => format!("{percent}% of its damage as health"),
+            (Self::English, true) => {
+                format!("{percent}% of its damage as health, for its side too")
+            }
+            (Self::Ukrainian, false) => format!("{percent}% шкоди стає його здоров'ям"),
+            (Self::Ukrainian, true) => format!("{percent}% шкоди — собі, зайве — своїм"),
+        }
+    }
+
+    /// What a fighter may do for its side (`against`: what it wards against, in this
+    /// language).
+    pub fn aid(self, aid: Aid, against: &str) -> String {
+        let english = self == Self::English;
+        match aid {
+            Aid::Heal(amount) if english => format!("Heals one by {amount}"),
+            Aid::Heal(amount) => format!("Лікує одного на {amount}"),
+            Aid::HealAll(amount) if english => format!("Heals everyone by {amount}"),
+            Aid::HealAll(amount) => format!("Лікує всіх на {amount}"),
+            Aid::Cure if english => "Rids one of poison, paralysis and the like".to_owned(),
+            Aid::Cure => "Знімає отруту, параліч і подібне".to_owned(),
+            Aid::Revive(share) if english => format!("Raises a fallen one with {share}% health"),
+            Aid::Revive(share) => format!("Підіймає полеглого: {share}% здоров'я"),
+            Aid::WarCry { percent, turns } if english => {
+                format!("The side's blows +{percent}% for {}", self.turns(turns))
+            }
+            Aid::WarCry { percent, turns } => {
+                format!("Удари своїх +{percent}% на {}", self.turns(turns))
+            }
+            Aid::Urge if english => "Lets another one act at once".to_owned(),
+            Aid::Urge => "Дає своєму бійцю походити одразу".to_owned(),
+            Aid::Protect(_) if english => format!("Wards one against: {against}"),
+            Aid::Protect(_) => format!("Захищає одного від: {against}"),
+        }
+    }
+
     /// "3 turns", "3 ходи".
     fn turns(self, count: u32) -> String {
         match self {
@@ -686,45 +768,6 @@ impl Language {
                 };
                 format!("{count} {word}")
             }
-        }
-    }
-
-    /// A supply in battle: its name and how many the hero has ("Healing Draught ×2").
-    pub fn supply_count(self, name: &'static str, count: usize) -> String {
-        if count > 1 {
-            format!("{} ×{count}", self.tr(name))
-        } else {
-            self.tr(name).to_owned()
-        }
-    }
-
-    /// A hero as its items leave it: "Health 120 / 150 · Damage 30–45 · Initiative 50 ·
-    /// Armor 10% · Movement points 80".
-    pub fn hero_stats(
-        self,
-        [health, whole]: [u32; 2],
-        [low, high]: [u32; 2],
-        initiative: u32,
-        armor: u32,
-        moves: u32,
-    ) -> String {
-        match self {
-            Self::English => format!(
-                "Health {health} / {whole} · Damage {low}–{high} · Initiative {initiative} · \
-                 Armor {armor}% · Movement points {moves}"
-            ),
-            Self::Ukrainian => format!(
-                "Здоров'я {health} / {whole} · Шкода {low}–{high} · Ініціатива {initiative} · \
-                 Броня {armor}% · Очки руху {moves}"
-            ),
-        }
-    }
-
-    /// A fighter's health: "Health 45 / 100".
-    pub fn health(self, health: u32, whole: u32) -> String {
-        match self {
-            Self::English => format!("Health {health} / {whole}"),
-            Self::Ukrainian => format!("Здоров'я {health} / {whole}"),
         }
     }
 
@@ -774,6 +817,20 @@ impl Language {
         }
     }
 
+    /// A fighter's health on the battle's bar: "Health 115 / 140".
+    pub fn hit_points(self, left: u32, whole: u32) -> String {
+        format!("{} {left} / {whole}", self.tr("Health"))
+    }
+
+    /// Like [`Self::reach`], in a word or two.
+    pub fn reach_short(self, reach: Reach) -> &'static str {
+        match (self, reach) {
+            (Self::English, Reach::Magic) => "Magic",
+            (Self::Ukrainian, Reach::Magic) => "Магія",
+            _ => self.reach(reach),
+        }
+    }
+
     /// The display-change countdown: "Reverting in 12 s".
     pub fn reverting_in(self, seconds: u32) -> String {
         match self {
@@ -786,7 +843,7 @@ impl Language {
 /// Whether `english` has a Ukrainian translation (for coverage tests).
 #[cfg(test)]
 pub fn is_translated(english: &str) -> bool {
-    ukrainian(english).is_some()
+    ukrainian(english).is_some() || data::ukrainian(english).is_some()
 }
 
 fn ukrainian(english: &str) -> Option<&'static str> {
@@ -841,30 +898,18 @@ fn ukrainian(english: &str) -> Option<&'static str> {
         "Save game" => "Зберегти гру",
         // Squad screen.
         "Squad" => "Загін",
-        "SQUAD" => "ЗАГІН",
         "Back line" => "Задній ряд",
         "Front line" => "Передній ряд",
-        "Click a fighter, then the place to move it to" => {
-            "Клацніть бійця, потім місце, куди його поставити"
-        }
-        "Click the place to move it to" => "Клацніть місце, куди його поставити",
         "Close" => "Закрити",
-        // Figure kinds.
-        "Paladin" => "Паладин",
-        "Aegis Knight" => "Лицар Егіди",
-        "Gilded Aegis" => "Позолочена Егіда",
-        "Ironbound Warlord" => "Залізний воєвода",
-        "Stonebound Sentinel" => "Камʼяний вартовий",
-        "Crimson Harbinger" => "Багряний провісник",
-        "Underdark Blade Dancer" => "Танцюрист клинків",
-        "Knight" => "Лицар",
-        "Dragon" => "Дракон",
         "Game saved" => "Гру збережено",
         "The game could not be saved" => "Не вдалося зберегти гру",
         // Load screen.
         "LOAD GAME" => "ЗАВАНТАЖИТИ ГРУ",
         "No saved games" => "Збережених ігор немає",
         "Loading…" => "Завантаження…",
+        "A data file has a mistake, so the game plays with the numbers it was built with" => {
+            "У файлі даних помилка, тож гра взяла числа, з якими її зібрано"
+        }
         "Water" => "Вода",
         "Plains" => "Рівнина",
         "Forest" => "Ліс",
@@ -953,7 +998,6 @@ fn ukrainian(english: &str) -> Option<&'static str> {
             "Останній воїн Ордену Світанку загинув."
         }
         // Battle.
-        "Attack" => "Атакувати",
         "Defend" => "Захищатися",
         "Retreat" => "Відступити",
         "To the map" => "На мапу",
@@ -967,7 +1011,9 @@ fn ukrainian(english: &str) -> Option<&'static str> {
         "Auto-battle" => "Автобій",
         "Manual" => "Вручну",
         "Auto-battle is on" => "Іде автобій",
-        "Click an enemy to attack" => "Клацніть ворога, щоб атакувати",
+        "Click an enemy to attack · right-click anyone to learn of them" => {
+            "Клацніть ворога, щоб атакувати · права кнопка розкаже про будь-кого"
+        }
         "Click an enemy: the spell falls on the whole squad" => {
             "Клацніть ворога: чари впадуть на весь загін"
         }
@@ -979,24 +1025,71 @@ fn ukrainian(english: &str) -> Option<&'static str> {
             "Клацніть ворога, щоб атакувати, або свого бійця, щоб кинути бойовий клич"
         }
         "War cry!" => "Бойовий клич!",
-        "Poisoned" => "Отруєно",
-        "Paralyzed" => "Паралізовано",
+        "Click an enemy to attack, or a fighter of yours to help" => {
+            "Клацніть ворога, щоб атакувати, або свого бійця, щоб допомогти"
+        }
+        "The battle is won: heal your own, or defend to leave it" => {
+            "Бій виграно: зціліть своїх або натисніть «Захищатися», щоб завершити"
+        }
+        "Acts at once" => "Ходить одразу",
+        "The squad retreated" => "Загін відступив",
+        "Retreats" => "Відступає",
+        "Miss" => "Промах",
+        "No effect" => "Не діє",
         "Loses the turn" => "Пропускає хід",
+        "Poisoned" => "Отруєно",
         "Poison" => "Отрута",
+        "Frostbitten" => "Обморожено",
+        "Frostbite" => "Мороз",
+        "Scalded" => "Обпечено",
+        "Burns" => "Опіки",
+        "Paralyzed" => "Паралізовано",
         "Paralysis" => "Параліч",
-        "Item" => "Предмет",
-        "Choose an item to use" => "Виберіть предмет",
-        "Click a wounded fighter of yours" => "Клацніть свого пораненого бійця",
-        "Click a poisoned or paralyzed fighter of yours" => {
-            "Клацніть свого отруєного чи паралізованого бійця"
+        "Petrified" => "Скам'яніння",
+        "Stone" => "Камінь",
+        "Flees" => "Тікає",
+        "Weakened" => "Ослаблено",
+        "Blows" => "Удари",
+        "Slowed" => "Сповільнено",
+        "Slow" => "Повільний",
+        "Armor broken" => "Броню розбито",
+        "Drag it onto a wounded fighter of yours" => "Перетягніть на свого пораненого бійця",
+        "Drag it onto a poisoned or paralyzed fighter of yours" => {
+            "Перетягніть на свого отруєного чи паралізованого бійця"
         }
-        "Click a fighter of yours" => "Клацніть свого бійця",
-        "Click an enemy" => "Клацніть ворога",
-        "Click an enemy: the storm strikes the whole squad" => {
-            "Клацніть ворога: буря вдарить по всьому загону"
+        "Drag it onto a fighter of yours" => "Перетягніть на свого бійця",
+        "Drag it onto an enemy" => "Перетягніть на ворога",
+        "Drag it onto an enemy: the storm strikes the whole squad" => {
+            "Перетягніть на ворога: буря вдарить по всьому загону"
         }
+        "No one needs it now" => "Зараз це нікому не потрібне",
+        "The hero uses it on its own turn" => "Герой використає це у свій хід",
         "Cured" => "Зцілено",
         "Ward" => "Захист",
+        // The window that tells of a fighter.
+        "Hero" => "Герой",
+        "Large creature" => "Велика істота",
+        "Fallen" => "Загинув",
+        "Left the battle" => "Покинув бій",
+        "Made of" => "Стихія",
+        "Mind" => "Розум",
+        "Life" => "Життя",
+        "Death" => "Смерть",
+        "Fire" => "Вогонь",
+        "Earth" => "Земля",
+        "Air" => "Повітря",
+        "Turning to stone" => "Скам'яніння",
+        "Fear" => "Страх",
+        "Weakness" => "Слабкість",
+        "Slowness" => "Повільність",
+        "Broken armor" => "Розбита броня",
+        "Afflicts" => "Насилає",
+        "Drains" => "Висмоктує",
+        "Helps" => "Допомагає",
+        "Immune to" => "Невразливий",
+        "Withstands once" => "Раз витримає",
+        "Now" => "Зараз",
+        "Click anywhere to close" => "Клацніть будь-де, щоб закрити",
         // The capital and its garrison.
         "CAPITAL" => "СТОЛИЦЯ",
         "Capital" => "Столиця",
@@ -1043,15 +1136,12 @@ fn ukrainian(english: &str) -> Option<&'static str> {
             "Клацніть заклинання, щоб вивчити його за золото: будь-якого рівня, скільки завгодно за хід"
         }
         "Sold at wizard's towers" => "Продається у вежах мага",
-        "Hawk's Eye" => "Око яструба",
-        "Gentle Rain" => "Лагідний дощ",
-        "Hailstorm" => "Градова буря",
         // The merchant's stall.
         "MERCHANT" => "ТОРГОВЕЦЬ",
         "Wares" => "Товари",
         "Nothing is left for sale" => "Більше нічого не продається",
-        "Click a ware to buy it, or an item of the bag to sell it; worn items come off on the equipment screen" => {
-            "Клацніть товар, щоб купити, або річ у сумці, щоб продати; вдягнене знімають на екрані спорядження"
+        "Click a ware to buy it, or an item of the bag to sell it; worn items come off in the hero's window" => {
+            "Клацніть товар, щоб купити, або річ у сумці, щоб продати; вдягнене знімають у вікні героя"
         }
         "Garrison" => "Гарнізон",
         "The hero stays with the squad" => "Герой лишається із загоном",
@@ -1066,8 +1156,6 @@ fn ukrainian(english: &str) -> Option<&'static str> {
         "Build" => "Звести",
         "Back" => "Назад",
         "Built" => "Зведено",
-        "Gilded Hall" => "Золочена зала",
-        "Mage Tower" => "Вежа магії",
         "One building a turn" => "Одна будівля за хід",
         "Not enough gold" => "Бракує золота",
         "A building opens a branch of fighters or a level of spells" => {
@@ -1097,11 +1185,6 @@ fn ukrainian(english: &str) -> Option<&'static str> {
         "The fog has lifted there already" => "Туман тут уже розвіявся",
         "One spell a turn" => "Одне заклинання за хід",
         "Not enough mana" => "Бракує мани",
-        "Sunlance" => "Сонячний спис",
-        "Healing Light" => "Цілюще світло",
-        "Morning Clarity" => "Ранкова ясність",
-        "Shield of First Light" => "Щит першого світла",
-        "Radiant Judgement" => "Сяйний присуд",
         // Hiring in the capital.
         "HIRE" => "НАЙМ",
         "Hire" => "Найняти",
@@ -1112,68 +1195,60 @@ fn ukrainian(english: &str) -> Option<&'static str> {
         "A fighter for the capital's garrison" => "Боєць до гарнізону столиці",
         "A fighter for the hero's squad" => "Боєць до загону героя",
         "A hero comes out onto the capital's tile" => "Герой вийде на клітинку столиці",
-        "Click a fighter to move it, or an empty place to hire one" => {
-            "Клацніть бійця, щоб перемістити його, або порожнє місце, щоб найняти"
+        "Drag fighters · double-click the hero to see its items · right-click anyone to learn of them" => {
+            "Перетягуйте бійців · подвійний клік на герої — його речі · права кнопка — про бійця"
         }
-        // Items and the hero's equipment.
-        "EQUIPMENT" => "СПОРЯДЖЕННЯ",
-        "Equipment" => "Спорядження",
-        "Worn" => "Вдягнено",
+        "Drag fighters · click an empty place to hire one · double-click the hero to see its items · right-click anyone to learn of them" => {
+            "Перетягуйте бійців · клік на порожньому місці — найняти · подвійний на герої — його речі · права кнопка — про бійця"
+        }
+        "Drag fighters · click an empty place to hire one · right-click anyone to learn of them" => {
+            "Перетягуйте бійців · клік на порожньому місці — найняти · права кнопка — про бійця"
+        }
+        "Drag fighters and items" => "Перетягуйте бійців і речі",
+        "Click to give the hero a name" => "Клік — змінити ім'я героя",
+        "Enter: keep it · Esc: leave it" => "Enter — зберегти · Esc — лишити як було",
+        // Items, those a hero wears and those in its bag.
         "Bag" => "Сумка",
-        "Empty" => "Порожньо",
         "The bag is empty" => "Сумка порожня",
         "Previous" => "Попередні",
         "Next" => "Наступні",
-        "Click an item in the bag to wear or drink it, or a worn one to take it off" => {
-            "Клацніть предмет у сумці, щоб вдягнути чи випити його, або вдягнений, щоб зняти"
+        "Double-click it or drag it onto the hero to put it on" => {
+            "Клацніть двічі або перетягніть на героя, щоб вдягнути"
         }
-        "Click a wounded fighter to heal, or the potion again to put it away" => {
-            "Клацніть пораненого бійця, щоб вилікувати, або зілля ще раз, щоб відкласти"
+        "Double-click it or drag it into the bag to take it off" => {
+            "Клацніть двічі або перетягніть у сумку, щоб зняти"
         }
-        "Heal whom?" => "Кого лікувати?",
+        "Drag it onto a wounded fighter" => "Перетягніть на пораненого бійця",
+        "It goes into battle with the hero" => "Герой візьме його в бій",
+        "Two kinds go into battle: drag it before them" => {
+            "У бій беруть два види: поставте його перед ними"
+        }
         "The squad needs the leadership it gives" => "Загону потрібне лідерство, яке він дає",
         "It is used in battle only" => "Його використовують лише в бою",
         "Already at full health" => "Здоров'я вже повне",
         "Potion" => "Зілля",
         "Scroll" => "Сувій",
-        "Healing Draught" => "Цілюще зілля",
-        "Purifying Draught" => "Очисне зілля",
-        "Draught of Might" => "Зілля сили",
-        "Stoneskin Draught" => "Зілля кам'яної шкіри",
-        "Scroll of Fire" => "Сувій вогню",
-        "Scroll of Storm" => "Сувій бурі",
-        "Scroll of Binding" => "Сувій скування",
         "Weapon" => "Зброя",
         "Armor" => "Обладунок",
         "Amulet" => "Амулет",
-        "Tempered Sword" => "Загартований меч",
-        "Dawnsteel Blade" => "Клинок світанкової сталі",
-        "Riveted Hauberk" => "Клепана кольчуга",
-        "Bastion Plate" => "Обладунок-бастіон",
-        "Wayfarer's Charm" => "Оберіг мандрівника",
-        "Quickening Locket" => "Медальйон прудкості",
-        "Seal of Command" => "Печатка проводиря",
-        "Warding Stone" => "Камінь-оберіг",
+        // The hero's window.
+        "Leadership" => "Лідерство",
+        "Level" => "Рівень",
+        "Moves" => "Ходи",
+        "Sight" => "Огляд",
+        "Experience" => "Досвід",
+        "LEADER ABILITIES" => "ЗДІБНОСТІ ЛІДЕРА",
+        "None yet" => "Ще жодного",
+        "Damage" => "Шкода",
+        "Health" => "Здоров'я",
+        "Initiative" => "Ініціатива",
+        "Protection" => "Броня",
+        "Accuracy" => "Влучність",
+        "Blow" => "Удар",
         // Hero skills.
         "NEW SKILL" => "НОВЕ ВМІННЯ",
         "Choose a skill to learn" => "Оберіть уміння, яке герой опанує",
         "Skills" => "Уміння",
-        "Toughness" => "Витривалість",
-        "Might" => "Міць",
-        "Swiftness" => "Стрімкість",
-        "Shield Wall" => "Стіна щитів",
-        "Pathfinder" => "Слідопит",
-        "Respite" => "Перепочинок",
-        "Mentor" => "Наставник",
-        "Plunder" => "Здобич",
-        "The hero's health +15%" => "Здоров'я героя +15%",
-        "The hero's blows and healing +15%" => "Удари й зцілення героя +15%",
-        "The whole squad's initiative +10%" => "Ініціатива всього загону +10%",
-        "The squad takes 10% less damage" => "Загін отримує на 10% менше шкоди",
-        "+2 steps of movement each day" => "+2 кроки руху щодня",
-        "The squad heals 10% each day" => "Загін щодня відновлює 10% здоров'я",
-        "The squad gains 20% more experience" => "Загін здобуває на 20% більше досвіду",
-        "Victories bring 25% more gold" => "Перемоги приносять на 25% більше золота",
         // Updates.
         "Checking…" => "Перевірка…",
         "Up to date" => "Актуальна версія",
@@ -1259,6 +1334,37 @@ mod tests {
     }
 
     #[test]
+    fn every_text_the_code_asks_for_is_translated() {
+        // Written the same in both languages.
+        const SAME: [&str; 1] = ["FXAA"];
+        fn look(dir: &std::path::Path, missing: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    look(&path, missing);
+                    continue;
+                }
+                let code = std::fs::read_to_string(&path).unwrap();
+                // (Put together here, so that it does not find itself.)
+                for asked in code.split(concat!(".tr", "(")).skip(1) {
+                    let Some(text) = asked.trim_start().strip_prefix('"') else {
+                        continue;
+                    };
+                    let text = text.split('"').next().unwrap();
+                    let known = ukrainian(text).or_else(|| data::ukrainian(text));
+                    if known.is_none() && !SAME.contains(&text) {
+                        missing.push(format!("{}: {text}", path.display()));
+                    }
+                }
+            }
+        }
+        let game = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/game");
+        let mut missing = Vec::new();
+        look(&game, &mut missing);
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+
+    #[test]
     fn saves_are_named_and_dated_in_both_languages() {
         assert_eq!(Language::English.save_name(None), "Autosave");
         assert_eq!(Language::Ukrainian.save_name(Some(3)), "Збереження 3");
@@ -1293,14 +1399,6 @@ mod tests {
         );
         assert_eq!(Language::English.turns(1), "1 turn");
         assert_eq!(Language::English.turns(3), "3 turns");
-        assert_eq!(
-            Language::Ukrainian.supply_count("Scroll of Fire", 2),
-            "Сувій вогню ×2"
-        );
-        assert_eq!(
-            Language::English.supply_count("Scroll of Fire", 1),
-            "Scroll of Fire"
-        );
     }
 
     #[test]
@@ -1518,7 +1616,7 @@ mod tests {
         let paths: Vec<PathBuf> = UI_FONTS.iter().map(|font| assets.join(font)).collect();
         let mut db = fontdb::Database::new();
         let families = crate::engine::render::ui_renderer::load_bundled_fonts(&mut db, &paths);
-        assert_eq!(families, ["Inter"]);
+        assert_eq!(families, ["Inter", "Alegreya"]);
         let faces: Vec<(fontdb::ID, fontdb::Weight)> =
             db.faces().map(|face| (face.id, face.weight)).collect();
         assert_eq!(faces.len(), UI_FONTS.len(), "one face per file");
@@ -1531,6 +1629,11 @@ mod tests {
             include_str!("settings/mod.rs"),
             include_str!("settings/graphics.rs"),
             include_str!("settings/display.rs"),
+            include_str!("../../assets/data/items.toml"),
+            include_str!("../../assets/data/spells.toml"),
+            include_str!("../../assets/data/skills.toml"),
+            include_str!("../../assets/data/units.toml"),
+            include_str!("../../assets/data/buildings.toml"),
             "АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯабвгґдеєжзиіїйклмнопрстуфхцчшщьюяʼ’«»№",
         ];
         let mut needed: Vec<char> = sources

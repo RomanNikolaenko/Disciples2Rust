@@ -1,16 +1,22 @@
 //! Screen-space UI renderer: textured sprites (stretched or 9-slice) with per-sprite
-//! material parameters, GPU text, and one offscreen group with group opacity.
+//! material parameters, GPU text, and offscreen groups with group opacity.
 //!
 //! Frame order:
-//! 1. Group pass (offscreen, cleared to transparent): group sprites, then group labels.
-//! 2. Surface pass: background sprites, then the group texture blended with the group
-//!    opacity, then the overlay layer (sprites, then labels) on top of everything —
-//!    dialogs and the FPS counter, which must not fade or be covered by group text.
+//! 1. Group passes (offscreen, cleared to transparent), for the group, for the popup over
+//!    it and for what has just closed: its sprites, then its labels.
+//! 2. Surface pass: background sprites, then the group's texture blended with the group
+//!    opacity; what dims it under the popup, then the popup's texture likewise; then what
+//!    has just closed, fading out; then the overlay layer (sprites, then labels) on top of
+//!    everything, what is dragged and the FPS counter, which must not fade or be covered by
+//!    group text.
+//!
+//! A group in full (opacity 1) looks the same drawn straight onto the surface, so it is:
+//! over the whole screen the detour costs the GPU about a millisecond a frame.
 //!
 //! Applying the opacity once, after the group's children are composed, keeps labels from
 //! double-blending over their buttons and lets masked children fade smoothly with their
-//! parent instead of popping in. The offscreen target is reused across frames and only
-//! recreated when the surface size changes.
+//! parent instead of popping in. Each offscreen target is made for the first fade, reused
+//! across frames and only recreated when the surface size changes.
 //!
 //! Alpha convention: premultiplied everywhere (textures, offscreen target, output).
 //!
@@ -23,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use glyphon::cosmic_text::Align;
+use glyphon::cosmic_text::{Align, FeatureTag, FontFeatures};
 use glyphon::{
     Attrs, Buffer, Cache, Color, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping,
     SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, fontdb,
@@ -75,6 +81,16 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
+}
+
+/// Which of the game's own fonts a label is set in; fixed per label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextFont {
+    /// The interface's.
+    #[default]
+    Sans,
+    /// The one with serifs.
+    Serif,
 }
 
 /// How a label is shaped; fixed per label.
@@ -187,11 +203,34 @@ pub struct UiFrame {
     pub group_sprites: Vec<Sprite>,
     pub group_labels: Vec<LabelDraw>,
     pub group_opacity: f32,
-    /// Drawn last, unaffected by the group opacity.
+    /// The group shows something else than in the frame before: what it showed fades out
+    /// (see [`Self::fade_closed`]).
+    pub group_replaced: bool,
+    /// What dims the group under the popup.
+    pub popup_under: Vec<Sprite>,
+    /// What opens over the group (a dialog, a window over a screen): composed as one, with
+    /// its own `popup_opacity`, as the group is.
+    pub popup_sprites: Vec<Sprite>,
+    pub popup_labels: Vec<LabelDraw>,
+    pub popup_opacity: f32,
+    /// Drawn last, unaffected by the opacities.
     pub overlay_sprites: Vec<Sprite>,
     pub overlay_labels: Vec<LabelDraw>,
     /// Runs of group sprites/labels clipped to a rectangle.
     group_clips: Vec<ClipSpan>,
+    /// The group and the popup as the frame before showed them, and what of it has closed
+    /// since and is fading out.
+    before: [Layer; 2],
+    leaving: Layer,
+}
+
+/// What a group is made of, kept beyond its frame.
+#[derive(Debug, Default)]
+struct Layer {
+    sprites: Vec<Sprite>,
+    labels: Vec<LabelDraw>,
+    clips: Vec<ClipSpan>,
+    opacity: f32,
 }
 
 /// A position in the group lists, taken before drawing content that will be clipped.
@@ -209,14 +248,49 @@ struct ClipSpan {
 }
 
 impl UiFrame {
+    /// Empties it for the next frame, which may still let what this one shows fade out.
     pub fn clear(&mut self) {
+        let [group, popup] = &mut self.before;
+        std::mem::swap(&mut group.sprites, &mut self.group_sprites);
+        std::mem::swap(&mut group.labels, &mut self.group_labels);
+        std::mem::swap(&mut group.clips, &mut self.group_clips);
+        group.opacity = std::mem::take(&mut self.group_opacity);
+        // (What dims the group goes with the popup.)
+        std::mem::swap(&mut popup.sprites, &mut self.popup_under);
+        popup.sprites.append(&mut self.popup_sprites);
+        std::mem::swap(&mut popup.labels, &mut self.popup_labels);
+        popup.clips.clear();
+        popup.opacity = std::mem::take(&mut self.popup_opacity);
+        self.group_replaced = false;
         self.background.clear();
         self.group_sprites.clear();
         self.group_labels.clear();
-        self.group_opacity = 0.0;
+        self.group_clips.clear();
+        self.popup_under.clear();
+        self.popup_labels.clear();
         self.overlay_sprites.clear();
         self.overlay_labels.clear();
-        self.group_clips.clear();
+    }
+
+    /// Lets what has closed since the frame before go on showing, fading out: the group if
+    /// it was replaced, and the popup if it is gone or another opens in its place (one
+    /// that is open only ever grows clearer). `share` of the fade passes with this frame.
+    /// Called once all of the frame is there.
+    pub fn fade_closed(&mut self, share: f32) {
+        let popup_gone = self.popup_opacity < self.before[POPUP].opacity;
+        for (group, closed) in [(GROUP, self.group_replaced), (POPUP, popup_gone)] {
+            if closed {
+                std::mem::swap(&mut self.leaving, &mut self.before[group]);
+            }
+        }
+        let left = self.leaving.opacity - share.max(0.0);
+        self.leaving.opacity = if left > 0.0 { left } else { 0.0 };
+    }
+
+    /// Lets what draws into the group draw into the popup, until it is called again.
+    pub fn swap_group_and_popup(&mut self) {
+        std::mem::swap(&mut self.group_sprites, &mut self.popup_sprites);
+        std::mem::swap(&mut self.group_labels, &mut self.popup_labels);
     }
 
     pub fn group_mark(&self) -> GroupMark {
@@ -236,9 +310,37 @@ impl UiFrame {
         });
     }
 
-    fn sprite_clip(&self, index: usize) -> Option<Rect> {
-        clip_for(&self.group_clips, |span| span.sprites.contains(&index))
+    /// What each group is made of: its sprites, its labels, their clips and its opacity.
+    fn groups(&self) -> [GroupContent<'_>; GROUPS] {
+        [
+            GroupContent {
+                sprites: &self.group_sprites,
+                labels: &self.group_labels,
+                clips: &self.group_clips,
+                opacity: self.group_opacity,
+            },
+            GroupContent {
+                sprites: &self.popup_sprites,
+                labels: &self.popup_labels,
+                clips: &[],
+                opacity: self.popup_opacity,
+            },
+            GroupContent {
+                sprites: &self.leaving.sprites,
+                labels: &self.leaving.labels,
+                clips: &self.leaving.clips,
+                opacity: self.leaving.opacity,
+            },
+        ]
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GroupContent<'a> {
+    sprites: &'a [Sprite],
+    labels: &'a [LabelDraw],
+    clips: &'a [ClipSpan],
+    opacity: f32,
 }
 
 /// The intersection of all spans that contain an item; `None` when none does.
@@ -276,8 +378,17 @@ struct Globals {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Binding {
     Set(usize),
-    Group,
+    /// The picture of a group composed offscreen: one of [`GROUPS`].
+    Composed(usize),
 }
+
+/// The groups that are composed offscreen while they fade: the frame's group, the popup
+/// over it, and what has just closed.
+const GROUP: usize = 0;
+const POPUP: usize = 1;
+#[cfg(test)]
+const LEAVING: usize = 2;
+const GROUPS: usize = 3;
 
 #[derive(Debug, Clone)]
 struct DrawCommand {
@@ -301,21 +412,25 @@ pub struct UiRenderer {
     no_glow: wgpu::TextureView,
     /// `None` marks a released slot, reused by the next texture set.
     texture_sets: Vec<Option<wgpu::BindGroup>>,
-    group: Option<GroupTarget>,
+    /// Where each group is composed, once it has faded.
+    composed: [Option<GroupTarget>; GROUPS],
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     vertices: Vec<SpriteVertex>,
     indices: Vec<u32>,
-    group_commands: Vec<DrawCommand>,
-    surface_commands: Vec<DrawCommand>,
+    /// What each group is made of.
+    group_commands: [Vec<DrawCommand>; GROUPS],
+    /// What stands under each, and its picture when it fades.
+    under_commands: [Vec<DrawCommand>; GROUPS],
+    overlay_commands: Vec<DrawCommand>,
     text: TextLayer,
 }
 
 impl UiRenderer {
     /// `format` is the surface format; the offscreen group target uses the same format so
     /// one pipeline and one glyph atlas serve both passes. `fonts` are the game's bundled
-    /// font files: the family of the first one that loads becomes the sans-serif font for
-    /// all labels (installed fonts remain as fallback for characters it lacks).
+    /// font files: the first family that loads becomes [`TextFont::Sans`] and the second
+    /// [`TextFont::Serif`] (installed fonts remain as fallback for characters they lack).
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -453,7 +568,7 @@ impl UiRenderer {
             sampler,
             no_glow,
             texture_sets: Vec::new(),
-            group: None,
+            composed: Default::default(),
             vertex_buffer: create_dynamic_buffer(
                 device,
                 "ui vertices",
@@ -463,8 +578,9 @@ impl UiRenderer {
             index_buffer: create_dynamic_buffer(device, "ui indices", wgpu::BufferUsages::INDEX, 0),
             vertices: Vec::new(),
             indices: Vec::new(),
-            group_commands: Vec::new(),
-            surface_commands: Vec::new(),
+            group_commands: Default::default(),
+            under_commands: Default::default(),
+            overlay_commands: Vec::new(),
             text: TextLayer::new(device, queue, format, fonts),
         }
     }
@@ -553,12 +669,22 @@ impl UiRenderer {
 
     /// Registers a text label; it is shaped lazily at the size it is drawn with.
     pub fn create_label(&mut self, text: &str, style: TextStyle) -> LabelId {
-        self.text.create_label(text, style)
+        self.create_label_in(TextFont::Sans, text, style)
+    }
+
+    /// Like [`Self::create_label`], in a font of its own.
+    pub fn create_label_in(&mut self, font: TextFont, text: &str, style: TextStyle) -> LabelId {
+        self.text.create_label(font, text, style)
     }
 
     /// Replaces a label's text; it is re-shaped on next use only if the text changed.
     pub fn set_label_text(&mut self, label: LabelId, text: &str) {
         self.text.set_label_text(label, text);
+    }
+
+    /// How wide `text` is, drawn on one line at `font_size` (physical pixels).
+    pub fn text_width(&mut self, font: TextFont, text: &str, bold: bool, font_size: f32) -> f32 {
+        self.text.width(font, text, bold, font_size)
     }
 
     /// Encodes the UI passes for one frame into `encoder`.
@@ -569,8 +695,13 @@ impl UiRenderer {
         frame: &UiFrame,
     ) {
         let size = [target.width, target.height];
-        self.ensure_group_target(target.device, size);
-        let draw_group = frame.group_opacity > 0.0;
+        let groups = frame.groups();
+        let apart = groups.map(|group| composed_apart(group.opacity));
+        for (group, apart) in apart.into_iter().enumerate() {
+            if apart {
+                self.ensure_group_target(target.device, group, size);
+            }
+        }
 
         target.queue.write_buffer(
             &self.globals_buffer,
@@ -581,19 +712,15 @@ impl UiRenderer {
             }),
         );
 
-        self.build_geometry(frame, size, draw_group);
+        self.build_geometry(frame, size);
         self.upload_geometry(target.device, target.queue);
-        if draw_group {
-            self.text.prepare(
-                target.device,
-                target.queue,
-                size,
-                TextPass::Group,
-                &frame.group_labels,
-                &frame.group_clips,
-            );
+        for (index, group) in groups.iter().enumerate() {
+            if group.opacity > 0.0 {
+                let (pass, labels) = (TextPass::Group(index), group.labels);
+                (self.text).prepare(target.device, target.queue, size, pass, labels, group.clips);
+            }
         }
-        self.text.prepare(
+        (self.text).prepare(
             target.device,
             target.queue,
             size,
@@ -602,39 +729,29 @@ impl UiRenderer {
             &[],
         );
 
-        if draw_group && let Some(group) = &self.group {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ui group pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &group.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            self.draw_commands(&mut pass, &self.group_commands);
-            self.text.render(TextPass::Group, &mut pass);
+        for (group, apart) in apart.into_iter().enumerate() {
+            if apart && let Some(composed) = &self.composed[group] {
+                let mut pass = begin_pass(
+                    encoder,
+                    "ui group pass",
+                    &composed.view,
+                    wgpu::Color::TRANSPARENT,
+                );
+                self.draw_commands(&mut pass, &self.group_commands[group]);
+                self.text.render(TextPass::Group(group), &mut pass);
+            }
         }
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ui surface pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(SURFACE_CLEAR),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            self.draw_commands(&mut pass, &self.surface_commands);
+            let mut pass = begin_pass(encoder, "ui surface pass", target.view, SURFACE_CLEAR);
+            for (index, group) in groups.iter().enumerate() {
+                self.draw_commands(&mut pass, &self.under_commands[index]);
+                if group.opacity > 0.0 && !apart[index] {
+                    self.draw_commands(&mut pass, &self.group_commands[index]);
+                    self.text.render(TextPass::Group(index), &mut pass);
+                }
+            }
+            self.draw_commands(&mut pass, &self.overlay_commands);
             self.text.render(TextPass::Overlay, &mut pass);
         }
 
@@ -668,8 +785,9 @@ impl UiRenderer {
         })
     }
 
-    fn ensure_group_target(&mut self, device: &wgpu::Device, size: [u32; 2]) {
-        if self.group.as_ref().is_some_and(|group| group.size == size) {
+    /// Makes the target that `group` is composed in, of `size`.
+    fn ensure_group_target(&mut self, device: &wgpu::Device, group: usize, size: [u32; 2]) {
+        if (self.composed[group].as_ref()).is_some_and(|target| target.size == size) {
             return;
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -688,57 +806,64 @@ impl UiRenderer {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.texture_bind_group(device, "ui group", &view, &self.no_glow);
-        self.group = Some(GroupTarget {
+        self.composed[group] = Some(GroupTarget {
             size,
             view,
             bind_group,
         });
     }
 
-    fn build_geometry(&mut self, frame: &UiFrame, size: [u32; 2], draw_group: bool) {
+    fn build_geometry(&mut self, frame: &UiFrame, size: [u32; 2]) {
         self.vertices.clear();
         self.indices.clear();
-        self.group_commands.clear();
-        self.surface_commands.clear();
+        for commands in self
+            .group_commands
+            .iter_mut()
+            .chain(&mut self.under_commands)
+        {
+            commands.clear();
+        }
+        self.overlay_commands.clear();
 
-        if draw_group {
-            for (index, sprite) in frame.group_sprites.iter().enumerate() {
-                let clip = frame.sprite_clip(index);
-                let range = push_sprite(&mut self.vertices, &mut self.indices, sprite, clip);
-                push_command(
-                    &mut self.group_commands,
-                    Binding::Set(sprite.textures.0),
-                    range,
-                );
+        let unders: [&[Sprite]; GROUPS] = [&frame.background, &frame.popup_under, &[]];
+        for (index, (group, under)) in frame.groups().into_iter().zip(unders).enumerate() {
+            if group.opacity > 0.0 {
+                for (at, sprite) in group.sprites.iter().enumerate() {
+                    let clip = clip_for(group.clips, |span| span.sprites.contains(&at));
+                    let range = push_sprite(&mut self.vertices, &mut self.indices, sprite, clip);
+                    push_command(
+                        &mut self.group_commands[index],
+                        Binding::Set(sprite.textures.0),
+                        range,
+                    );
+                }
             }
-        }
-        for sprite in &frame.background {
-            let range = push_sprite(&mut self.vertices, &mut self.indices, sprite, None);
-            push_command(
-                &mut self.surface_commands,
-                Binding::Set(sprite.textures.0),
-                range,
-            );
-        }
-        if draw_group {
-            let composite = Sprite {
-                textures: TextureSetId(usize::MAX), // Unused: bound via `Binding::Group`.
-                shape: SpriteShape::Stretched {
-                    rect: Rect::new(0.0, 0.0, size[0] as f32, size[1] as f32),
-                    uv: Rect::new(0.0, 0.0, 1.0, 1.0),
-                },
-                material: SpriteMaterial {
-                    opacity: frame.group_opacity.clamp(0.0, 1.0),
-                    ..SpriteMaterial::PLAIN
-                },
-            };
-            let range = push_sprite(&mut self.vertices, &mut self.indices, &composite, None);
-            push_command(&mut self.surface_commands, Binding::Group, range);
+            let commands = &mut self.under_commands[index];
+            for sprite in under {
+                let range = push_sprite(&mut self.vertices, &mut self.indices, sprite, None);
+                push_command(commands, Binding::Set(sprite.textures.0), range);
+            }
+            if composed_apart(group.opacity) {
+                let [width, height] = size.map(|side| side as f32);
+                let composite = Sprite {
+                    textures: TextureSetId(usize::MAX), // Unused: see `Binding::Composed`.
+                    shape: SpriteShape::Stretched {
+                        rect: Rect::new(0.0, 0.0, width, height),
+                        uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+                    },
+                    material: SpriteMaterial {
+                        opacity: group.opacity,
+                        ..SpriteMaterial::PLAIN
+                    },
+                };
+                let range = push_sprite(&mut self.vertices, &mut self.indices, &composite, None);
+                push_command(commands, Binding::Composed(index), range);
+            }
         }
         for sprite in &frame.overlay_sprites {
             let range = push_sprite(&mut self.vertices, &mut self.indices, sprite, None);
             push_command(
-                &mut self.surface_commands,
+                &mut self.overlay_commands,
                 Binding::Set(sprite.textures.0),
                 range,
             );
@@ -781,7 +906,9 @@ impl UiRenderer {
         for command in commands {
             let bind_group = match command.binding {
                 Binding::Set(index) => self.texture_sets.get(index).and_then(Option::as_ref),
-                Binding::Group => self.group.as_ref().map(|group| &group.bind_group),
+                Binding::Composed(group) => {
+                    (self.composed[group].as_ref()).map(|target| &target.bind_group)
+                }
             };
             let Some(bind_group) = bind_group else {
                 continue;
@@ -790,6 +917,34 @@ impl UiRenderer {
             pass.draw_indexed(command.indices.clone(), 0, 0..1);
         }
     }
+}
+
+/// Whether a group with this opacity has to be composed offscreen first: only one that is
+/// partly seen.
+fn composed_apart(opacity: f32) -> bool {
+    opacity > 0.0 && opacity < 1.0
+}
+
+/// A pass over all of `view`, cleared to `clear`.
+fn begin_pass<'encoder>(
+    encoder: &'encoder mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    clear: wgpu::Color,
+) -> wgpu::RenderPass<'encoder> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(clear),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    })
 }
 
 /// Buffers grow to the next power of two (min 4 KiB) and are reused afterwards.
@@ -893,6 +1048,7 @@ fn push_command(commands: &mut Vec<DrawCommand>, binding: Binding, indices: Rang
 struct Label {
     buffer: Buffer,
     text: String,
+    font: TextFont,
     style: TextStyle,
     /// Font size and width the buffer was last shaped for; `None` = needs shaping.
     shaped_size: Option<[f32; 2]>,
@@ -901,19 +1057,20 @@ struct Label {
 /// Which text renderer a label list goes through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextPass {
-    Group,
+    /// Those of one of the [`GROUPS`].
+    Group(usize),
     Overlay,
 }
 
-/// glyphon-based text. Labels are shaped once per size and cached. The group and the
-/// overlay are drawn in different passes, so each has its own renderer; both share one
+/// glyphon-based text. Labels are shaped once per size and cached. The groups and the
+/// overlay are drawn in different passes, so each has its own renderer; they share one
 /// glyph atlas.
 struct TextLayer {
     font_system: FontSystem,
     swash_cache: SwashCache,
     viewport: Viewport,
     atlas: TextAtlas,
-    group_renderer: TextRenderer,
+    group_renderers: [TextRenderer; GROUPS],
     overlay_renderer: TextRenderer,
     labels: Vec<Label>,
 }
@@ -941,6 +1098,10 @@ impl TextLayer {
             Some(family) => font_system.db_mut().set_sans_serif_family(family),
             None => tracing::warn!("no preferred sans-serif font installed; using the default"),
         }
+        // Without a serif font of the game's, its labels look as the others do.
+        if let Some(serif) = bundled.get(1).map(String::as_str).or(family) {
+            font_system.db_mut().set_serif_family(serif);
+        }
         tracing::info!(
             sans_serif = family.unwrap_or("default"),
             bundled = !bundled.is_empty(),
@@ -957,26 +1118,26 @@ impl TextLayer {
             ColorMode::Web
         };
         let mut atlas = TextAtlas::with_color_mode(device, queue, &cache, format, color_mode);
-        let group_renderer =
-            TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
-        let overlay_renderer =
-            TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let mut renderer = || TextRenderer::new(&mut atlas, device, Default::default(), None);
+        let group_renderers = [(); GROUPS].map(|_| renderer());
+        let overlay_renderer = renderer();
         Self {
             font_system,
             swash_cache: SwashCache::new(),
             viewport,
             atlas,
-            group_renderer,
+            group_renderers,
             overlay_renderer,
             labels: Vec::new(),
         }
     }
 
-    fn create_label(&mut self, text: &str, style: TextStyle) -> LabelId {
+    fn create_label(&mut self, font: TextFont, text: &str, style: TextStyle) -> LabelId {
         let buffer = Buffer::new(&mut self.font_system, Metrics::new(16.0, 20.0));
         self.labels.push(Label {
             buffer,
             text: text.to_owned(),
+            font,
             style,
             shaped_size: None,
         });
@@ -1015,11 +1176,6 @@ impl TextLayer {
                 Some(draw.rect.w),
                 Some(line_height),
             );
-            let weight = if label.style.bold {
-                Weight::BOLD
-            } else {
-                Weight::NORMAL
-            };
             let align = match label.style.align {
                 TextAlign::Left => Align::Left,
                 TextAlign::Center => Align::Center,
@@ -1027,7 +1183,7 @@ impl TextLayer {
             };
             label.buffer.set_text(
                 &label.text,
-                &Attrs::new().family(Family::SansSerif).weight(weight),
+                &letters(label.font, label.style.bold),
                 Shaping::Advanced,
                 Some(align),
             );
@@ -1072,7 +1228,7 @@ impl TextLayer {
             })
         });
         let renderer = match pass {
-            TextPass::Group => &mut self.group_renderer,
+            TextPass::Group(group) => &mut self.group_renderers[group],
             TextPass::Overlay => &mut self.overlay_renderer,
         };
         if let Err(error) = renderer.prepare(
@@ -1088,9 +1244,20 @@ impl TextLayer {
         }
     }
 
+    fn width(&mut self, font: TextFont, text: &str, bold: bool, font_size: f32) -> f32 {
+        let size = font_size.max(1.0);
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, size));
+        buffer.set_text(text, &letters(font, bold), Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        buffer
+            .layout_runs()
+            .map(|run| run.line_w)
+            .fold(0.0, f32::max)
+    }
+
     fn render(&self, which: TextPass, pass: &mut wgpu::RenderPass<'_>) {
         let renderer = match which {
-            TextPass::Group => &self.group_renderer,
+            TextPass::Group(group) => &self.group_renderers[group],
             TextPass::Overlay => &self.overlay_renderer,
         };
         if let Err(error) = renderer.render(&self.atlas, &self.viewport, pass) {
@@ -1101,6 +1268,22 @@ impl TextLayer {
     fn trim(&mut self) {
         self.atlas.trim();
     }
+}
+
+/// How the letters of `font` are drawn: digits as high as capitals, for a serif font's own
+/// may stand up and hang down.
+fn letters(font: TextFont, bold: bool) -> Attrs<'static> {
+    let mut figures = FontFeatures::new();
+    figures.enable(FeatureTag::new(b"lnum"));
+    let family = match font {
+        TextFont::Sans => Family::SansSerif,
+        TextFont::Serif => Family::Serif,
+    };
+    let weight = if bold { Weight::BOLD } else { Weight::NORMAL };
+    Attrs::new()
+        .family(family)
+        .weight(weight)
+        .font_features(figures)
 }
 
 /// Loads font files into `db` and returns the families they add, in file order. A file
@@ -1152,6 +1335,80 @@ mod tests {
             shape,
             material: SpriteMaterial::PLAIN,
         }
+    }
+
+    #[test]
+    fn only_a_group_partly_seen_is_composed_offscreen() {
+        assert!(!composed_apart(0.0) && !composed_apart(1.0));
+        assert!(composed_apart(0.001) && composed_apart(0.999));
+    }
+
+    /// A frame after `frame` whose group and popup show the sprites of these numbers.
+    fn next_frame(frame: &mut UiFrame, group: usize, popup: Option<(usize, f32)>) {
+        frame.clear();
+        let rect = Rect::new(0.0, 0.0, 9.0, 9.0);
+        let uv = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let shown = |number| sprite(number, SpriteShape::Stretched { rect, uv });
+        let mark = frame.group_mark();
+        frame.group_sprites.push(shown(group));
+        frame.clip_group_since(mark, rect);
+        frame.group_opacity = 1.0;
+        if let Some((number, opacity)) = popup {
+            frame.popup_under.push(shown(0));
+            frame.popup_sprites.push(shown(number));
+            frame.popup_opacity = opacity;
+        }
+    }
+
+    /// The numbers of the sprites fading out, and how much of them still shows.
+    fn leaving(frame: &UiFrame) -> (Vec<usize>, f32) {
+        let group = frame.groups()[LEAVING];
+        let numbers = group.sprites.iter().map(|sprite| sprite.textures.0);
+        (numbers.collect(), group.opacity)
+    }
+
+    #[test]
+    fn a_popup_that_closes_fades_out_with_what_dims_the_rest() {
+        let mut frame = UiFrame::default();
+        for opacity in [0.5, 1.0, 1.0] {
+            next_frame(&mut frame, 1, Some((7, opacity)));
+            frame.fade_closed(0.25);
+            assert_eq!(leaving(&frame).1, 0.0, "it is open");
+        }
+        for left in [0.75, 0.5, 0.25, 0.0, 0.0] {
+            next_frame(&mut frame, 1, None);
+            frame.fade_closed(0.25);
+            assert_eq!(leaving(&frame), (vec![0, 7], left));
+        }
+    }
+
+    #[test]
+    fn what_opens_in_its_place_lets_the_closed_one_fade() {
+        let mut frame = UiFrame::default();
+        next_frame(&mut frame, 1, Some((7, 1.0)));
+        frame.fade_closed(0.25);
+        next_frame(&mut frame, 1, Some((8, 0.25)));
+        frame.fade_closed(0.25);
+        assert_eq!(leaving(&frame), (vec![0, 7], 0.75));
+        next_frame(&mut frame, 1, Some((8, 0.5)));
+        frame.fade_closed(0.25);
+        assert_eq!(leaving(&frame), (vec![0, 7], 0.5));
+    }
+
+    #[test]
+    fn a_group_fades_out_only_when_it_is_said_to_be_replaced() {
+        let mut frame = UiFrame::default();
+        next_frame(&mut frame, 1, None);
+        frame.fade_closed(0.25);
+        next_frame(&mut frame, 2, None);
+        frame.fade_closed(0.25);
+        assert_eq!(leaving(&frame).1, 0.0);
+        next_frame(&mut frame, 3, None);
+        frame.group_replaced = true;
+        frame.fade_closed(0.25);
+        assert_eq!(leaving(&frame), (vec![2], 0.75));
+        // As it was: clipped where it was.
+        assert_eq!(frame.groups()[LEAVING].clips.len(), 1);
     }
 
     #[test]
@@ -1244,16 +1501,13 @@ mod tests {
         frame.clip_group_since(inner, Rect::new(50.0, 0.0, 100.0, 100.0));
         frame.clip_group_since(outer, Rect::new(0.0, 0.0, 100.0, 100.0));
         frame.group_sprites.push(plain);
-        assert_eq!(frame.sprite_clip(0), None, "before the mark");
-        assert_eq!(
-            frame.sprite_clip(1),
-            Some(Rect::new(0.0, 0.0, 100.0, 100.0))
-        );
-        assert_eq!(
-            frame.sprite_clip(2),
-            Some(Rect::new(50.0, 0.0, 50.0, 100.0))
-        );
-        assert_eq!(frame.sprite_clip(3), None, "after the span");
+        let clip_of = |frame: &UiFrame, sprite: usize| {
+            clip_for(&frame.group_clips, |span| span.sprites.contains(&sprite))
+        };
+        assert_eq!(clip_of(&frame, 0), None, "before the mark");
+        assert_eq!(clip_of(&frame, 1), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        assert_eq!(clip_of(&frame, 2), Some(Rect::new(50.0, 0.0, 50.0, 100.0)));
+        assert_eq!(clip_of(&frame, 3), None, "after the span");
         frame.clear();
         assert!(frame.group_clips.is_empty());
     }
@@ -1264,7 +1518,7 @@ mod tests {
         push_command(&mut commands, Binding::Set(1), 0..6);
         push_command(&mut commands, Binding::Set(1), 6..12);
         push_command(&mut commands, Binding::Set(2), 12..18);
-        push_command(&mut commands, Binding::Group, 18..24);
+        push_command(&mut commands, Binding::Composed(GROUP), 18..24);
         assert_eq!(commands.len(), 3);
         assert_eq!(commands[0].indices, 0..12);
     }

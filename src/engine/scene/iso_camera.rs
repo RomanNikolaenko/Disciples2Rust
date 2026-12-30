@@ -1,7 +1,8 @@
 //! An isometric-style camera over a flat, bounded world: orthographic, looking down at
-//! [`PITCH`], turned about the vertical by its yaw. It starts from the diagonal
-//! ([`START_YAW`]), so a square map shows as a diamond, and turns all the way round about
-//! the point at the screen's center.
+//! its pitch, turned about the vertical by its yaw. It starts from the diagonal
+//! ([`START_YAW`]) at [`PITCH`], so a square map shows as a diamond, and goes about the
+//! point at the screen's center: all the way round, and from beside the things on the
+//! ground ([`LOWEST_PITCH`]) to straight above them.
 //!
 //! Coordinate spaces:
 //! - **map**: 2D world points `(x, y)` in tiles, origin at the map's top-left corner, y
@@ -17,16 +18,22 @@
 //! The picture snaps to whole pixels (see [`IsoCamera::view`]): panning moves it by whole
 //! pixels, and the center shows up to half a pixel off the screen's middle.
 
-use std::f32::consts::FRAC_PI_4;
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
-use glam::camera::rh::{proj::directx, view};
-use glam::{Mat2, Mat4, Vec2, Vec3, Vec4Swizzles as _};
+use glam::camera::rh::proj::directx;
+use glam::{Mat2, Mat3, Mat4, Vec2, Vec3, Vec4Swizzles as _};
 
 /// Turn about +Y of the direction the camera looks from, as it starts: from the map's
 /// south-east.
 pub const START_YAW: f32 = FRAC_PI_4;
-/// Angle between the ground and the direction the camera looks along.
+/// Angle between the ground and the direction the camera looks along, as it starts.
 pub const PITCH: f32 = 0.62; // ~35.5°
+/// The least of that angle: from here things show from their side, each standing on the
+/// ground's edge. Not quite level, so that every line of sight still meets the ground.
+pub const LOWEST_PITCH: f32 = 0.035; // 2°
+/// Seen lower than this, the ground is moved as if from here: a pixel up the screen spans
+/// ever more of it, and the view would leap across the map.
+const LOWEST_PAN_PITCH: f32 = 0.25; // ~14°
 /// How far the eye stands back from the center, and the depth range around it (world
 /// units); generous for maps of a few hundred tiles.
 const EYE_DISTANCE: f32 = 800.0;
@@ -46,11 +53,14 @@ pub struct IsoCamera {
     /// Turn about +Y of the direction the camera looks from (radians; any value, not
     /// wrapped).
     yaw: f32,
+    /// Angle between the ground and the direction it looks along, [`LOWEST_PITCH`] to a
+    /// right angle (straight down).
+    pitch: f32,
 }
 
 impl IsoCamera {
     /// A camera centered on the map at `zoom`, kept within `min_zoom..=max_zoom`, at
-    /// [`START_YAW`].
+    /// [`START_YAW`] and [`PITCH`].
     pub fn new(map: Vec2, viewport: Vec2, zoom: f32, min_zoom: f32, max_zoom: f32) -> Self {
         let mut camera = Self {
             center: map / 2.0,
@@ -60,6 +70,7 @@ impl IsoCamera {
             min_zoom: min_zoom.max(1e-3),
             max_zoom: max_zoom.max(min_zoom),
             yaw: START_YAW,
+            pitch: PITCH,
         };
         camera.zoom = camera.clamp_zoom_value(zoom);
         camera
@@ -82,6 +93,24 @@ impl IsoCamera {
         }
     }
 
+    /// How steeply the camera looks down (see [`Self::set_pitch`]).
+    pub fn pitch(&self) -> f32 {
+        self.pitch
+    }
+
+    /// Tilts the camera about the point at the screen's center: `pitch` radians between the
+    /// ground and the direction it looks along, kept within [`Self::clamp_pitch`].
+    pub fn set_pitch(&mut self, pitch: f32) {
+        if pitch.is_finite() {
+            self.pitch = Self::clamp_pitch(pitch);
+        }
+    }
+
+    /// The nearest pitch to `pitch` a camera can have.
+    pub fn clamp_pitch(pitch: f32) -> f32 {
+        pitch.clamp(LOWEST_PITCH, FRAC_PI_2)
+    }
+
     pub fn viewport(&self) -> Vec2 {
         self.viewport
     }
@@ -97,15 +126,15 @@ impl IsoCamera {
 
     /// Unit vector from the center towards the eye.
     pub fn eye_direction(&self) -> Vec3 {
-        Self::eye_direction_at(self.yaw)
+        Self::eye_direction_at(self.yaw, self.pitch)
     }
 
-    /// Unit vector from the center towards the eye of a camera at `yaw`.
-    pub fn eye_direction_at(yaw: f32) -> Vec3 {
+    /// Unit vector from the center towards the eye of a camera at `yaw` and `pitch`.
+    fn eye_direction_at(yaw: f32, pitch: f32) -> Vec3 {
         Vec3::new(
-            yaw.sin() * PITCH.cos(),
-            PITCH.sin(),
-            yaw.cos() * PITCH.cos(),
+            yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            yaw.cos() * pitch.cos(),
         )
     }
 
@@ -129,15 +158,16 @@ impl IsoCamera {
 
     /// The view's rotation alone: world → the lighting frame (+Z towards the viewer).
     pub fn view_rotation(&self) -> Mat4 {
-        Self::rotation_at(self.yaw)
+        Self::rotation_at(self.yaw, self.pitch)
     }
 
-    /// The view's rotation of a camera at `yaw`, the same wherever it looks: world → the
-    /// lighting frame.
-    pub fn rotation_at(yaw: f32) -> Mat4 {
-        let mut rotation = view::look_at_mat4(Self::eye_direction_at(yaw), Vec3::ZERO, Vec3::Y);
-        rotation.w_axis = glam::Vec4::W;
-        rotation
+    /// The view's rotation of a camera at `yaw` and `pitch`, the same wherever it looks:
+    /// world → the lighting frame. Made of the camera's own axes, not of a point looked at
+    /// and an up, which say nothing about a camera that looks straight down.
+    fn rotation_at(yaw: f32, pitch: f32) -> Mat4 {
+        let eye = Self::eye_direction_at(yaw, pitch);
+        let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+        Mat4::from_mat3(Mat3::from_cols(right, eye.cross(right), eye).transpose())
     }
 
     /// World → clip space (wgpu depth 0..1).
@@ -169,13 +199,6 @@ impl IsoCamera {
         (origin, -self.eye_direction())
     }
 
-    /// The map point at height 0 under screen position `screen`.
-    pub fn screen_to_world(&self, screen: Vec2) -> Vec2 {
-        let (origin, forward) = self.screen_ray(screen);
-        let ground = origin + forward * (-origin.y / forward.y);
-        Vec2::new(ground.x, ground.z)
-    }
-
     /// The map point at the viewport's center.
     pub fn center(&self) -> Vec2 {
         self.center
@@ -189,21 +212,25 @@ impl IsoCamera {
         }
     }
 
-    /// Moves the view so the ground follows a pointer drag of `delta` screen pixels.
+    /// Moves the view so the ground follows a pointer drag of `delta` screen pixels (up and
+    /// down only in part when seen from beside, see [`Self::map_offset`]).
     pub fn pan_screen(&mut self, delta: Vec2) {
         self.center -= self.map_offset(delta);
         self.clamp_center();
     }
 
-    /// How far apart on the map (at height 0) two points `delta` screen pixels apart lie.
+    /// How far apart on the map (at height 0) two points `delta` screen pixels apart lie,
+    /// for moving the view: below [`LOWEST_PAN_PITCH`] as if seen from there.
     pub fn map_offset(&self, delta: Vec2) -> Vec2 {
-        self.ground_axes().inverse() * delta / self.zoom.max(1e-3)
+        let axes = Self::ground_axes_at(self.yaw, self.pitch.max(LOWEST_PAN_PITCH));
+        axes.inverse() * delta / self.zoom.max(1e-3)
     }
 
-    /// Where a unit step along the map's x (first column) and y (second) goes on screen:
-    /// the x right and y down, for a zoom of one pixel per world unit.
-    pub fn ground_axes(&self) -> Mat2 {
-        let rotation = self.view_rotation();
+    /// Where a unit step along the map's x (first column) and y (second) goes on the screen
+    /// of a camera at `yaw` and `pitch`: the x right and y down, for a zoom of one pixel per
+    /// world unit.
+    pub fn ground_axes_at(yaw: f32, pitch: f32) -> Mat2 {
+        let rotation = Self::rotation_at(yaw, pitch);
         let axis = |step: Vec3| {
             let across = rotation.transform_vector3(step);
             Vec2::new(across.x, -across.y)
@@ -217,17 +244,25 @@ impl IsoCamera {
     }
 
     /// Sets the zoom while the map point under `anchor` (screen pixels) stays put, as
-    /// far as the map's edges allow.
+    /// far as the map's edges allow (and seen from beside, [`Self::map_offset`]).
     pub fn zoom_at(&mut self, anchor: Vec2, zoom: f32) {
-        let fixed = self.screen_to_world(anchor);
+        let from_center = anchor - self.viewport / 2.0;
+        let before = self.map_offset(from_center);
         self.zoom = self.clamp_zoom_value(zoom);
-        self.center += fixed - self.screen_to_world(anchor);
+        self.center += before - self.map_offset(from_center);
         self.clamp_center();
     }
 
     /// The viewport changed size (physical pixels).
     pub fn set_viewport(&mut self, viewport: Vec2) {
         self.viewport = viewport;
+    }
+
+    /// Sets the zooms allowed from now on; the zoom itself follows with the next
+    /// [`Self::zoom_at`].
+    pub fn set_zoom_range(&mut self, min_zoom: f32, max_zoom: f32) {
+        self.min_zoom = min_zoom.max(1e-3);
+        self.max_zoom = max_zoom.max(self.min_zoom);
     }
 
     fn clamp_center(&mut self) {
@@ -243,6 +278,13 @@ mod tests {
         /// Screen position of map point `map` (at height 0).
         fn map_to_screen(&self, map: Vec2) -> Vec2 {
             self.point_to_screen(Vec3::new(map.x, 0.0, map.y))
+        }
+
+        /// The map point at height 0 under screen position `screen`.
+        fn screen_to_world(&self, screen: Vec2) -> Vec2 {
+            let (origin, forward) = self.screen_ray(screen);
+            let ground = origin + forward * (-origin.y / forward.y);
+            Vec2::new(ground.x, ground.z)
         }
     }
 
@@ -297,13 +339,15 @@ mod tests {
         let mut camera = camera();
         let anchor = Vec2::new(700.0, 400.0);
         let under = camera.screen_to_world(anchor);
-        camera.zoom_at(anchor, 70.0);
+        // In many small steps, as the wheel's smooth zoom goes: nothing adds up. The picture
+        // snaps to whole pixels before and after, and one up the screen spans more ground.
+        for step in 1..=22 {
+            camera.zoom_at(anchor, 48.0 + step as f32);
+        }
         assert_eq!(camera.zoom(), 70.0);
-        assert!(
-            camera
-                .screen_to_world(anchor)
-                .abs_diff_eq(under, SNAP / 70.0)
-        );
+        let pixel = Vec2::new(1.0, 1.0 / PITCH.sin()).length() * (1.0 / 48.0 + 1.0 / 70.0);
+        let off = camera.screen_to_world(anchor).distance(under);
+        assert!(off < SNAP * pixel, "{off}");
         // A drag moves the ground with the pointer.
         let grabbed = camera.screen_to_world(anchor);
         camera.pan_screen(Vec2::new(50.0, -30.0));
@@ -316,6 +360,11 @@ mod tests {
         camera.zoom_at(anchor, 1000.0);
         assert_eq!(camera.zoom(), 96.0);
         assert_eq!(camera.clamp_zoom_value(f32::NAN), 20.0);
+        camera.set_zoom_range(30.0, 60.0);
+        camera.zoom_at(anchor, 1000.0);
+        assert_eq!(camera.zoom(), 60.0);
+        camera.zoom_at(anchor, 1.0);
+        assert_eq!(camera.zoom(), 30.0);
     }
 
     #[test]
@@ -324,7 +373,8 @@ mod tests {
         for yaw in [START_YAW, 1.3, 4.0] {
             camera.set_yaw(yaw);
             let step = Vec2::new(3.0, -2.0);
-            let on_screen = camera.ground_axes() * step * camera.zoom();
+            let axes = IsoCamera::ground_axes_at(camera.yaw(), camera.pitch());
+            let on_screen = axes * step * camera.zoom();
             let middle = MAP / 2.0;
             let seen = camera.map_to_screen(middle + step) - camera.map_to_screen(middle);
             assert!(seen.abs_diff_eq(on_screen, 1e-2), "{seen} {on_screen}");
@@ -388,6 +438,37 @@ mod tests {
     }
 
     #[test]
+    fn tilting_shows_things_from_straight_above_to_beside_them() {
+        let mut camera = camera();
+        let foot = Vec3::new(60.0, 0.0, 60.0);
+        // The top of what stands on the center, and a point on the ground a step nearer.
+        let (top, near) = (foot + Vec3::Y, foot + Vec3::new(1.0, 0.0, 1.0));
+        let seen = |camera: &IsoCamera, point: Vec3| {
+            (camera.point_to_screen(point) - camera.point_to_screen(foot)) / camera.zoom()
+        };
+        // Straight above: its top hides its foot, and the ground keeps its true size.
+        camera.set_pitch(10.0);
+        assert_eq!(camera.pitch(), FRAC_PI_2);
+        assert!(seen(&camera, top).abs_diff_eq(Vec2::ZERO, 1e-3));
+        assert!(seen(&camera, near).abs_diff_eq(Vec2::new(0.0, 2.0_f32.sqrt()), 1e-3));
+        // Beside: it stands at its true height, and the ground is all but a line.
+        camera.set_pitch(-10.0);
+        assert_eq!(camera.pitch(), LOWEST_PITCH);
+        assert!(seen(&camera, top).abs_diff_eq(Vec2::new(0.0, -1.0), 1e-3));
+        assert!(seen(&camera, near).y < 0.06);
+        camera.set_pitch(f32::NAN);
+        assert_eq!(camera.pitch(), LOWEST_PITCH);
+        // Points still round trip, and a drag up the screen does not leap over the map.
+        let anchor = Vec2::new(960.0, 545.0);
+        let back = camera.screen_to_world(anchor);
+        let shown = camera.point_to_screen(Vec3::new(back.x, 0.0, back.y));
+        assert!(shown.abs_diff_eq(anchor, 1e-1), "{shown}");
+        let center = camera.center();
+        camera.pan_screen(Vec2::new(0.0, 48.0));
+        assert!(center.distance(camera.center()) < 5.0);
+    }
+
+    #[test]
     fn turning_keeps_the_center_and_turns_the_map_about_it() {
         let mut camera = camera();
         camera.look_at(Vec2::new(40.0, 70.0));
@@ -418,7 +499,7 @@ mod tests {
         );
         // Rays look along the eye, down.
         let (_, forward) = camera.screen_ray(anchor);
-        assert!(forward.abs_diff_eq(-IsoCamera::eye_direction_at(1.3), 1e-6));
+        assert!(forward.abs_diff_eq(-IsoCamera::eye_direction_at(1.3, PITCH), 1e-6));
         // Nonsense keeps the turn.
         camera.set_yaw(f32::NAN);
         assert_eq!(camera.yaw(), 1.3);

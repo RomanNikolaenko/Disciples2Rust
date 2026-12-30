@@ -6,10 +6,13 @@
 
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
+
 use super::squad::Garrison;
 
 /// A kind of mana: one per faction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mana {
     /// The Order of Dawn's.
     Dawn,

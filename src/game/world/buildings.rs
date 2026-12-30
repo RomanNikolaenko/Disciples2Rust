@@ -6,8 +6,10 @@
 //! [`super::spells`]). A building may need another to stand first, which makes the
 //! buildings a tree; with step 6.5 they also decide what the capital hires.
 //!
-//! The buildings, their prices and names are starting values (*defaults*).
+//! The buildings, their prices and names are in `assets/data/buildings.toml` (see
+//! [`super::data`]): starting values (*defaults*).
 
+use super::data;
 use super::economy::Treasury;
 use super::figure::FigureKind;
 
@@ -15,8 +17,6 @@ use super::figure::FigureKind;
 #[derive(Debug, Clone, Copy)]
 pub enum Opens {
     /// Fighters of this kind grow into its [`FigureKind::upgrade`].
-    // Waits for the new units' first branch (the tests cover it).
-    #[allow(dead_code)]
     Branch(&'static FigureKind),
     /// Spells of this level may be learned.
     Spells(u32),
@@ -63,41 +63,31 @@ impl PartialEq for Building {
 
 impl Eq for Building {}
 
-/// *Default:* opens the spells of the second level (docs/design.md "Spells").
-pub static MAGE_TOWER: Building = Building {
-    key: "mage_tower",
-    name: "Mage Tower",
-    price: 300,
-    needs: None,
-    opens: Opens::Spells(2),
-};
-
-/// The Order of Dawn's buildings, each after the one it needs: the faction has two levels
-/// of spells and no units yet, so no branch to open; the tree grows with new kinds. The
-/// tests build the Gilded Hall of the first units too.
-#[cfg(not(test))]
-pub static TREE: [&Building; 1] = [&MAGE_TOWER];
-#[cfg(test)]
-pub use super::sample_kinds::{GILDED_HALL, TREE};
-
-/// The building of [`TREE`] saves call `key`.
-pub fn named(key: &str) -> Option<&'static Building> {
-    TREE.into_iter().find(|building| building.key == key)
+/// The capital's buildings, as their file lists them.
+pub fn tree() -> &'static [&'static Building] {
+    &data::get().buildings
 }
 
-/// The building of [`TREE`] that opens the branch of `kind`, if one does.
+/// The building of [`tree`] saves call `key`.
+pub fn named(key: &str) -> Option<&'static Building> {
+    tree().iter().copied().find(|building| building.key == key)
+}
+
+/// The building of [`tree`] that opens the branch of `kind`, if one does.
 pub fn opening(kind: &FigureKind) -> Option<&'static Building> {
-    TREE.into_iter().find(|building| {
+    tree().iter().copied().find(|building| {
         building
             .branch()
             .is_some_and(|opened| std::ptr::eq(opened, kind))
     })
 }
 
-/// The building of [`TREE`] that opens the spells of `level`, if one does (none for
+/// The building of [`tree`] that opens the spells of `level`, if one does (none for
 /// the first level: those are open from the start).
 pub fn opening_spells(level: u32) -> Option<&'static Building> {
-    TREE.into_iter()
+    tree()
+        .iter()
+        .copied()
         .find(|building| building.spell_level() == Some(level))
 }
 
@@ -221,17 +211,21 @@ impl Buildings {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::game::world::figure::{AEGIS_KNIGHT, GILDED_AEGIS, KNIGHT};
+    use std::sync::LazyLock;
 
-    /// A branch below the Gilded Hall, for the tree's rules (the game has none yet).
-    static GILDED_SPIRE: Building = Building {
-        key: "gilded_spire",
-        name: "Gilded Spire",
-        price: 300,
-        needs: Some(&GILDED_HALL),
-        opens: Opens::Branch(&GILDED_AEGIS),
-    };
+    use super::*;
+    use crate::game::world::samples::*;
+
+    /// A branch below the Gilded Hall, for the tree's rules (the files have none yet).
+    static GILDED_SPIRE: LazyLock<&'static Building> = LazyLock::new(|| {
+        Box::leak(Box::new(Building {
+            key: "gilded_spire",
+            name: "Gilded Spire",
+            price: 300,
+            needs: Some(&GILDED_HALL),
+            opens: Opens::Branch(&GILDED_AEGIS),
+        }))
+    });
 
     #[test]
     fn a_building_costs_its_gold_and_one_goes_up_a_turn() {
@@ -306,7 +300,7 @@ mod tests {
             .build(&GILDED_HALL, &mut Treasury::of_gold(GILDED_HALL.price))
             .unwrap();
         assert!(buildings.opens(&AEGIS_KNIGHT));
-        assert_eq!(opening(&AEGIS_KNIGHT), Some(&GILDED_HALL));
+        assert_eq!(opening(&AEGIS_KNIGHT), Some(*GILDED_HALL));
         assert_eq!(opening(&GILDED_AEGIS), None);
     }
 
@@ -318,7 +312,7 @@ mod tests {
             "the first level is open from the start"
         );
         assert!(!buildings.opens_spells(2));
-        assert_eq!(opening_spells(2), Some(&MAGE_TOWER));
+        assert_eq!(opening_spells(2), Some(*MAGE_TOWER));
         assert_eq!(opening_spells(1), None);
         buildings
             .build(&MAGE_TOWER, &mut Treasury::of_gold(MAGE_TOWER.price))
@@ -355,7 +349,7 @@ mod tests {
 
     #[test]
     fn every_building_is_named_translated_and_after_its_parent() {
-        for (index, building) in TREE.iter().enumerate() {
+        for (index, building) in tree().iter().enumerate() {
             assert_eq!(named(building.key), Some(*building));
             assert!(crate::game::locale::is_translated(building.name));
             match building.opens {
@@ -369,7 +363,7 @@ mod tests {
                 ),
             }
             if let Some(parent) = building.needs {
-                assert!(TREE[..index].contains(&parent), "{}", building.key);
+                assert!(tree()[..index].contains(&parent), "{}", building.key);
             }
         }
     }

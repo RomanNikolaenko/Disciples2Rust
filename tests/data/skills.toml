@@ -1,0 +1,79 @@
+# Hero skills for the tests of the rules: a copy of the shipped ones as they were on 2026-12-28.
+# It stays as it is, so that the game's own numbers can change without breaking a test.
+# What each line means is told in assets/data/skills.toml.
+
+# What a hero of the computer takes first, of the skills it is offered.
+computer_takes = [
+    "toughness",
+    "might",
+    "shield_wall",
+    "swiftness",
+    "mentor",
+    "respite",
+    "pathfinder",
+    "plunder",
+]
+
+[[skill]]
+key = "toughness"
+name = "Toughness"
+uk = "Витривалість"
+text = "The hero's health +{amount}%"
+text_uk = "Здоров'я героя +{amount}%"
+does = { hero_health = 15 }
+
+[[skill]]
+key = "might"
+name = "Might"
+uk = "Міць"
+text = "The hero's blows and healing +{amount}%"
+text_uk = "Удари й зцілення героя +{amount}%"
+does = { hero_strength = 15 }
+
+[[skill]]
+key = "swiftness"
+name = "Swiftness"
+uk = "Стрімкість"
+text = "The whole squad's initiative +{amount}%"
+text_uk = "Ініціатива всього загону +{amount}%"
+does = { squad_initiative = 10 }
+
+[[skill]]
+key = "shield_wall"
+name = "Shield Wall"
+uk = "Стіна щитів"
+text = "The squad takes {amount}% less damage"
+text_uk = "Загін отримує на {amount}% менше шкоди"
+does = { squad_armor = 10 }
+
+[[skill]]
+key = "pathfinder"
+name = "Pathfinder"
+uk = "Слідопит"
+text = "+{amount} steps of movement each day"
+text_uk = "+{amount} кроки руху щодня"
+does = { steps = 2 }
+
+[[skill]]
+key = "respite"
+name = "Respite"
+uk = "Перепочинок"
+text = "The squad heals {amount}% each day"
+text_uk = "Загін щодня відновлює {amount}% здоров'я"
+does = { squad_heals = 10 }
+
+[[skill]]
+key = "mentor"
+name = "Mentor"
+uk = "Наставник"
+text = "The squad gains {amount}% more experience"
+text_uk = "Загін здобуває на {amount}% більше досвіду"
+does = { experience = 20 }
+
+[[skill]]
+key = "plunder"
+name = "Plunder"
+uk = "Здобич"
+text = "Victories bring {amount}% more gold"
+text_uk = "Перемоги приносять на {amount}% більше золота"
+does = { gold = 25 }

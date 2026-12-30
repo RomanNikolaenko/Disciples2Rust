@@ -1,0 +1,153 @@
+# Units: heroes, fighters and creatures. There are three yet (at the end): the first ones were
+# taken out to make room for new ones. The rules are in docs/design.md ("Units"). Change a number,
+# save the file and start the game again: nothing has to be rebuilt.
+#
+# Copy this, drop the leading "# " and fill it in; one block a unit.
+#
+# [[unit]]
+# key = "swordsman"              # the name maps and saves use; never change it later
+# name = "Swordsman"             # the name players read, in English
+# uk = "Мечник"                  # ... and in Ukrainian
+#
+# # How it looks. Paths start in the assets folder.
+# model = "models/swordsman/swordsman.fbx"
+# portrait = "models/swordsman/swordsman_portrait.webp"   # 7 to 8, on nothing; may be left out
+# wide_portrait = "models/..."   # 7 to 4: a large one's, for its wide card; may be left out
+# height = 0.85                  # in tiles
+# facing = 0.4                   # which way it looks at first (radians; 0: at the viewer)
+#
+# # The names of its clips in the model; each may be left out.
+# idle = "Idle"
+# run = "Run"
+# attack = "Attack"
+# blow_at = 0.75                 # seconds into the attack the blow lands
+# hit = "Hit"
+# death = "Death"
+# # One without a `death` clip reels from the blow, crumbles away and leaves its bones; this is
+# # what leaves it meanwhile: "embers" (it burns away) or "souls" (pale lights rise from it).
+# death_effect = "embers"
+#
+# # How it fights.
+# health = 100
+# damage = [18, 28]              # the smallest and the largest
+# initiative = 50                # the higher, the earlier it acts (0 to 9 more by luck)
+# reach = "melee"                # or "ranged", or "magic" (the whole enemy squad)
+# large = false                  # true: fills both places of its row
+#
+# # What it earns: experience its bar takes at the first level, and the experience and the
+# # gold the victors get for it.
+# experience = 100
+# worth = 35
+# gold = 30
+#
+# # What follows may be left out.
+# upgrade = "knight"             # the unit it grows into (its key)
+# hire = { as = "fighter", price = 80 }     # the capital hires it; or as = "hero"
+# spy = true                     # a hero that walks alone and scouts, steals, poisons
+#
+# # How sure its blows are, up to 100 (that never misses). A blow lands when the mean of two
+# # draws of 0 to 99 is no higher: 80 is 93 blows in 100, 70 is 83, 50 is 52.
+# accuracy = 80
+# armor = 0                      # percent of each blow taken off, up to 90
+# twice = false                  # true: it strikes again right after a strike
+# # What its blows are made of: weapon, mind, life, death, fire, water, earth or air. It only
+# # matters to those that are warded against it.
+# source = "weapon"
+# # What never harms it, and what does not the first time in a battle: what blows are made of,
+# # or an affliction from the list below.
+# immune = ["death"]
+# resists = ["fire", "poison"]
+# # Half of the health its blows take is its own; `shared`: what it has no need for goes to the
+# # wounded of its side.
+# drain = { percent = 50, shared = false }
+# # What its blows do besides the damage to those they hit, `chance` as sure as `accuracy`:
+# # - "poison", "frostbite", "blister": `power` health lost as each of the next turns begins;
+# # - "paralysis", "petrify": it loses its next turns; "fear": it flees the battle;
+# # - "weaken": its blows, "slow": its initiative, `power` percent less; "shatter": `power`
+# #   less armor to the battle's end.
+# # `turns` are the fewest and the most it lasts (1 when left out), `chance` is 100 when left
+# # out. With `damage = [0, 0]` its blows do nothing but this.
+# affliction = { kind = "poison", power = 6, turns = [2, 4], chance = 80 }
+# # What it may do for its own side instead of striking: { heal = 30 } one of them, or
+# # { heal_all = 20 }; "cure" what eats or holds one; { revive = 50 } a fallen one with 50
+# # percent of its health, once a battle; { war_cry = { percent = 25, turns = 2 } } makes them
+# # all strike harder; "urge" gives one a turn at once; { protect = "fire" } wards one until
+# # its own next turn.
+# aid = { heal = 30 }
+
+# The user's own Archlich, put in to look at the hero's and the battle's windows
+# (2026-12-29). Its numbers are a first guess.
+[[unit]]
+key = "archlich"
+name = "Archlich"
+uk = "Архіліч"
+model = "models/archlich/archlich.fbx"
+portrait = "models/archlich/archlich_portrait.webp"
+height = 0.95
+facing = -0.4
+idle = "Idle"
+run = "Move"
+attack = "Attack"
+blow_at = 0.133
+hit = "Hit"
+death_effect = "souls"
+health = 140
+damage = [24, 34]
+initiative = 50
+reach = "melee"
+accuracy = 85
+experience = 150
+worth = 60
+gold = 60
+hire = { as = "hero", price = 200 }
+
+# The user's own two fighters, put in the same way (2026-12-29); their numbers too are a
+# first guess.
+[[unit]]
+key = "abyssal_harvester"
+name = "Abyssal Harvester"
+uk = "Жнець безодні"
+model = "models/abyssal_harvester/abyssal_harvester.fbx"
+portrait = "models/abyssal_harvester/abyssal_harvester_portrait.webp"
+height = 1.15
+facing = -0.4
+idle = "Stance"
+run = "Fly"
+attack = "Attack"
+blow_at = 1.2
+hit = "Hit"
+health = 110
+damage = [28, 38]
+initiative = 60
+reach = "melee"
+accuracy = 80
+experience = 120
+worth = 45
+gold = 45
+hire = { as = "fighter", price = 120 }
+
+[[unit]]
+key = "dracolich"
+name = "Dracolich"
+uk = "Драколіч"
+model = "models/dracolich/dracolich.fbx"
+portrait = "models/dracolich/dracolich_portrait.webp"
+wide_portrait = "models/dracolich/dracolich_wide.webp"
+height = 1.05
+facing = -0.4
+idle = "Idle"
+run = "Move"
+attack = "Attack"
+blow_at = 1.233
+hit = "Hit"
+death_effect = "souls"
+health = 260
+damage = [20, 30]
+initiative = 35
+reach = "magic"
+accuracy = 75
+large = true
+experience = 300
+worth = 150
+gold = 150
+hire = { as = "fighter", price = 300 }

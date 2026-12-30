@@ -8,20 +8,85 @@ not asked about: they are small reversible choices to confirm when the feature l
 The factions are this game's own. They are not the races of Disciples II, and no art,
 name or text is copied from that game.
 
+## Data files
+
+Asked for by the project owner on 2026-12-28: what the game is made of stands in files, not
+in the code, **one file a type of thing**, so that it is easy to find and change:
+
+| File in `assets/data` | What it holds |
+| --- | --- |
+| `items.toml` | what heroes wear, potions and scrolls |
+| `spells.toml` | the spell book and the neutral spells |
+| `skills.toml` | the skills heroes learn, and what the computer takes first |
+| `units.toml` | heroes, fighters, creatures, and which of them the capital hires |
+| `buildings.toml` | the capital's buildings |
+| `lands.toml` | the kinds of ground: their look, what stands or lies on them by itself, their weather |
+| `props.toml` | the 3D models that can stand on a map: plants, stones, bones |
+
+- The top of each file tells what every line means. An entry has its key (for maps and
+  saves), its English and Ukrainian name, and its numbers; what it *does* is picked by name
+  from the effects the code knows. So a new item or spell needs no code, a new kind of
+  effect does. No script language: nothing here needs one yet.
+- The files are read as the game starts, so a change shows after a restart, without
+  building the game again.
+- *Default:* if a file is missing or has a mistake, the game plays with the copy it was
+  built with, all seven files of it, and the main menu tells which file and line to look at.
+- *Default:* a file may hold as much as the windows have room for: 5 spells of a level, 3
+  buildings side by side in 2 rows, 3 fighters and 3 heroes for hire. No two potions or
+  scrolls may do exactly the same.
+- Skills that do the same add up, as worn items do.
+- The tests of the rules play with files of their own (`tests/data`), so numbers may
+  change freely.
+
+## Maps
+
+Asked for by the project owner on 2026-12-28: get everything ready so that later there can
+be **a map generator and a way to make maps oneself**, with all the models at hand and the
+ground changed piece by piece where wanted. Neither the generator nor the editor is made
+yet; what they will write and read is:
+
+- **A map is one file**, `assets/maps/<name>/map.toml` (`src/game/world/map_file.rs`). It says
+  only what makes the map differ from others: the terrain and **the land of every tile, a
+  letter each**, tiles kept bare, props placed by hand, hills, figures and places, and a
+  `seed`. No picture has to be painted for it.
+- **What maps are made of is shared by all of them**: the lands and the models are data
+  (`lands.toml`, `props.toml`), not a part of a map. A new model or a new kind of ground is
+  there for every map at once.
+- **A piece of ground changes by its letters**: the borders, the plants and the stones follow.
+- *Default:* **what a tile looks like depends on nothing but the tile, its land and the
+  seed**. Changing one piece, adding a model to the data or making the map larger leaves
+  everything else where it was, so a map made by hand does not shuffle under its maker.
+- *Default:* a prop placed by hand is dressed as the land under it: `rock_1` is mossy on the
+  green land, bare on the snow, and changes with the land. Named with a look
+  (`bare_rock_1`), it keeps it anywhere.
+- *Default:* a map with a mistake does not open; the log says what is wrong and where.
+- Still to come, each a step of its own: a screen where one paints the lands and stands the
+  props; writing the map file from it; a folder for the player's own maps and choosing one in
+  "New game"; the generator, which fills in the same file.
+
 ## Units
 
 **The first units are out of the game and the map is cleared** (the project owner,
 2026-12-27): new ones come in their place. Until then:
 
-- No kind of unit exists (`KINDS` in `src/game/world/figure.rs`), the capital hires
-  nobody (`src/game/world/hire.rs`) and has no building that opens a branch. Their models
-  are deleted too, with every other one but the ground's plants (2026-12-28).
-- `maps/plain` is its ground only, flat (see The ground): no figures, capital, mines,
-  cities or any other place, and no bush. Plants grow on it since (see The ground).
+- **Three kinds are back** (the project owner, 2026-12-29), the owner's own models; their
+  numbers in `assets/data/units.toml` are *defaults*. None has a clip for its death, so they
+  crumble away (see "Death" under "The battle's and the hero's windows"):
+  - the **Archlich** (Архіліч), a hero that strikes in melee: 140 health, 24–34 damage,
+    initiative 50;
+  - the **Abyssal Harvester** (Жнець безодні), a fighter with a scythe, in melee too: 110
+    health, 28–38 damage, initiative 60, for hire at 120 gold;
+  - the **Dracolich** (Драколіч), a large creature whose breath reaches the whole enemy
+    squad: 260 health, 20–30 damage, initiative 35, for hire at 300 gold.
+- The first units' models are deleted, with every other one but the ground's plants
+  (2026-12-28). There is no building that opens a branch.
+- `maps/plain` is its ground, flat (see The ground), and on it two archliches in the middle
+  of the map, the player's with a dracolich and a neutral one with a harvester to fight
+  (*default*): no capital, mines, cities or any other place, and no bush.
 - *Default:* the rules below stay in the code and wait for the new units. Where they name
   a Paladin, an Aegis Knight, the Ironbound Warlord and the others, or say what stands on
   `maps/plain`, they tell of the first units and the map as it was. The tests still play
-  with both (`src/game/world/sample_kinds.rs`, `tests/data/plain_places.toml`).
+  with both (`tests/data/units.toml`, `tests/data/plain_places.toml`).
 - *Default:* a map with nobody on it has no fog of war, so that it can be looked over.
 - Saves from before have nobody left to play with.
 
@@ -65,7 +130,7 @@ change (`src/game/world/economy.rs`):
 ### Mines and mana sources (2026-12-15, step 6.2)
 
 *Default* rules and numbers, to confirm or change (`src/game/world/economy.rs`, the
-`[[sites]]` of `assets/maps/plain/scenery.toml`):
+`[[sites]]` of `assets/maps/plain/map.toml`):
 
 - A **gold mine** brings its holder **50 gold** a turn, a **mana source** **10 mana** of
   its kind (a Dawn or an Ash source), paid with the capital's income as each of the
@@ -91,69 +156,93 @@ change (`src/game/world/economy.rs`):
 
 ## Battle
 
-- **Rounds.** Every living fighter acts once a round, in order of initiative, with a
-  random spread of ±10%.
-- **Reach of attacks:**
-  - melee: the enemy's front row, or the back row once the front row is empty
-    (*default:* a melee fighter in the back row strikes only once its own front row is
-    empty);
+Asked for by the project owner on 2026-12-29: **the battle's rules follow
+[Gallean](https://gallean.org)'s**, rewritten in Rust (see `licenses/GALLEAN.md`). They took the
+place of the first, simpler ones. The rules are in `src/game/world/battle.rs` and
+`src/game/world/battle/`; the numbers of each unit in `assets/data/units.toml`, so that they can
+be tuned without code changes.
+
+- **Rounds.** Everyone on the field acts once a round, the highest initiative first, with 0 to 9
+  added by luck, drawn anew every round.
+- **Waiting.** Once a round, while someone else is still to act: those who waited act after
+  everyone, in the order they waited.
+- **Whom an attack reaches:**
+  - melee: from its side's nearest line (the back one only once the front one is empty) to the
+    enemy's nearest line, **its own row and those beside it**; anyone of that line when nobody
+    stands there;
   - ranged: any enemy;
-  - magic: the whole enemy squad;
-  - healing: one's own fighters.
-- **Effects:** poison (damage every turn), paralysis (skips turns), armor (takes a share
-  less damage).
-- **Actions:** attack, defend (half damage until the fighter's next turn), wait, retreat.
-- Fighters gain **experience** after a battle (see "Experience and trophies").
-- All battle numbers live in one data file so that they can be tuned without code
-  changes. *For now* they are in `src/game/world/figure.rs` (`FigureKind`).
+  - magic: the whole enemy squad.
+- **Hit or miss.** Each unit has an accuracy. A blow lands when the mean of two draws of 0 to 99 is
+  no higher, so 85 is 96 blows in 100, 80 is 93 and 50 is 52; the hero's window shows that chance,
+  not the number. Each target of a whole-squad blow is hit or missed on its own, and a **hero** that
+  strikes a whole squad is 10 less accurate against each further one.
+- **Armor** takes its share off a blow, 90 percent at the most. **Defending** takes off half of
+  what armor lets through, until the fighter's next turn. A blow that lands does at least 1.
+- **Retreat is each fighter's own**, as in Gallean. One that retreats turns its back on the enemy
+  at once and ends its turn; it leaves the field, alive, when its next turn comes (a turn later if
+  it had waited in this round), and until then it can be struck. It is not asked again. Nobody can leave walls they guard (a city, the capital, ruins), and neutrals only when
+  they are scared off.
+- **The end.** A side with no one left on the field has lost. The winners' healers then have one
+  more turn each if someone is wounded ("defend" skips it), and poison is gone.
+- **After it** a beaten squad that got away keeps those who left and **steps one tile back** on the
+  map, straight away from the winner or as near to that as it can; it stays where it is in a city or
+  with nowhere to go.
 
-### Battle defaults (2026-12-14, group 5)
+### What units may do
 
-*Default* starting values, set with the squad battle; confirm or change them:
+All of it is there for new units to use (the commented example in `assets/data/units.toml` tells how);
+the three units there are have none of it yet but accuracy: the archlich 85, the harvester 80, the
+dracolich 75 (*default*).
 
-| Kind | Health | Damage | Initiative | Reach |
-| --- | --- | --- | --- | --- |
-| Paladin, Aegis Knight, Ironbound Warlord, Knight | 100 | 18–28 (Knight 15–25) | 50 | melee |
-| Gilded Aegis | 125 | 22–32 | 50 | melee |
-| Stonebound Sentinel | 130 | 18–28 | 35 | melee |
-| Crimson Harbinger | 80 | 10–16 | 40 | magic (the whole squad) |
-| Underdark Blade Dancer | 100 | 18–28 | 60 | melee |
-| Dragon | 300 | 30–45 | 35 | magic |
+| | What it does |
+| --- | --- |
+| strikes twice | a second turn right after a strike, to strike or defend only |
+| drains | a share of the health its blows take is its own; what it has no need for may go to the wounded of its side |
+| armor | a percent off every blow |
+| source | what its blows are made of: weapon, mind, life, death, fire, water, earth, air |
+| wards | a source or an affliction that never harms it, or not the first time in a battle |
+| poison, frostbite, blisters | health lost as each of the next turns begins; the three add up, and of one kind the stronger stays |
+| paralysis, petrifying | the next turns are lost; one held already is not held longer |
+| fear | the struck one retreats; it loses a turn instead where nobody can leave |
+| weaken, slow, shatter | weaker blows for some turns, less initiative for some rounds, less armor to the end |
+| heal one or all, cure, revive | health back; rid of what eats and holds; a fallen one back up once a battle |
+| war cry, urge, protect | the squad strikes harder for some turns; another one acts at once; a ward until the giver's next turn |
 
-- No kind shoots yet; the ranged rule waits for the first archer.
-- A unit that falls leaves its squad after the battle. A leader that falls while its
-  squad wins (or retreats) gets back up with 1 health; a squad that falls whole is
-  gone from the map.
-- Wounds stay after a battle: only the Paladin's prayer heals, in battle (towns may
-  heal later).
-- A hero may use up a potion or a scroll instead of acting otherwise on its turn
-  ("Item", since step 7.2, see "Potions and scrolls").
+- An affliction goes with a blow that hit, has a chance and wards of its own, and does not take hold of
+  one that fell. A unit without damage strikes with it alone. How long it lasts may be drawn from a
+  range.
+- Unlike Gallean's, a unit here may both strike and help, as it chooses each turn.
+- Levels add to health, damage, worth, healing and what poison takes (+10% a level), not to the rest.
+- **Left out**, as no unit needs it: summoning, turning into others, draining levels, critical blows,
+  and the bonuses of a chosen difficulty.
 
-### Effects (2026-12-15, step 5.5)
+### What a fighter does on its own
 
-The user's decisions: the existing fighters carry the effects for now; strengthening
-means stronger blows. The rest is *default*:
+The enemy always, the player's in an auto-battle, both where nobody watches. Everything it could do gets
+a score, and it does what scores highest:
 
-| Who | What | Numbers |
-| --- | --- | --- |
-| Underdark Blade Dancer | its blades poison | 6 health as each of the struck fighter's next 3 turns begins |
-| Stonebound Sentinel | its shield blow may paralyse | the struck fighter loses its next turn, 50% chance |
-| Paladin | heals one wounded fighter of its squad (itself too) instead of striking | +30 health, never above whole |
-| Ironbound Warlord | war cry instead of striking | its whole squad (itself too) strikes 25% harder for their next 2 turns |
+- to strike: best whom the blow is sure to fell, or who heals; then whoever has the least health left, armor
+  counted; hardly ever one that defends or has a ward to spend, never one that is immune;
+- to help: at once if the unit does nothing else; one that strikes too heals only those down to half their
+  health, and strikes rather if that fells;
+- to wait: when its next blow would fell the target and this one does not, or a healer when the enemy is
+  about to wound someone, and only if it lives through the round;
+- a **leader leaves** when the enemy has more than three quarters of the strength on the field, someone stays
+  to cover it and it can still get away (the player's in an auto-battle too); neutrals never do;
+- an enemy hero's supplies: see "Potions and scrolls". Else it defends.
 
-- Levels scale poison and healing like damage (+10% a level); paralysis chance and the
-  war cry do not.
-- A new poison replaces the old one. Poison does not tick again on a turn back from a
-  wait; a fighter it fells loses the turn, and the battle may end on it.
-- A turn lost to paralysis counts as one of the war cry's turns; a wait does not.
-- Nothing takes hold of a fighter that the blow fells. Effects end with the battle.
-- The AI heals once one of its side is down to half health (the most wounded), raises
-  a war cry when no one of its side is under one and at least two stand, else strikes.
-- In battle the player clicks an enemy's card to attack, or one of their own cards
-  (outlined green) to heal or raise the war cry. Cards tag poison (turns left),
-  paralysis and the war cry.
-- *Armor* (taking a share less damage) comes for now only from a hero's Shield Wall
-  (see "Hero skills"); no fighter carries it of its own yet.
+In a battle nobody watches the attackers retreat after 40 rounds, and after 70 it is nobody's.
+
+### Battle defaults
+
+- A unit that falls leaves its squad after the battle. A leader that falls while someone of its squad
+  lives gets back up with 1 health; a squad that falls whole is gone from the map.
+- Wounds stay after a battle; the capital, cities, potions and spells heal them.
+- In battle the player clicks an enemy to attack, or one of their own (lit green) to help: on the field or on
+  its card. "Miss" (Промах) and "No effect" (Не діє, a ward held) rise over a fighter's head as damage does;
+  its card tags what lasts on it and that it retreats. One that leaves is gone from the field when its turn
+  to leave comes, several one after another, and its card goes gray.
+- Effects end with the battle.
 
 ## Experience and trophies
 
@@ -172,10 +261,13 @@ Decided by the project owner on 2026-12-14 (StepTree steps 4.3 and 5.7):
 
 *Default* rules and numbers, to confirm or change:
 
-- The fighters left standing on a side share the worth of the foes that fell, rounded
-  up; the fallen take nothing (a leader that gets back up too). Both sides gain, the AI's
-  squads as well, and a retreat brings experience for the foes felled before it.
-- Gold comes from a victory only: the player takes every enemy's gold. The rival's
+- Since 2026-12-29 as in Gallean: the worth of each one that falls is shared equally (rounded
+  down) by the foes on the field **at that moment**; whoever lives through the battle gets at
+  least 1, the fallen nothing (a leader that gets back up too). Both sides gain, the beaten who got
+  away as well. **One that left the field learns but does not grow by it**: its bar stops one short
+  of full.
+- Gold comes from a victory only: the player takes the gold of the enemies that fell, not of those
+  that got away. A leader that got away keeps its items. The rival's
   treasury (step 9.1) gets none from battles yet. The player starts with 0 gold.
 - A bar holds the kind's experience at the first level and half as much again with
   every level after (100, 150, 200...). Experience left over counts towards the next
@@ -202,7 +294,7 @@ a skill is learned once, and an AI hero picks on its own. The first set has skil
 four kinds: the hero's own strength, its squad in battle, the map, experience and gold.
 Leadership still grows by 1 a level as before.
 
-*Default* skills and numbers, to confirm or change (`src/game/world/skills.rs`):
+*Default* skills and numbers, to confirm or change (`assets/data/skills.toml`):
 
 | Skill | Kind | What it does |
 | --- | --- | --- |
@@ -221,9 +313,10 @@ Leadership still grows by 1 a level as before.
   left, fewer are offered; with none left, a level brings no choice.
 - The AI hero takes the first of its offer in this order: Toughness, Might, Shield
   Wall, Swiftness, Mentor, Respite, Pathfinder, Plunder (it does not walk the map yet).
-- Toughness adds its health at once. Shield Wall's lessening comes after a defence
-  halves a blow and does not touch poison. Experience and gold bonuses are rounded down.
-- The squad screen lists the hero's skills under its leadership.
+- Toughness adds its health at once. Shield Wall is armor: a defence takes off half of what
+  it lets through, and it does not touch poison. Experience and gold bonuses are rounded down.
+- The hero's window lists its skills on the parchment; beside a garrison the squad screen lists
+  them under the leadership.
 - Saves keep the skills and the choices still owed; a hero from an older save owes a
   choice for each level above the first.
 
@@ -234,13 +327,13 @@ comes now, in its smallest form, so that fighters can be swapped between a squad
 city. Its look and hiring wait for group 6 (its buildings came with step 6.4, see
 "Capital buildings"); the rival's capital comes with the scenario.
 
-- The capital stands on one tile of the middle land (`assets/maps/plain/scenery.toml`,
+- The capital stands on one tile of the middle land (`assets/maps/plain/map.toml`,
   `[capital]`) and keeps a **garrison**: a 2×3 grid like a squad's, with nobody leading
   it, so only its places limit it.
 - When the player's hero ends a walk on the capital's tile, the capital's screen opens:
   the garrison on the left, the hero's squad on the right. While the hero stands there,
   "Squad" opens the same screen.
-- A fighter moves the way it moves within a squad: click it, then a place in either
+- A fighter moves the way it moves within a squad: it is dragged to a place in either
   grid; whoever stands there takes its old place.
 
 *Default* rules, to confirm or change (`src/game/world/squad.rs`, `transfer`):
@@ -272,7 +365,7 @@ Decided by the project owner on 2026-12-15 (StepTree step 6.4):
   full bar (what more it gains is lost) and its level stays. Once the building stands,
   it grows into the next kind after its next battle, even one that brings it nothing.
 
-*Default* rules and numbers, to confirm or change (`src/game/world/buildings.rs`):
+*Default* rules and numbers, to confirm or change (`assets/data/buildings.toml`):
 
 - The Order of Dawn has two buildings so far: the **Gilded Hall** (Золочена зала),
   **400 gold**, opens Aegis Knight → Gilded Aegis; the **Mage Tower** (Вежа магії),
@@ -307,7 +400,8 @@ Decided by the project owner on 2026-12-15 (StepTree step 6.5):
   while **nobody stands there**. The last hero falling is no defeat while the player
   holds the capital.
 
-*Default* rules and numbers, to confirm or change (`src/game/world/hire.rs`):
+*Default* rules and numbers, to confirm or change (`src/game/world/hire.rs`, prices in
+`assets/data/units.toml`):
 
 - The Order of Dawn hires the **Aegis Knight for 80 gold**, the **Paladin for 200
   gold** and the **Spy for 150 gold** (see "Spies", step 9.4).
@@ -341,7 +435,7 @@ and equipment):
   "Merchants").
 - The items of a hero whose whole squad fell **go to the winner's hero**.
 
-*Default* rules and numbers, to confirm or change (`src/game/world/items.rs`):
+*Default* rules and numbers, to confirm or change (`assets/data/items.toml`):
 
 - Eight items, one boost each, for the hero alone (the squad's skills stay with
   skills):
@@ -359,13 +453,19 @@ and equipment):
 
   The same boost from two items adds up. Items add after skills (Toughness, then the
   items' health).
-- The squad screen has "Equipment" beside "Close" for the hero it shows. The
-  equipment screen lists the four places on the left and the bag on the right, six
-  items a page ("Previous"/"Next"), with the hero's health, damage, initiative, armor
-  and movement over them. A click on an item in the bag wears it (a free place of its
-  slot, else the first; what was worn there goes into the bag where it lay); a click on
-  a worn one takes it off into the bag's end. Items change at any time on the player's
-  turn, from wherever the hero stands.
+- **All of them are in the hero's window** (the owner, 2026-12-29: "all items must be in the
+  inventory, you drag them from it or double-click"): those worn in the round places beside
+  the hero, the rest in the bag under it, each with a picture of its own. There is no
+  separate equipment screen. An item is **dragged** onto its place or onto the hero to be
+  worn and into the bag to be taken off; a **double click** does the same. As one is
+  dragged, where it may go lights up; let go elsewhere, it goes back.
+- *Defaults:* put on without a place chosen, an item goes to a free place of its slot, else
+  to the first, and what was worn there lies where it lay; taken off with a double click it
+  goes to the bag's end. Within the bag items are dragged into any order. Two rows of
+  thirteen show; a longer bag scrolls with the wheel or by its rail. An item pointed at
+  tells its name, what it is and gives, and how it is used. Items change at any time on
+  the player's turn, from wherever the hero stands; a double click on the hero in the
+  capital's or a city's screen opens its window there.
 - A change that would leave the squad needing more leadership than the hero has (the
   Seal of Command off, or swapped out) is refused with the reason.
 - Health keeps its share of the whole as items change it (rounded, so putting an item
@@ -381,24 +481,27 @@ and equipment):
   Locket and the Warding Stone lie in a guarded bag of goods (see "Treasures").
 - Saves keep each figure's worn and carried items (format 10). An older save loads
   with nobody having any, the map's items included.
-- Items have no pictures yet: the screens show their names and what they give.
+- Their pictures are the project's own (`assets/ui/gothic/worn.webp` and `supplies.webp`,
+  drawn by `tools/ui`).
 
 ## Potions and scrolls
 
 Decided by the project owner on 2026-12-16 (StepTree step 7.2, potions and scrolls, and
-the battle action "Item"):
+the battle action "Item"), and on 2026-12-29 (no "Item" button: in battle they lie in the
+two sockets beside the player's face and are dragged with the mouse):
 
 - Potions and scrolls are used up once used. **Potions go to the user's own side**
   (healing, curing poison and paralysis, stronger blows or less damage for one fighter);
   **scrolls go to the enemy** (fire on one, a storm on all, a binding that costs one its
   next turn).
-- **In battle only the hero uses them**, instead of its own move ("Item"). **On the
-  map a healing potion can be drunk** for the hero or anyone in its squad, from the
-  equipment screen.
+- **In battle a hero uses them, instead of its own move**: they lie in the **two sockets
+  beside the player's face**, and one is **dragged with the mouse onto the unit it is
+  for**. **On the map a healing potion can be drunk** for the hero or anyone in its squad,
+  in the hero's window.
 - **An enemy hero uses its own** in battle; **the player's auto-battle does not**
   touch the player's.
 
-*Default* rules and numbers, to confirm or change (`src/game/world/items.rs`,
+*Default* rules and numbers, to confirm or change (`assets/data/items.toml`,
 `src/game/world/battle.rs`):
 
 - Seven of them, in the bag like any item (never worn, no limit):
@@ -413,26 +516,31 @@ the battle action "Item"):
   | Scroll of Storm | scroll | 25 damage to every enemy standing |
   | Scroll of Binding | scroll | one enemy loses its next turn (sure, no damage) |
 
-- A scroll reaches any enemy, whatever the hero's reach; its damage is halved while the
-  target defends and lessened by its armor, as a blow's. Using one is the hero's turn,
+- A scroll reaches any enemy, whatever the hero's reach, and never misses; its damage is
+  lessened by the target's armor and defence, as a blow's, and a ward against fire, air (a
+  storm) or the mind (a binding) holds it off. Using one is the hero's turn,
   and counts as one of its turns for what lasts on it (a potion it drinks itself lasts
   its next turns, as a war cry does).
-- "Item" stands between "Wait" and "Retreat", working on the player's hero's turn while
-  it carries any. It lists them over the button, a row per kind with how many and what
-  it does (greyed when no one can take it now); a click on one outlines whom it can be
-  used on (green on the player's side, orange on the enemy's) and a click on one of
-  those uses it. A click on the row again, "Item" again or Esc puts it back. The hero's
-  name for it rises over its head; a scroll plays the hero's swing.
-- The enemy hero, first of these that applies: heals the most wounded of its side once
-  one is down to half health; cures a poisoned or paralysed one; reads a storm once two
-  enemies stand, fire on whom it is likeliest to fell, a binding on the enemy whose
-  blows are hardest; drinks might, then a ward, on itself. Only then does it act as
-  before.
+- **Each is there in a single copy** (the owner, 2026-12-29): a hero, the enemy's too
+  (*default*), takes two supplies into a battle, of different kinds, one of each: the
+  first two kinds that lie in its bag (*default*; the player chooses them by dragging them
+  to its front, and each tells whether it goes). A used one's socket stays empty
+  until the battle ends (*default*); whatever else is in the bag waits for the next
+  battle. They are gray unless
+  it is the hero's turn and someone can be given it. Under the pointer one tells its name,
+  what it does and whom it is for. While one is dragged, whom it can go to is lit, on the
+  field and on the cards, green for the player's own and red for enemies; let go anywhere
+  else (or with Escape, or as the window loses focus) it goes back. Scrolls are dragged
+  the same way, onto an enemy.
+- The hero's name for what it uses rises over its head; a scroll plays the hero's swing.
+- The enemy hero chooses as in Gallean: it heals one badly hurt (from about half its health
+  gone) if that is more than its own blow takes; cures whoever needs it; and saves the rest
+  until its side has less than 70% of the player's strength: then fire or a storm if it fells
+  someone, a binding on the enemy whose blows are hardest, might or a ward on itself.
 - What a hero used up is gone, also from what a victory over it takes.
-- On the equipment screen a click on a healing potion lists the hero and its squad in
-  the places' stead, with their health; a click on a wounded one heals it (a click on
-  the potion again puts it back). Other potions and scrolls are refused there: "It is
-  used in battle only".
+- In the hero's window a healing potion is dragged onto the card of a wounded fighter, or
+  onto the hero; a double click gives it to the hero (*default*). Other potions and scrolls
+  are refused there: "It is used in battle only".
 - On the shipped map the Ash Forge's warlord also carries a Healing Draught, a Stoneskin
   Draught, a Scroll of Fire and a Scroll of Storm; the blade dancer a Healing Draught, a
   Purifying Draught, a Draught of Might and a Scroll of Binding. The player's hero starts
@@ -453,10 +561,10 @@ goods on the map):
   beaten first; the rest lie open.
 
 *Default* rules and numbers, to confirm or change (`src/game/world/treasures.rs`,
-`[[treasures]]` and `[[bags]]` of `assets/maps/plain/scenery.toml`):
+`[[treasures]]` and `[[bags]]` of `assets/maps/plain/map.toml`):
 
 - A treasure's gold and mana go to the player's treasury, a bag's items into the bag of
-  the hero that stepped there (worn items too: the equipment screen puts them on).
+  the hero that stepped there (items to wear too: they are put on in its window).
 - A note on a plate at the top of the map says what was found for four seconds:
   "Скарб: +150 золота · Мана Світанку +15", "Мішок з добром: Цілюще зілля, Сувій
   вогню" (four items by name, then how many more).
@@ -499,7 +607,7 @@ Casting on the map, decided by the project owner on 2026-12-16 (StepTree step 7.
   book closes, a plate at the top says what to choose ("Sunlance: Choose an enemy squad
   · Esc to cancel"), a click on a tile casts the spell, Esc sets it aside.
 
-*Default* spells and numbers, to confirm or change (`src/game/world/spells.rs`):
+*Default* spells and numbers, to confirm or change (`assets/data/spells.toml`):
 
 | Spell | Level | Learning | A cast | What a cast does |
 | --- | --- | --- | --- | --- |
@@ -551,7 +659,7 @@ Decided by the project owner on 2026-12-15 (StepTree step 6.3): a city is taken 
 beating its garrison; its level (bought with gold) brings gold, heals, strengthens its
 defenders and opens places in its garrison.
 
-- A city stands on one tile (`[[cities]]` in `assets/maps/plain/scenery.toml`) with a
+- A city stands on one tile (`[[cities]]` in `assets/maps/plain/map.toml`) with a
   level from 1 to 5 and a garrison that guards it: a squad's grid with nobody leading
   it. Cities start as nobody's.
 - The player's hero ordered onto a city someone else holds walks up to it and fights its
@@ -592,8 +700,8 @@ Decided by the project owner on 2026-12-16 (StepTree step 8.1, the item merchant
   stands opens it again.
 
 *Default* rules and numbers, to confirm or change (`src/game/world/merchants.rs`,
-`src/game/world/merchant_view.rs`, the prices in `src/game/world/items.rs`,
-`[[merchants]]` of `assets/maps/plain/scenery.toml`):
+`src/game/world/merchant_view.rs`, the prices in `assets/data/items.toml`,
+`[[merchants]]` of `assets/maps/plain/map.toml`):
 
 - Every item has a price in gold. Weapons: Tempered Sword 150, Dawnsteel Blade 400.
   Armor: Riveted Hauberk 150, Bastion Plate 300. Amulets: Wayfarer's Charm 250,
@@ -603,9 +711,9 @@ Decided by the project owner on 2026-12-16 (StepTree step 8.1, the item merchant
 - A quarter is rounded down (a Draught of Might sells for 18).
 - An item the merchant buys joins its wares at the full price, so it can be bought
   back; no gold comes of trading in a ring.
-- A ware bought goes into the trading hero's bag, an item to wear too (the equipment
-  screen puts it on). Only bag items are sold: worn ones come off on the equipment
-  screen first. The bag has no limit, as everywhere.
+- A ware bought goes into the trading hero's bag, an item to wear too (it is put on
+  in the hero's window). Only bag items are sold: worn ones come off in that window
+  first. The bag has no limit, as everywhere.
 - The stall shows the wares on the left and the hero's bag on the right, six to a page,
   each with what it is, does and costs ("Амулет · Броня +10% · 200 золота", "… ·
   продати за 50 золота"); the player's gold and the hero sit at the top. A ware the
@@ -634,8 +742,8 @@ Decided by the project owner on 2026-12-16 (StepTree step 8.2, the wizard's towe
   many spells a turn as the gold pays for; the book's one-a-turn rule is untouched.
 
 *Default* rules and numbers, to confirm or change (`src/game/world/towers.rs`,
-`src/game/world/tower_view.rs`, the spells and prices in `src/game/world/spells.rs`,
-`[[towers]]` of `assets/maps/plain/scenery.toml`):
+`src/game/world/tower_view.rs`, the spells and prices in `assets/data/spells.toml`,
+`[[towers]]` of `assets/maps/plain/map.toml`):
 
 - The name is "Wizard's Tower" (Вежа мага), apart from the capital's Mage Tower (Вежа
   магії).
@@ -685,7 +793,7 @@ Decided by the project owner on 2026-12-16 (StepTree step 8.3, the mercenary cam
 - **The map sets each mercenary's level**; the first if it gives none.
 
 *Default* rules and numbers, to confirm or change (`src/game/world/camps.rs`,
-`src/game/world/camp_view.rs`, `[[camps]]` of `assets/maps/plain/scenery.toml`):
+`src/game/world/camp_view.rs`, `[[camps]]` of `assets/maps/plain/map.toml`):
 
 - The name is "Mercenary Camp" (Табір найманців). The map gives a camp six mercenaries
   at most, each a kind and a level.
@@ -733,7 +841,7 @@ Decided by the project owner on 2026-12-19 (StepTree step 8.4, the training camp
 
 *Default* rules and numbers, to confirm or change (`src/game/world/training.rs`,
 `src/game/world/training_view.rs`, `[[training_camps]]` of
-`assets/maps/plain/scenery.toml`):
+`assets/maps/plain/map.toml`):
 
 - The name is "Training Camp" (Тренувальний табір). A camp has no stock and keeps
   nothing between turns, so saves do not change.
@@ -773,7 +881,7 @@ Decided by the project owner on 2026-12-19 (StepTree step 8.5, the resource mark
   was no limit): mana bought is gone from the stock until a new week begins.
 
 *Default* rules and numbers, to confirm or change (`src/game/world/markets.rs`,
-`src/game/world/market_view.rs`, `[[markets]]` of `assets/maps/plain/scenery.toml`):
+`src/game/world/market_view.rs`, `[[markets]]` of `assets/maps/plain/map.toml`):
 
 - The name is "Market" (Ринок). The map lists what a market does with each kind of mana
   it trades: `buy`, the gold the player pays for a unit (none sold without it), `sell`,
@@ -823,7 +931,7 @@ treasure):
   heal, so a guard can be worn down over several attacks.
 
 *Default* rules and numbers, to confirm or change (`src/game/world/ruins.rs`,
-`[[ruins]]` of `assets/maps/plain/scenery.toml`):
+`[[ruins]]` of `assets/maps/plain/map.toml`):
 
 - The name is "Ruins" (Руїни). The map lists each ruin's `gold`, its `items` by name and
   its `guard`, units by kind and place as in a squad (whole, at the first level; all six
@@ -884,10 +992,11 @@ own turns on the map.
 - **Stronger.** The hero fights three trial battles by the rules against what it would
   attack, unseen and changing nothing; it attacks if it wins more than half. Trials and
   real battles are the same rules: its hero uses its potions and scrolls, the defenders'
-  hero none, and a battle unended after 2000 moves is nobody's.
+  hero none, its own hero may leave a lost battle (see "What a fighter does on its own"), and
+  a battle unended after 70 rounds is nobody's.
 - **What a battle out of sight leaves.** As a shown one: the fallen are gone, the living
-  keep their wounds and the experience. The beaten hero's items go to the winner; a
-  garrison takes none. A city whose garrison falls is the rival's; ruins whose guard
+  keep their wounds and the experience. The beaten hero's items go to the winner if
+  its whole squad fell; if it got away it steps a tile back with them. A garrison takes none. A city whose garrison falls is the rival's; ruins whose guard
   falls are looted by it. The note "Залізний воєвода — Танцюрист клинків: перемагає
   Залізний воєвода" shows when the player sees the tile or the place was the player's.
 - **The capital.** Its garrison fights with the armor of a level-5 city (25). The rival
@@ -981,8 +1090,8 @@ the Ash Forge can be at war, at peace or allied. A game begins at war.
 - **At peace** a click on the other side's hero, city or capital gives the note "Мир із
   Кузнею Попелу: нападати не можна.". Its cities and capital are closed tiles; its mines
   and sources can be walked over but are not taken. Spells reach only one's own squads
-  and those of sides at war. The ring under a selected hero at peace is gold, as for
-  one's own.
+  and those of sides at war. The circle under a selected hero at peace is gold, not a
+  foe's red.
 - **Shared sight** comes from the alliance on, from the ally's figures only (not its
   cities); what was seen stays seen after the alliance ends.
 - Saves (format 21) keep the stance, since when, a declared war, the waiting offer and
@@ -1021,32 +1130,43 @@ Decided by the project owner on 2026-12-19 (StepTree step 9.4):
 Asked for by the project owner on 2026-12-27: no sprites anywhere; `maps/plain` is flat and
 shows every type of ground; each looks like its counterpart in the original, but better and
 in 3D; and it is alive. The ground's own surface came first; plants stand on it since
-(see Plants), stones and roots as models wait.
+(see Plants), and stones and bones (see Stones and bones).
 
 | Land | Surface | What moves |
 | --- | --- | --- |
 | 1, green | thick low grass | |
-| 2, burning | broad plates of dark stone, lava at the bottom of some cracks between them | the lava brightens and dims in spots |
-| 3, dead | cracked mud, half-sunk dark roots, a few pale ones | mist creeps over it |
-| 4, snow | drifts carved by the wind, small rocks breaking through | snow blows over it in gusts |
-| 5, wild (neutral) | dry soil, pebbles, dead grass | |
-| 6, autumn | orange and olive moss, flat gray stones, bare patches | |
+| 2, burning | even, rough black rock, a few short cracks with lava in them | the lava flows under a dark drifting skin; now and then a surge of heat runs through a stretch of it |
+| 3, dead | the burning land's rock gone cold: ash gray, with dried mud, pale dust and a little mold | mist creeps over it |
+| 4, snow | smooth fresh snow, a scan of the real thing | snow blows over it in gusts |
+| 5, neutral | the green land's grass, dried to dull olive and hay | |
+| 6, autumn | the green land's grass, turned orange and olive | |
 
 - The green land's low grass is a model the owner chose, "Emerald Carpet" (CC0, see
-  `assets/models/carpet/SOURCES.md`). The other surfaces are this game's own:
-  `examples/make_land_surfaces.rs` makes them out of code and CC0 scans (`assets/textures/lands/SOURCES.md`). No picture of the original is used.
-- They have real depth: stones and plates hide what is behind them and cast shadows,
+  `assets/models/carpet/SOURCES.md`), and the autumn land is made of the same grass, its greens
+  turned to russet, orange and gold (the owner's wish, 2026-12-28), and so is the neutral
+  land, dried out (their wish, the same day). The burning land is a model the owner gave the same day, a wall of
+  volcanic rock laid flat, "a little rougher, as it is too smooth, and some animation for the
+  lava". The dead land is that same rock, turned the other way, without lava and in its own
+  color (their wish, the same day). The snow is a CC0 scan (ambientCG). See
+  `assets/textures/lands/SOURCES.md`. No picture of the original is used.
+- They have real depth: what stands out hides what is behind it and casts a shadow,
   whichever way the view is turned (`shaders/ground.wgsl`).
 - Grass is drawn on that ground rather than raised out of it: raised blades
-  looked like combs of wax from close by (the owner's remark, 2026-12-27). Close up two
-  fine textures sharpen the picture: blades on the grass, grain on soil and stone.
-- Lava is dark first: few and narrow cracks, a pale yellow heart, through orange to a dull
-  red rim, and no web of bright lines over the stones, which looked like a cartoon (the
-  owner's remark, the same day).
+  looked like combs of wax from close by (the owner's remark, 2026-12-27). Close up a
+  fine texture of grain sharpens rock.
+- **The ground is only ground** (the owner's decision, 2026-12-28): nothing lies in its
+  textures or its relief. Branches, bones and stones are models of their own that
+  stand on it, placed at random by rules (see "What stands and lies on the ground" below). For an
+  evening such things were a part of the ground's relief; the owner turned that down.
+- Lava must not look like a cartoon (the owner's remark, 2026-12-27): it lies level in its
+  cracks, orange at heart and dull red at the rim, and turns yellow only where a surge runs.
+  About a quarter of the lava of the owner's model is kept, its dark cracks are filled up, and
+  the rock is more than twice as even as the wall was (their wishes, 2026-12-28).
 - *Default:* motion is local and comes and goes, never a whole land at once.
 - The ground stays sharp while the camera moves (the owner's wish, 2026-12-27): the last
   sharp picture moves with it until the next is ready, see Cache in `shaders/ground.wgsl`.
-- *Default:* the lands lie in two rows of three: snow, green, autumn; dead, wild, burning.
+- *Default:* on `maps/plain` the lands lie in two rows of three: snow, green, autumn; dead,
+  neutral, burning.
 
 ### Plants
 
@@ -1063,22 +1183,233 @@ too: the carpet is a deep dark green, about (25, 56, 14) on the screen, and the 
 little lighter, so the two do not merge. Plants sit a little in the ground (`sink`), or
 their outer blades, which begin higher, would seem to float. And **grass bends as grass does**: every blade from its own root,
 in waves that run over the field with the wind, springing back, with lulls between gusts.
+The wind blows seldom (the owner asked for less, 2026-12-28): a place has it about a sixth
+of the time, ten seconds or so and then a longer calm, and it blows but little snow about.
 The owner accepted that wind, and asked for the first grass and flowers of this game's own
 to go: the flowers the shader drew are gone from every land and the green tufts painted on
-the wild one too. The low grass painted between the tufts of the lawn gave way to a model the
+the neutral one too. The low grass painted between the tufts of the lawn gave way to a model the
 owner chose, "Emerald Carpet": its thick bottom is the ground. Its longer blades (about 5000
 triangles a tile from close by, fewer from afar), which move a little in the wind, are made
 but stand nowhere for now.
 
-*Default* choices, to confirm or change (`[[kinds]]` and `[[rules]]` of
-`assets/maps/plain/scenery.toml`):
+On 2026-12-28 the owner chose **lavender for the snow** and asked that **snow lie on
+flowers and stones, "not on all and not much, for contrast"**: about 40 % of the snow land's
+stones and lavender stalks carry it, on what faces up, in uneven caps (`snow` and
+`snow_depth` of a rule; `shaders/props.wgsl`). It is always there, and does not fall or
+melt.
+
+The same day the owner asked for **snowstorms on the snow land, now and then, in random
+places**, so that the snow is seen flying, and left the rest to the game. *Default*: one at a
+time; it gathers over a place 3.6 to 5.4 tiles from middle to rim (6 to 9 at first; the owner
+asked for 40% less), blows for 16 to 26 seconds while drifting slowly with the wind, and dies
+down; then 25 to 60 seconds of quiet. White flakes do
+not show on white snow, so the ground darkens under it as under a cloud; veils of powder run
+low over the ground, and the lavender bends. It is only to be looked at: it slows, hides and hurts
+nobody, and is not saved (`[land.snowstorms]` in `lands.toml`;
+`src/game/world/snowstorms.rs`; `shaders/snowfall.wgsl`).
+
+The same day the owner asked that the plants be **made over for the dead and the burning land,
+so that when the land changes the plants change too**. At first they were the same models in
+other colors; the owner turned that down: **living models must change into dead ones**, "better
+keep the stem and make it dead somehow, and the same for the legions". So these two lands
+have models of their own (`tools/plants/stems11.py`):
+
+- the dead land: bare stalks, half of them broken over; flowers that hung their heads and dried up;
+  gnarled little trees without a leaf, and stumps;
+- the burning land: the same burnt down to the stem, black, shorter and with fewer limbs, a last
+  ember at the ends of some.
+
+A tile that changes hands keeps its places: where a tuft stood green, broken stalks stand
+(`places` of a rule). They are stiff and hardly stir in the wind.
+
+*Default* choices, to confirm or change (`[[land.grows]]` in
+`assets/data/lands.toml`):
 
 - Tall grass, daisies and a few dry stalks grow in patches on the green land, olive tufts and a few stalks on
-  the wild one, golden stalks on the autumn one. Snow, dead and burning lands have none.
+  the neutral one, golden stalks on the autumn one, a few bunches of lavender on the snow.
+- Not all of it lives through the change: the dead and the burning land keep a part of the green
+  one's tufts and daisies. The rocks all stay, and only their moss changes.
+- Dead trees and stumps have places of their own, on the dead and the burning land only.
+- Lavender and bones have places of their own.
 - They only decorate: nobody is stopped or hidden by them.
 - A land brings its own: when tiles change hands, the plants and their shadows come and go
   with the ground.
 - Their colors are toned to the ground they grow on; the models themselves are not changed.
+
+### Stones and bones
+
+On 2026-12-28 the owner gave a model of four mossy rocks and asked to **spread the stones over
+the different lands**, and for the dead land **bones with skulls, a small number, for the
+mood**. Seven small stones came the same day out of another model of theirs, for the snow.
+
+- The four rocks stand apart, each at about 1400 triangles. Each has three pictures: green
+  moss, the moss dried up, and bare rock.
+- *Default:* mossy rocks on the green land; under dried moss on the neutral and the autumn
+  land, redder on the latter; bare on the snow (most with snow on them), gray on the dead
+  land and black on the burning one. Small stones lie on the snow, the neutral and the
+  burning land. The largest rock is a little under half a tile wide.
+- They lie on the battlefield too, where a fighter fell (see "Death").
+- The bones are this game's own (`tools/plants/bones10.py`): a skull, a thigh bone and
+  half-buried ribs, in twos and threes, in a few places of the dead land only.
+- **They sit in the ground, not on it** (the owner's remark, 2026-12-28: "as if they were
+  levitating"). A rock is sunk past its widest place, so that its sides go into the ground and
+  never curve back under it, and the ground climbs its foot unevenly, a crumb higher here and
+  lower there, instead of cutting it off along a straight line. It climbs under a hundredth of
+  a tile: what it covers is left out, and more of that was a gap one saw under a rock
+  (`sink` in `props.toml`, `dug` in `shaders/props.wgsl`). The ground is darkest right at its
+  foot, on the sun's side too (`FOOT_SHADE` in `scenery.rs`), and the mist of the dead land
+  parts round it: over a hidden shadow a rock would float again. Fallen leaves lie on the
+  ground or on one another, each on the bare ground with its own dark under it.
+- They only decorate, as the plants do.
+
+### What stands and lies on the ground
+
+The owner showed the original's dead land and snow on 2026-12-28 and asked for the like on every
+land; how, they decided after a first try: **every such thing is a separate model**, "be it
+grass or skulls; ground is ground", and the map's generator is to place them by conditions
+such as "at random". The rules are data (`[[land.grows]]` in `assets/data/lands.toml`: how often, how
+many, how large, in what patches), and where things come to stand follows from the map's `seed`.
+
+*Default*, what each land has besides its plants and stones:
+
+| Land | What lies or stands there |
+| --- | --- |
+| green | fallen branches under moss |
+| burning | charred branches |
+| dead | bleached branches, claws of bone |
+| snow | nothing more |
+| neutral | a dry branch here and there |
+| autumn | brown branches, maple and brown leaves (the owner's models) blown together |
+
+No paved road, no crags and no basalt columns: this game's own models of them were tried and
+the owner had them removed (2026-12-28).
+
+A branch lies on where the land changes, and is mossy, brown, bleached or charred by it.
+*Default:* they only decorate and stop nobody.
+
+## The windows' look
+
+Asked for by the project owner on 2026-12-29: the battle's and the hero's windows **in a
+modern gothic dark fantasy style**, then **after two mockups of the owner's own**, and
+**nothing in the inventory yet**: blackened iron, thorns, red and green stones, bone and
+parchment, embers, and no skulls (the owner had them taken off the frames, 2026-12-29); the
+stone buttons stay as they are. The texts are in Alegreya, a serif font. The battle's
+window **is the owner's mockup itself** (asked for a second time the same day, "make it look
+like this"): its frames and its field (`assets/ui/battle`, `assets/battle`), cut out of it
+by `examples/cut_battle_window.rs`, with openings for what is alive. Its posts stand at the
+screen's very edges, without the mockup's strips of wall beyond them, and its foot, which
+the mockup's edge cuts off, is whole (the owner, the same day) and drawn anew: enlarged,
+the mockup's was a blur there (piece "foot" of `tools/ui/gothic.py`). The hero's window is
+the project's own drawing after the other mockup (`assets/ui/gothic`, by `tools/ui`).
+
+**The battle** is fought on a field of its own, a picture of a burnt land before ruined
+castles, not on the map any more. *Default:* one field for every land, until others are
+drawn. It is seen from above (25 degrees) and from afar, so that the farthest fighters
+are three quarters of the nearest ones' size. The fighters stand close together on **a grid
+that is always shown, turned by 45 degrees** (the owner, 2026-12-29), a cell each: three
+rows of two a side, the player's at the far left, the enemy's at the near right. The cell
+of whoever acts is lit gold, of whom it may strike red, of whom it may help green. Each
+squad looks along the grid at the other (the owner), so that the player's fighters show
+their faces and the enemy's their backs; one that struck aslant turns ahead again.
+
+**An attack is a click on whom to strike**, on the field (the fighter or its cell) or on
+its card; there is no button for it (the owner, 2026-12-29). Healing and a war cry work
+the same way on the player's own.
+
+Each squad's cards are in a thorny frame at its edge of the screen, two by three, with
+green stones for the player's and red ones for the enemy's; a large creature's card takes a
+whole row, with a wide picture of its own if it has one. In the bottom corners a round frame
+shows one fighter of each side, its name and health on the plate of bone beside it: **whoever
+acts** (the owner, 2026-12-29), else whoever is pointed at or struck, else its leader
+(*default*). The orders are medals in the hub between the plates: defend, a shield,
+at the top, then against the clock retreat, auto-battle and wait; the one pointed at says
+its name over the hub. The two sockets beside the player's face hold its hero's potions and
+scrolls (see "Potions and scrolls"); **only a hero has any** (the owner), so the sockets
+themselves are gone, and the plate runs up to the face, while another fighter is shown there.
+The round and whose turn it is stand in a line at the
+top; what a click does is told under it in the first round only (*default*). A card's
+frame, not the card itself, lights up as its fighter's cell does (the owner); the portrait
+of one that fell or left goes gray.
+
+**A window tells of a fighter** (the owner, 2026-12-29), opened from its picture or its
+model: its face, health and experience, damage, accuracy, initiative, armor, what its blow
+reaches and is made of, then what it inflicts, drains, how it helps, what it is warded
+against and what lasts on it now, all with what the battle has changed. *Defaults:*
+
+- **Only the right button** opens it (the owner, 2026-12-29), on anyone: a card, a face in the
+  corner, a figure or its cell, one that fell too. On another fighter it goes over to that
+  one. The left button strikes and helps, and does nothing where there is neither to do.
+- Any click, Esc, Enter or Space closes it. Nobody new acts while it is open.
+
+**Death** goes as in Gallean (the owner, 2026-12-29): the blow's own pose, the sight of a death
+over the body, and what is left of it in its cell to the battle's end. *Defaults:*
+
+- A kind with a clip of its own falling plays that and lies there. The others (all three for
+  now) reel from the blow and freeze, then crumble away raggedly from the top down in about a
+  second and a half, the edges glowing; the battle waits for it.
+- What leaves the body is its kind's (`death_effect` in `units.toml`): **embers** and black smoke (the
+  harvester), or pale **souls** and cold mist (the archlich, the dracolich).
+- Under it a small heap of **bones** comes to lie, the dead land's own models, larger for a
+  large creature; no two heaps lie alike.
+- One raised again is put together the other way round, and its bones are gone.
+
+**The hero** ("Squad" on the map, for a hero that stands in no garrison): on the left it
+looks out of a square frame over its squad (the owner, 2026-12-29: it was round before), its
+name beside it; beside them a parchment tells of the hero: its level, moves, leadership and sight, and under them **always its leader's abilities** (the
+owner, 2026-12-29); on the right the hero itself stands in a chamber between ten places for
+what it wears, over its bag (see "Items"). By the rules a hero wears a weapon, an armor and
+two amulets; the other six places are the mockup's and mean nothing yet. An empty place
+shows the mockup's own sign (the owner, 2026-12-29); by the rules of now the banner's and
+the ring's take the amulets. A **double click on the player's hero** on the map opens its
+squad (the owner, 2026-12-29), as "Squad" and P do; at a merchant's or another place it goes
+before that place's window (*default*). Behind the window the map goes on, darkened by a plain
+black backdrop of opacity 0.6 (the owner, 2026-12-29).
+
+**A hero may be given a name** (the owner, 2026-12-29), only a hero, never the fighters it
+leads. *Defaults:*
+
+- In the hero's window a click on the name, which a quill stands beside, lets it be typed; it
+  is all selected at first, so that typing writes it anew. Enter or a click elsewhere keeps
+  it, Esc leaves it as it was. The game's keys do nothing meanwhile.
+- A name has up to 20 letters of any language. An empty one, or the kind's own, calls the
+  hero by its kind again ("Archlich").
+- The hero goes by it everywhere it is named: in its squad, in battle and the lines after it,
+  at the merchant's and the training camp, as it chooses skills, to the other player's spy.
+  Saves keep it (format 22).
+
+**Windows appear and disappear** (the owner, 2026-12-29) by opacity alone, never by size: they
+come in 0.1 s and are gone in 0.02 s. So do whatever comes over the map, the window that tells
+of a fighter, every question, and the dark around them. **An open window is not see-through**; only the backdrop
+around it is (the owner, the same day).
+
+**The mouse pointer tells what a click would do** (the owner, 2026-12-29: as in Gallean).
+The pictures are this game's own (`assets/ui/pointers`, rendered by `tools/ui/pointers.py`);
+what each stands for is Gallean's:
+
+| Pointer | Where |
+| --- | --- |
+| a dagger | anywhere else: walking, buttons, windows |
+| an open gauntlet | over a hero of the player's to select; over whoever would take the potion or scroll dragged there |
+| a gauntlet closing on an amber stone | something to pick up on the way's end |
+| a raised finger in violet fire | an enemy to attack, on the map or in battle; where the aimed spell works |
+| a dark fist | an enemy the one acting cannot strike; where the aimed spell does nothing |
+| the dagger with a blue stone, pale where nobody can be helped | one of the squad's own, for a healer or whoever strengthens |
+| a scroll and a sword | a spy's mark |
+| a town under a glass, a gate, a purse beside the dagger | a city to look into, one to enter, a merchant or another place |
+| an hourglass | a game loads; another side has its turn |
+
+It is the system's own pointer, so it does not lag behind the hand when frames are few.
+
+**Fighters are dragged as in Gallean** (the owner, 2026-12-29), here and in the capital's and
+the cities' screens: once the pointer has gone a few pixels with a card, the card follows it,
+and every place the rules let it go to lights up; let go there, it stands there and whoever
+stood there takes its place. Let go where it may not go, it stays, and the hint says why.
+The right button on a fighter opens the window that tells of it, as in battle; beside a
+garrison a double click on the hero opens its own window, and "Close" there leads back.
+Gallean's place for dismissing a unit is not taken: there is no such rule here.
+
+A unit without a portrait shows a hooded guardian's. The capital's and the cities' screens
+have the new cards in their old places (*default*).
 
 ## Map handling
 
@@ -1105,17 +1436,35 @@ flat since, so it has none for now.)
 - **The last step** begins while any points are left, whatever it costs. So that this
   does not give the rival the player's capital on the first day, its warlord starts a
   tile further west on `maps/plain`.
-- **Reach.** The tiles the selected hero can still get to this turn are lit and edged in
-  gold.
-- **The way** is a line of moving dashes to a ring at its end, red for an attack. A way
-  longer than this turn has a numbered diamond where each turn ends. The first click
-  shows it, a second on the same tile sets off.
+- **Marks** (the owner, 2026-12-29: as in Gallean). A runic circle turns under the selected
+  hero, and light glows about its figure: blue, grey once it has no points left, red for a
+  foe's. A pale gold circle lies on what the pointer is over: a figure, a place, or with a
+  hero selected any tile a way leads to. With a spell aimed it is violet. The foe about to
+  be attacked glows red, in a red circle.
+- **Reach.** The tiles the selected hero can still get to this turn are lit in pale blue, their
+  edge uneven and glowing, as in Gallean.
+- **The way** (the owner, 2026-12-29: as in Gallean) is a line of moving dashes from tile to
+  tile, a diamond on each, to a circle at its end. Over each step stands a number: the
+  movement points the way takes up to there, in all. What this turn's points reach is gold,
+  or red for an attack; the rest is gray. The first click shows it, a second on the same
+  tile sets off.
+- **The fog of war** is black (the owner, 2026-12-29), on the map and the minimap alike:
+  nothing of what has not been seen shows.
+- **The capital.** With no hero selected a click on the player's own capital opens its
+  screen, as in Gallean.
 - **Stopping.** A click while the hero walks stops it on the next tile and gives back the
   points of the steps left out.
 - **Goals.** Each hero keeps the goal it has not reached; selecting it shows the way
   again, and M walks on.
 - **View.** It glides to where it is sent: by WASD or the arrows, a screen edge, a drag
-  with the right button, the minimap, or to a hero selected by key. Q and E turn it.
+  with the right button, the minimap, or to a hero selected by key. Q and E turn it, R and
+  F tilt it, and a drag with the middle button does both; Home brings back the usual view.
+- **Zoom.** The farthest view shows some twenty tiles across the screen, as the owner set it
+  (2026-12-29), whatever the window's size; a new game starts at it (*default*). The minimap
+  shows the rest.
+- **Tilt** (*default*): from straight above to beside the things on the ground (2°), asked
+  for by the owner (2026-12-28) to see whether each model stands where it should. It is not
+  saved with the game, and a battle keeps its own camera.
 - **Keys.** Tab or N the next hero with something to do (with Shift the previous one),
   F1-F4 a hero by number, M walk on, G or Enter done with this hero, Ctrl+Enter end the
   turn, C the capital, B the spells, P the squad, Space held walks twice as fast.

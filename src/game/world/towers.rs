@@ -42,12 +42,13 @@ impl Tower {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::world::spells::{HAILSTORM, HAWKS_EYE, every_spell};
+    use crate::game::world::samples::{HAILSTORM, HAWKS_EYE};
+    use crate::game::world::spells::every_spell;
 
     #[test]
     fn a_tower_sells_each_spell_once_and_at_most_a_page() {
-        let tower = Tower::new((5, 5), [&HAWKS_EYE, &HAILSTORM, &HAWKS_EYE]);
-        assert_eq!(tower.spells(), [&HAWKS_EYE, &HAILSTORM]);
+        let tower = Tower::new((5, 5), [*HAWKS_EYE, *HAILSTORM, *HAWKS_EYE]);
+        assert_eq!(tower.spells(), [*HAWKS_EYE, *HAILSTORM]);
         let full = Tower::new((5, 5), every_spell());
         assert_eq!(full.spells().len(), MOST_SPELLS);
         assert!(crate::game::locale::is_translated(Tower::NAME));

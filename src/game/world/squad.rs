@@ -872,7 +872,7 @@ mod tests {
             "the fallen gain nothing"
         );
         assert_eq!(squad.units().len(), 1);
-        assert!(std::ptr::eq(squad.units()[0].kind, &GILDED_AEGIS));
+        assert!(std::ptr::eq(squad.units()[0].kind, *GILDED_AEGIS));
         assert_eq!(squad.units()[0].health, GILDED_AEGIS.health);
         assert_eq!(squad.used(), 2);
     }
@@ -889,7 +889,7 @@ mod tests {
         let [became, leveled] = squad.units() else {
             panic!("both stand");
         };
-        assert!(std::ptr::eq(became.kind, &GILDED_AEGIS));
+        assert!(std::ptr::eq(became.kind, *GILDED_AEGIS));
         assert_eq!(
             (became.rank, became.health),
             (Rank::FIRST, GILDED_AEGIS.health)
@@ -1072,7 +1072,7 @@ mod tests {
         );
         assert_eq!(moved, Ok(true));
         let unit = &squad.units()[0];
-        assert!(std::ptr::eq(unit.kind, &GILDED_AEGIS));
+        assert!(std::ptr::eq(unit.kind, *GILDED_AEGIS));
         assert_eq!(
             (unit.health, unit.rank, unit.cell()),
             (90, Rank::new(2, 5), cell("back bottom"))
@@ -1085,9 +1085,9 @@ mod tests {
             (SQUAD, cell("back bottom")),
         );
         assert_eq!(moved, Ok(true));
-        assert!(std::ptr::eq(squad.units()[0].kind, &AEGIS_KNIGHT));
+        assert!(std::ptr::eq(squad.units()[0].kind, *AEGIS_KNIGHT));
         assert_eq!(squad.units()[0].cell(), cell("back bottom"));
-        assert!(std::ptr::eq(garrison.units()[0].kind, &GILDED_AEGIS));
+        assert!(std::ptr::eq(garrison.units()[0].kind, *GILDED_AEGIS));
         assert_eq!(garrison.units()[0].cell(), cell("front bottom"));
         // Nobody in the place picked: nothing moves.
         let moved = transfer(

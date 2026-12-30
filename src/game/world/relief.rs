@@ -1,7 +1,7 @@
 //! The map's relief: how high the ground stands at each point.
 //!
 //! The heights come from copies ("hills") of landscape height maps laid over the
-//! otherwise flat map (`[heights]` in the map's `scenery.toml`): each copy, of its own
+//! otherwise flat map (`[heights]` in the map's file): each copy, of its own
 //! height map, is centered on
 //! a map point, turned, scaled to a width in tiles, and its range stretched to a peak
 //! height in tiles. Heights below the `floor` (a share of the height map's range) stay

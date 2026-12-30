@@ -97,7 +97,6 @@ pub struct MarketView {
     note: Option<String>,
     scale: f32,
     origin: [f32; 2],
-    viewport: [f32; 2],
 }
 
 impl MarketView {
@@ -129,7 +128,6 @@ impl MarketView {
             note: None,
             scale: 1.0,
             origin: [0.0; 2],
-            viewport: [0.0; 2],
         };
         view.shown = vec![String::new(); view.labels().count()];
         view
@@ -166,7 +164,6 @@ impl MarketView {
 
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2], kit: &UiKit) {
         self.scale = scale;
-        self.viewport = viewport;
         self.origin = canvas_origin(scale, viewport);
         let [w, h] = STONE_BUTTON_SIZE;
         let rect = self.at(CENTER_X - w / 2.0, BACK_TOP, w, h);
@@ -219,12 +216,6 @@ impl MarketView {
         }
         let scale = self.scale;
         let language = self.language;
-        push_flat(
-            &mut frame.group_sprites,
-            kit,
-            Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
-            palette::OVERLAY,
-        );
 
         // Texts: set again only when they change.
         let mut texts = vec![

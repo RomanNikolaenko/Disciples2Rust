@@ -1,0 +1,225 @@
+# The first units (the Order of Dawn's and the Ash Forge's), taken out of the game to make
+# room for new ones (2026-12-27): only the tests of the rules still fight, hire and grow with
+# them. Their models and portraits are gone, so the paths here lead nowhere. What each line
+# means is told in assets/data/units.toml.
+
+# A paladin's prayer mends a wounded fighter of its squad.
+[[unit]]
+key = "paladin"
+name = "Paladin"
+uk = "Паладин"
+model = "models/hero/paladin.fbx"
+portrait = "models/hero/paladin_portrait.webp"
+height = 0.85
+facing = 0.4
+idle = "Idle"
+run = "Run"
+attack = "Attack"
+blow_at = 0.85
+hit = "Hit"
+death = "Death"
+health = 100
+damage = [18, 28]
+initiative = 50
+reach = "melee"
+experience = 150
+worth = 60
+gold = 60
+hire = { as = "hero", price = 200 }
+aid = { heal = 30 }
+
+[[unit]]
+key = "aegis_knight"
+name = "Aegis Knight"
+uk = "Лицар Егіди"
+model = "models/aegis_knight/aegis_knight.fbx"
+portrait = "models/aegis_knight/aegis_knight_portrait.webp"
+height = 0.85
+facing = 0.4
+idle = "Idle"
+run = "Run"
+attack = "Attack"
+blow_at = 0.85
+hit = "Hit"
+death = "Death"
+health = 100
+damage = [18, 28]
+initiative = 50
+reach = "melee"
+experience = 100
+worth = 35
+gold = 30
+upgrade = "gilded_aegis"
+hire = { as = "fighter", price = 80 }
+
+# An orc warlord with an axe; its war cry makes its whole squad strike harder.
+[[unit]]
+key = "ironbound_warlord"
+name = "Ironbound Warlord"
+uk = "Залізний воєвода"
+model = "models/ironbound_warlord/ironbound_warlord.fbx"
+portrait = "models/ironbound_warlord/ironbound_warlord_portrait.webp"
+height = 0.85
+facing = 0.4
+idle = "Idle"
+run = "Run"
+attack = "Attack"
+blow_at = 0.75
+hit = "Hit"
+death = "Death"
+health = 100
+damage = [18, 28]
+initiative = 50
+reach = "melee"
+experience = 150
+worth = 60
+gold = 60
+aid = { war_cry = { percent = 25, turns = 2 } }
+
+# What an Aegis Knight becomes with experience, so sturdier and harder-hitting.
+[[unit]]
+key = "gilded_aegis"
+name = "Gilded Aegis"
+uk = "Позолочена Егіда"
+model = "models/gilded_aegis/gilded_aegis.fbx"
+portrait = "models/gilded_aegis/gilded_aegis_portrait.webp"
+height = 0.85
+facing = 0.4
+idle = "Idle"
+run = "Run"
+attack = "Attack"
+blow_at = 0.75
+hit = "Hit"
+death = "Death"
+health = 125
+damage = [22, 32]
+initiative = 50
+reach = "melee"
+experience = 160
+worth = 55
+gold = 50
+
+# Slow, and the sturdiest; a blow of its shield may stun a foe for a turn.
+[[unit]]
+key = "stonebound_sentinel"
+name = "Stonebound Sentinel"
+uk = "Камʼяний вартовий"
+model = "models/stonebound_sentinel/stonebound_sentinel.fbx"
+portrait = "models/stonebound_sentinel/stonebound_sentinel_portrait.webp"
+height = 0.85
+facing = 0.4
+idle = "Idle"
+run = "Run"
+attack = "Attack"
+blow_at = 0.75
+hit = "Hit"
+death = "Death"
+health = 130
+damage = [18, 28]
+initiative = 35
+reach = "melee"
+experience = 120
+worth = 45
+gold = 40
+affliction = { kind = "paralysis", chance = 50 }
+
+# Its fire falls on the whole enemy squad, each blow weaker than a sword's.
+[[unit]]
+key = "crimson_harbinger"
+name = "Crimson Harbinger"
+uk = "Багряний провісник"
+model = "models/crimson_harbinger/crimson_harbinger.fbx"
+portrait = "models/crimson_harbinger/crimson_harbinger_portrait.webp"
+height = 0.85
+facing = 0.4
+idle = "Idle"
+run = "Run"
+attack = "Attack"
+blow_at = 0.75
+hit = "Hit"
+death = "Death"
+health = 80
+damage = [10, 16]
+initiative = 40
+reach = "magic"
+experience = 120
+worth = 45
+gold = 40
+
+# A dark elf with two curved blades, poisoned.
+[[unit]]
+key = "underdark_blade_dancer"
+name = "Underdark Blade Dancer"
+uk = "Танцюрист клинків"
+model = "models/underdark_blade_dancer/underdark_blade_dancer.fbx"
+portrait = "models/underdark_blade_dancer/underdark_blade_dancer_portrait.webp"
+height = 0.85
+facing = 0.4
+idle = "Idle"
+run = "Run"
+attack = "Attack"
+blow_at = 0.75
+hit = "Hit"
+death = "Death"
+health = 100
+damage = [18, 28]
+initiative = 60
+reach = "melee"
+experience = 120
+worth = 45
+gold = 50
+affliction = { kind = "poison", power = 6, turns = [3, 3] }
+
+[[unit]]
+key = "knight"
+name = "Knight"
+uk = "Лицар"
+model = "models/hero/knight.fbx"
+height = 0.85
+facing = -0.4
+idle = "Idle"
+health = 100
+damage = [15, 25]
+initiative = 50
+reach = "melee"
+experience = 100
+worth = 35
+gold = 30
+
+# The Order of Dawn's spy (docs/design.md "Spies").
+[[unit]]
+key = "spy"
+name = "Spy"
+uk = "Шпигун"
+model = "models/hero/knight.fbx"
+height = 0.85
+facing = -0.4
+idle = "Idle"
+run = "Walking"
+death = "Death"
+health = 60
+damage = [10, 16]
+initiative = 60
+reach = "melee"
+experience = 120
+worth = 40
+gold = 40
+hire = { as = "hero", price = 150 }
+spy = true
+
+[[unit]]
+key = "dragon"
+name = "Dragon"
+uk = "Дракон"
+model = "models/dragon/dragon.fbx"
+height = 1.0
+facing = -2.2
+idle = "Idel_New"
+health = 300
+damage = [30, 45]
+initiative = 35
+reach = "magic"
+large = true
+experience = 300
+worth = 150
+gold = 200

@@ -4,9 +4,12 @@
 //! Controls: WASD / arrow keys or the pointer at a screen edge pan; dragging with the
 //! right button pans; pressing the minimap (see [`super::minimap`]) moves the view there;
 //! Q / E, or dragging sideways with the middle button, turn the camera all the way round
-//! the screen's center; the wheel zooms about the pointer; Esc asks whether to return to
-//! the main menu; the keys of [`MapKey`] give the heroes orders. A left click on a figure selects it (a turning
-//! ring on the ground marks it); with the player's figure selected, a left click on the
+//! the screen's center; R / F, or dragging down and up with it, tilt it from straight above
+//! to beside what stands on the ground; Home turns it back to how it starts; the wheel
+//! zooms about the pointer; Esc asks whether to return to the main menu; the keys of
+//! [`MapKey`] give the heroes orders. A left click on a figure selects it (a turning
+//! ring on the ground marks it), and a double click on the player's own opens its squad
+//! (see [`super::squad_view`]); with the player's figure selected, a left click on the
 //! ground or on an enemy shows the way there, marked with where each turn ends, and a
 //! second click on the same tile sets off: the figure walks as far as this turn's
 //! movement points reach and attacks the enemy if it gets to it (see
@@ -21,35 +24,34 @@
 //! that land (see [`super::lands`]): a way to see lands change until game rules convert
 //! them.
 //!
-//! Art: `assets/maps/village/terrain.webp` covers the whole map (a placeholder painted by
-//! `examples/generate_placeholder_assets.rs` from `map.toml`). It is drawn as one sprite
-//! on the background layer, calibrated like the rest of the game image; the hover
-//! outline goes on the background layer too, the HUD text on the group layer and the
-//! dialog and fades on the overlay.
-//!
 //! The map is a 3D scene seen by an isometric camera (see
-//! `engine::scene::iso_camera`): the painted terrain as ground, the scenery standing on
-//! it (see [`super::scenery`]) and the figures (see [`super::figure`]), all drawn into
-//! the 3D layer, which the background layer shows calibrated like the rest of the game
-//! image. The camera starts on the plains tile nearest the map's center. Figures stand
-//! where the map's `scenery.toml` places them (`[[figures]]`), if any; no game rules
-//! use them yet.
+//! `engine::scene::iso_camera`): the ground and the scenery standing on it (see
+//! [`super::scenery`]) and the figures (see [`super::figure`]), all drawn into the 3D
+//! layer, which the background layer shows calibrated like the rest of the game image; the
+//! HUD text is on the group layer, the dialog and fades on the overlay. The camera starts
+//! on the plains tile nearest the map's center. Figures and places stand where the map's
+//! file puts them (see [`super::map_file`]).
 
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 
 use glam::{Vec2, Vec3};
 
 use super::ai::{self, Errand, Goal};
+use super::arena;
+use super::battle_frame::BattleArt;
 use super::battle_view::{BattleEvent, BattleView, Foe, GARRISON, draw_frame};
 use super::buildings::{Building, Buildings};
 use super::buildings_view::{BuildingsEvent, BuildingsView};
 use super::camp_view::{CampEvent, CampView, Header as CampHeader};
 use super::camps::{self, Camp, Mercenary};
-use super::clash::{self, Defender, Party};
+use super::clash::{self, Defender, Party, Winner};
+use super::data;
+use super::death::Bones;
 use super::diplomacy::{self, Diplomacy, Stance, Told};
 use super::economy::{
     CAPITAL_GUARD, CAPITAL_HEAL, City, MANA_KINDS, Mana, Site, SiteKind, Treasury,
@@ -58,11 +60,15 @@ use super::economy::{
 use super::experience::{Branches, Growth, Rank};
 use super::figure::{self, Figure, FigureKind, FigureModel};
 use super::fog::{self, Fog};
-use super::gear_view::{self, GearEvent, GearView};
-use super::hire::{self, FIGHTERS, HEROES, Offer, Ranks, Standing};
-use super::hire_view::{self, HireEvent, HireFor, HireView};
+use super::hero_window;
+use super::hire::{self, Offer, Ranks, Standing};
+use super::hire_view::{HireEvent, HireFor, HireView};
 use super::items::{self, Gear, Item};
-use super::map::{MapError, Terrain, TerrainMap};
+use super::map::{Terrain, TerrainMap};
+use super::map_file::{
+    CapitalPlacement, CityPlacement, FigurePlacement, HoardPlacement, MapError, RuinPlacement,
+    TreasurePlacement, UnitPlacement, WorldMap,
+};
 use super::market_view::{MarketEvent, MarketView};
 use super::markets::{Deal, Market, Rate};
 use super::marks::Marks;
@@ -71,10 +77,8 @@ use super::merchants::Merchant;
 use super::minimap::{self, MarkKind, Minimap};
 use super::path::{self, Passage, PathMap};
 use super::ruins::Ruin;
-use super::scenery::{
-    CapitalPlacement, CityPlacement, FigurePlacement, HoardPlacement, RuinPlacement, Scenery,
-    SceneryConfig, TreasurePlacement, UnitPlacement,
-};
+use super::rune_circle::{self, Tells};
+use super::scenery::Scenery;
 use super::skill_view::SkillView;
 use super::skills::{self, Skill};
 use super::spells::{self, Casting, Miss, Spell, SpellEffect, Spellbook};
@@ -84,26 +88,31 @@ use super::squad::{self, Cell, Garrison, Grid, Squad, Unit};
 use super::squad_view::{self, Keep, SquadEvent, SquadView};
 use super::tower_view::{TowerEvent, TowerView};
 use super::towers::Tower;
-use super::trail::{Trail, TrailView};
+use super::trail::{self, Step, TrailView};
 use super::training::{self, Lesson, Trainee, TrainingCamp};
 use super::training_view::{TrainingEvent, TrainingView, grows_into};
 use super::treasures::{Hoard, Treasure};
 use super::turns::{self, Controller, Outcome, Owner, TurnOrder};
 use crate::engine::animation::{Easing, Tween};
-use crate::engine::render::GpuContext;
-use crate::engine::render::scene_renderer::{GroundRing, SceneFrame, SceneRenderer};
+use crate::engine::render::Gpu;
+use crate::engine::render::scene_renderer::{SceneFrame, SceneRenderer};
 use crate::engine::render::ui_renderer::{
-    LabelId, TextAlign, TextStyle, TextureSetId, UiFrame, UiRenderer,
+    LabelId, SpriteMaterial, TextAlign, TextStyle, TextureSetId, UiFrame, UiRenderer,
 };
 use crate::engine::scene::glide::Glide;
-use crate::engine::scene::iso_camera::IsoCamera;
+use crate::engine::scene::iso_camera::{IsoCamera, PITCH, START_YAW};
+use crate::engine::ui::drag::DoubleClick;
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, topmost_hit};
 use crate::engine::ui::pointer::{PointerPosition, PointerRouter};
+use crate::engine::ui::text_field::TextKey;
 use crate::game::locale::Language;
+use crate::game::menus::gothic::{Portrait, cut_round};
+use crate::game::menus::pointer::Pointer;
 use crate::game::menus::widgets::{
-    self, DIALOG_CANCEL, DIALOG_CONFIRM, Dialog, FULL_UV, STONE_BUTTON_GAP, STONE_BUTTON_SIZE,
-    StoneButton, UiKit, game_image_material, palette, ui_scale,
+    self, DIALOG_CANCEL, DIALOG_CONFIRM, Dialog, FULL_UV, Opening, STONE_BUTTON_GAP,
+    STONE_BUTTON_SIZE, StoneButton, UiKit, WINDOW_FADE, WINDOW_GONE, game_image_material,
+    load_color, palette, ui_scale,
 };
 use crate::game::save::{
     self, SaveGame, SavedCamp, SavedCapital, SavedCity, SavedDiplomacy, SavedFigure, SavedMarket,
@@ -111,20 +120,16 @@ use crate::game::save::{
 };
 use crate::game::settings::DisplaySettings;
 
-/// The map started by "New game": an empty plain (48x48), its scenery described in the
-/// folder's `scenery.toml`.
+/// The map started by "New game": an empty plain (48x48).
 const START_MAP: &str = "maps/plain";
 
 /// Screen pixels per world unit across the view at the 1920x1080 reference (scaled with
-/// the UI; a tile's diamond is √2 times as wide): the zoom a new game starts at, and the
-/// closest and farthest allowed. The closest shows a tile's diamond some 1080 pixels
-/// wide, a single bush filling much of the screen to watch its leaves in the wind (the
-/// picture sprites get about half a texel per pixel there, see `DEFAULT_PICTURE_CELL`
-/// in src/tools.rs); the farthest still shows a good part of the map without drawing
-/// all of its scenery at once.
-const START_ZOOM: f32 = 42.0;
+/// the UI; a tile's diamond is √2 times as wide): the closest and the farthest allowed.
+/// The closest shows a tile's diamond some 1080 pixels wide, a single bush filling much of
+/// the screen to watch its leaves in the wind. The farthest is the view the project's owner
+/// chose (2026-12-29), some twenty tiles across the screen; a new game starts at it.
 const MAX_ZOOM: f32 = 768.0;
-const MIN_ZOOM: f32 = 22.0;
+const MIN_ZOOM: f32 = 97.6;
 /// Each wheel notch zooms by this factor; touchpads scroll in pixels, one notch per
 /// `PIXELS_PER_NOTCH`.
 const ZOOM_STEP: f32 = 1.18;
@@ -134,10 +139,11 @@ const PIXELS_PER_NOTCH: f32 = 100.0;
 const ZOOM_SHARPNESS: f32 = 14.0;
 /// Keyboard and edge panning speed, reference pixels per second.
 const PAN_SPEED: f32 = 1100.0;
-/// Turning the camera: radians per second while a turn key is held, radians per
-/// reference pixel of a middle-button drag (a full turn over about a thousand), and how
+/// Turning the camera: radians per second while a turn key or a tilt key is held, radians
+/// per reference pixel of a middle-button drag (a full turn over about a thousand), and how
 /// quickly the camera catches up with either (1/s, exponential; frame-rate independent).
 const TURN_SPEED: f32 = 1.75;
+const TILT_SPEED: f32 = 0.9;
 const TURN_PER_PIXEL: f32 = 0.006;
 const TURN_SHARPNESS: f32 = 12.0;
 /// The pointer within this many reference pixels of a screen edge pans the view; over a
@@ -146,11 +152,6 @@ const EDGE_ZONE: f32 = 24.0;
 const EDGE_RIM: f32 = 4.0;
 /// How many times as fast figures walk on the map while Space is held.
 const HURRY: f32 = 2.0;
-/// The hovered tile's frame (linear): by default, on what an order would attack, and
-/// where no way leads.
-const FRAME_GOLD: [f32; 3] = [0.85, 0.6, 0.25];
-const FRAME_ATTACK: [f32; 3] = [0.95, 0.12, 0.05];
-const FRAME_BARRED: [f32; 3] = [0.2, 0.18, 0.17];
 /// "End turn" lights up when no hero has anything left to do: how brightly, how fast its
 /// light breathes (radians per second) and how quickly it comes and goes (1/s).
 const BECKON: f32 = 0.8;
@@ -197,13 +198,6 @@ const CAPITAL_LOST_MESSAGE: &str = "Your capital has fallen.";
 
 /// The black between the map and a battle: seconds to fade to it, and back out.
 const BATTLE_FADE: f32 = 0.35;
-/// The selection ring: outer radius (tiles), turn (radians per second), and its gold
-/// (linear) under the player's figures and under enemies.
-const RING_RADIUS: f32 = 0.46;
-const RING_SPEED: f32 = 0.6;
-const RING_GOLD: [f32; 3] = [1.0, 0.62, 0.16];
-const RING_ENEMY: [f32; 3] = [1.0, 0.16, 0.06];
-
 /// Pointer ids below the battle's ([`super::battle_view::BUTTON_BASE`]): "End turn",
 /// "Save game", "Squad", "Capital", the two buttons of the dialog that says how the
 /// game ended, and the squad screen's.
@@ -213,48 +207,43 @@ const SQUAD_ID: usize = 12;
 const CAPITAL_ID: usize = 13;
 const SPELLS_ID: usize = 14;
 const DIPLOMACY_ID: usize = 15;
-/// The squad screen's ids start here (below the buildings'; see
-/// [`SquadView::hit_test`]).
+/// The squad screen's ids start here (see [`SquadView::hit_test`]).
 const SQUAD_VIEW_BASE: usize = 40;
-const _: () = assert!(SQUAD_VIEW_BASE + squad_view::IDS <= BUILDINGS_VIEW_BASE);
+const _: () = assert!(SQUAD_VIEW_BASE + squad_view::IDS <= super::battle_view::BUTTON_BASE);
 /// The skill window's cards (see [`SkillView::hit_test`]).
 const SKILL_VIEW_BASE: usize = 30;
-/// The capital's buildings ("Back" and a "Build" per building, see
-/// [`BuildingsView::hit_test`]).
-const BUILDINGS_VIEW_BASE: usize = 70;
-/// The spell book ("Back" and a "Learn" per spell, see [`SpellsView::hit_test`]),
-/// between the buildings' ids and the hiring window's.
-const SPELLS_VIEW_BASE: usize = 76;
-const _: () = assert!(BUILDINGS_VIEW_BASE + 1 + super::buildings::TREE.len() <= SPELLS_VIEW_BASE);
-const _: () = assert!(SPELLS_VIEW_BASE + spells_view::IDS <= HIRE_VIEW_BASE);
-/// The capital's hiring window ("Back" and a "Hire" per kind, see
-/// [`HireView::hit_test`]), below the battle's ids.
-const HIRE_VIEW_BASE: usize = 85;
-/// The hero's equipment ("Back", the bag's pages, the worn items and the bag's rows, see
-/// [`GearView::hit_test`]), between the hiring window's ids and the battle's.
-const GEAR_VIEW_BASE: usize = 88;
-const _: () = assert!(HIRE_VIEW_BASE + hire_view::IDS <= GEAR_VIEW_BASE);
-const _: () = assert!(GEAR_VIEW_BASE + gear_view::IDS <= super::battle_view::BUTTON_BASE);
 /// A merchant's stall ("Back", the pages and the rows of its wares and of the hero's
 /// bag, see [`MerchantView::hit_test`]), above the battle's ids.
-const MERCHANT_VIEW_BASE: usize = 150;
+const MERCHANT_VIEW_BASE: usize = 170;
 const _: () = assert!(super::battle_view::IDS_END <= MERCHANT_VIEW_BASE);
 /// A wizard's tower ("Back" and its spells' rows, see [`TowerView::hit_test`]), above
 /// the merchant's.
-const TOWER_VIEW_BASE: usize = 170;
+const TOWER_VIEW_BASE: usize = 190;
 const _: () = assert!(MERCHANT_VIEW_BASE + super::merchant_view::IDS <= TOWER_VIEW_BASE);
 /// A mercenary camp ("Back" and its mercenaries' rows, see [`CampView::hit_test`]),
 /// above the tower's.
-const CAMP_VIEW_BASE: usize = 180;
+const CAMP_VIEW_BASE: usize = 200;
 const _: () = assert!(TOWER_VIEW_BASE + super::tower_view::IDS <= CAMP_VIEW_BASE);
 /// A training camp ("Back" and its fighters' rows, see [`TrainingView::hit_test`]),
 /// above the mercenary camp's.
-const TRAINING_VIEW_BASE: usize = 190;
+const TRAINING_VIEW_BASE: usize = 210;
 const _: () = assert!(CAMP_VIEW_BASE + super::camp_view::IDS <= TRAINING_VIEW_BASE);
 /// A resource market ("Back" and its deals' rows, see [`MarketView::hit_test`]), above
-/// the training camp's; the highest ids.
-const MARKET_VIEW_BASE: usize = 200;
+/// the training camp's.
+const MARKET_VIEW_BASE: usize = 220;
 const _: () = assert!(TRAINING_VIEW_BASE + super::training_view::IDS <= MARKET_VIEW_BASE);
+/// The capital's buildings ("Back" and a "Build" per building, see
+/// [`BuildingsView::hit_test`]), above the market's.
+const BUILDINGS_VIEW_BASE: usize = 230;
+const _: () = assert!(MARKET_VIEW_BASE + super::market_view::IDS <= BUILDINGS_VIEW_BASE);
+/// The spell book ("Back" and a "Learn" per spell, see [`SpellsView::hit_test`]), above
+/// the buildings'.
+const SPELLS_VIEW_BASE: usize = 240;
+const _: () = assert!(BUILDINGS_VIEW_BASE + super::buildings_view::IDS <= SPELLS_VIEW_BASE);
+/// The capital's hiring window ("Back" and a "Hire" per kind, see
+/// [`HireView::hit_test`]), above the book's; the highest ids.
+const HIRE_VIEW_BASE: usize = 260;
+const _: () = assert!(SPELLS_VIEW_BASE + spells_view::IDS <= HIRE_VIEW_BASE);
 const END_DIALOG_ID: usize = 20;
 /// The curtain between the turns of two players at one computer ("Begin turn", "Main
 /// menu"), after the end dialog's ids.
@@ -541,9 +530,13 @@ struct Ways {
     key: u64,
     hero: usize,
     map: PathMap,
-    /// The tiles this turn's points reach, a row after another.
+    /// The tiles this turn's points reach, a row after another, and its own among them.
     reach: Vec<bool>,
 }
+
+/// Where a spell is aimed, whom it would reach there, and why not if it may not be cast
+/// (see [`WorldScreen::aimed`]).
+type Aimed = ((usize, usize), Option<usize>, Result<(), Miss>);
 
 /// What a click where the pointer is would do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -553,24 +546,48 @@ enum Act {
     Nothing,
     /// The view is being dragged or turned.
     Drag,
-    /// Selects a figure, sends one or moves the view.
-    Click,
-    /// Attacks (or sends a spy to its mark).
+    /// Another side's turn: nothing is up to the player.
+    Wait,
+    /// Selects a hero.
+    Select,
+    /// Opens the player's city, or the capital.
+    View,
+    /// Sends the hero there.
+    Go,
+    /// ... into its side's city.
+    Enter,
+    /// ... to a place that sells or teaches, or opens the window of the one it is at.
+    Visit,
+    /// ... to what lies there to be taken.
+    Take,
+    /// ... to attack.
     Attack,
+    /// ... a spy to its mark.
+    Deed,
     /// Casts the spell aimed.
-    Aim,
+    Cast,
+    /// The spell aimed does nothing there.
+    NoCast,
     /// No way leads there.
     Barred,
 }
 
-/// The pointer's look over the map.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MapCursor {
-    #[default]
-    Arrow,
-    Hand,
-    Aim,
-    Grab,
+impl Act {
+    /// The mouse pointer that tells of it, as Gallean's do.
+    fn pointer(self) -> Pointer {
+        match self {
+            Self::Nothing | Self::Drag | Self::Go | Self::Barred => Pointer::Arrow,
+            Self::Wait => Pointer::Wait,
+            Self::Select => Pointer::Select,
+            Self::View => Pointer::ViewCity,
+            Self::Enter => Pointer::EnterCity,
+            Self::Visit => Pointer::Visit,
+            Self::Take => Pointer::Take,
+            Self::Attack | Self::Cast => Pointer::Cast,
+            Self::NoCast => Pointer::CastBarred,
+            Self::Deed => Pointer::Negotiate,
+        }
+    }
 }
 
 /// What the screen is showing.
@@ -585,6 +602,34 @@ enum Mode {
     Battle,
     /// Fading to black on the way back to the map.
     ToMap,
+}
+
+/// What is open over the map, the topmost if several are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over {
+    Skills,
+    Hire,
+    Spells,
+    Merchant,
+    Tower,
+    Camp,
+    Training,
+    Market,
+    Buildings,
+    /// The squad's screen, with a garrison beside it or without.
+    Squad,
+    /// ... and the hero's window, which it shows instead (see [`super::hero_window`]).
+    Hero,
+}
+
+impl Over {
+    /// How much of the map goes dark under it.
+    fn backdrop(self) -> f32 {
+        match self {
+            Self::Hero => hero_window::BACKDROP,
+            _ => f32::from(palette::OVERLAY[3]) / 255.0,
+        }
+    }
 }
 
 /// What the application has to act on.
@@ -621,14 +666,18 @@ pub enum MapKey {
     Capital,
     Spells,
     Squad,
+    /// Turns and tilts the view back to how it starts.
+    UsualView,
 }
 
 /// A way to turn the camera from the keyboard: the eye circles the screen's center to
-/// the left or right.
+/// the left or right, or rises over it and comes down beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnKey {
     Left,
     Right,
+    Higher,
+    Lower,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -639,6 +688,8 @@ struct HeldKeys {
     down: bool,
     turn_left: bool,
     turn_right: bool,
+    higher: bool,
+    lower: bool,
 }
 
 fn axis(negative: bool, positive: bool) -> f32 {
@@ -654,6 +705,11 @@ impl HeldKeys {
     fn turn(self) -> f32 {
         axis(self.turn_left, self.turn_right)
     }
+
+    /// -1, 0 or 1: how the held keys tilt the camera (positive: the eye higher).
+    fn tilt(self) -> f32 {
+        axis(self.lower, self.higher)
+    }
 }
 
 pub struct WorldScreen {
@@ -665,8 +721,8 @@ pub struct WorldScreen {
     figures: Vec<Figure>,
     /// Every loaded figure model, to free on leaving.
     models: Vec<Rc<FigureModel>>,
-    /// The 3D layer's image, as the UI sees it.
-    scene_texture: TextureSetId,
+    /// The 3D layer's image, and that of what stands in front of it, as the UI sees them.
+    scene_textures: [TextureSetId; 2],
     camera: IsoCamera,
     /// Where the smooth zoom is heading, and the screen point it zooms about.
     zoom_target: f32,
@@ -691,10 +747,12 @@ pub struct WorldScreen {
     minimap_drag: bool,
     /// The pointer is on the minimap.
     over_minimap: bool,
-    /// Where the camera's turn is heading (see [`IsoCamera::set_yaw`]), and the last
-    /// pointer x while a middle-button drag turns it.
+    /// Where the camera's turn and tilt are heading (see [`IsoCamera::set_yaw`] and
+    /// [`IsoCamera::set_pitch`]), and the last pointer position while a middle-button drag
+    /// turns it.
     yaw_target: f32,
-    turn_drag: Option<f32>,
+    pitch_target: f32,
+    turn_drag: Option<Vec2>,
     keys: HeldKeys,
     focused: bool,
     exit_dialog: Dialog,
@@ -704,15 +762,18 @@ pub struct WorldScreen {
     /// Tiles of the props placed by hand: figures walk round them.
     prop_tiles: Vec<(usize, usize)>,
     /// Battle-screen pictures of the figure kinds that have one.
-    portraits: Vec<(&'static FigureKind, TextureSetId)>,
+    portraits: Vec<(&'static FigureKind, Portrait)>,
+    /// The same cut round, for the round frames.
+    faces: Vec<(&'static FigureKind, TextureSetId)>,
     mode: Mode,
     /// The player's figure (an index into `figures`) walking up to an enemy or a
     /// guarded city to attack it.
     attack_target: Option<(usize, Target)>,
-    /// The selected figure (index into `figures`), marked by a turning ring under it.
+    /// The selected figure (index into `figures`), marked by a turning circle under it and
+    /// light about it.
     selected: Option<usize>,
-    /// The ring's turn, radians.
-    ring_angle: f32,
+    /// The turn of the circles on the ground, radians.
+    circle_angle: f32,
     /// The battle screen (its interface is kept between battles).
     battle: BattleView,
     /// The primary button went down on the map: its release is an order.
@@ -722,6 +783,8 @@ pub struct WorldScreen {
     end_turn_button: StoneButton,
     /// Opens the selected figure's squad.
     squad_button: StoneButton,
+    /// The last click on a hero of the player's on the map.
+    hero_clicks: DoubleClick<usize>,
     /// Opens the capital's screen, whoever stands there.
     capital_button: StoneButton,
     /// Opens the faction's spell book.
@@ -744,7 +807,6 @@ pub struct WorldScreen {
     buildings_view: BuildingsView,
     /// The capital's hiring window, over its screen.
     hire_view: HireView,
-    gear_view: GearView,
     /// A merchant's stall, over the map: the merchant and the player's hero trading
     /// there, by index, while it is open.
     merchant_view: MerchantView,
@@ -903,20 +965,27 @@ pub struct WorldScreen {
     end_dialog_open: bool,
     /// Black over everything: fades out on entry, back in when leaving.
     fade: Tween,
+    /// What is open over the map, how far it has opened, and how dark the map is under it.
+    over: Option<Over>,
+    opening: Opening,
+    /// Something else came to show since the last frame: what it showed fades out.
+    replaced: bool,
+    backdrop: Tween,
     leaving: bool,
 }
 
 impl WorldScreen {
-    /// `scene_texture` shows the 3D layer that `scene` draws into. A new game opens
-    /// [`START_MAP`] as its `scenery.toml` sets it, against the computer or for two
+    /// `scene_textures` show the 3D layer that `scene` draws into, and what stands in
+    /// front of it (see [`SceneFrame::begin_front`]). A new game opens
+    /// [`START_MAP`] as its file sets it, against the computer or for two
     /// players at one computer (`hotseat`); `save` goes on with a saved game instead.
     /// Saves go to `saves_dir`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        gpu: &GpuContext,
+        gpu: Gpu<'_>,
         renderer: &mut UiRenderer,
         scene: &mut SceneRenderer,
-        scene_texture: TextureSetId,
+        scene_textures: [TextureSetId; 2],
         kit: Rc<UiKit>,
         assets_dir: &Path,
         viewport: [u32; 2],
@@ -929,33 +998,12 @@ impl WorldScreen {
         let hotseat = save.map_or(hotseat, |save| save.hotseat);
         let map_name = save.map_or(START_MAP, |save| save.map.as_str()).to_owned();
         let map_dir = assets_dir.join(&map_name);
-        let mut map = TerrainMap::load(&map_dir.join("map.toml"))?;
-        let mut image =
-            widgets::load_color(&map_dir.join("terrain.webp"), [1, 1], [70, 90, 60, 255]);
-        let max_side = gpu.device().limits().max_texture_dimension_2d;
-        if image.width > max_side || image.height > max_side {
-            tracing::error!(
-                width = image.width,
-                height = image.height,
-                max_side,
-                "terrain image exceeds the GPU's texture size; using a flat color"
-            );
-            image = crate::engine::assets::RgbaImage::solid(1, 1, [70, 90, 60, 255]);
-        }
-        // The art should cover the grid at a whole number of texels per tile.
-        let expected = image.width as f32 / map.width() as f32 * map.height() as f32;
-        if (expected - image.height as f32).abs() > 1.0 && image.width > 1 {
-            tracing::warn!(
-                width = image.width,
-                height = image.height,
-                tiles = ?[map.width(), map.height()],
-                "terrain image does not match the map's shape; it is stretched"
-            );
-        }
+        let landscape = &data::get().landscape;
+        let config = WorldMap::load(&map_dir.join("map.toml"), landscape)?;
+        let mut map = config.terrain.clone();
 
         let center = (map.width() / 2, map.height() / 2);
         let start = map.nearest(center, Terrain::Plains).unwrap_or(center);
-        let config = SceneryConfig::load(&map_dir.join("scenery.toml"));
         // The figures the map places, or those of the save. Each kind's model loads
         // once; a figure whose kind is unknown, whose tile is off the map or whose model
         // fails to load is reported and left out, and one whose model this build lacks
@@ -1229,9 +1277,9 @@ impl WorldScreen {
             .map(|unit| unit.kind);
         // The kinds the capital hires come at any time: their bodies and portraits are
         // ready from the start.
-        let hired = FIGHTERS
+        let hired = hire::fighters()
             .iter()
-            .chain(&HEROES)
+            .chain(hire::heroes())
             .map(|offer| offer.kind)
             .filter(|_| capital.is_some())
             // So do the mercenaries the camps hire out, every one of the map's.
@@ -1269,7 +1317,7 @@ impl WorldScreen {
                 Some(index) => read.swap_remove(index).1,
                 None => FigureModel::read(kind, assets_dir),
             };
-            FigureModel::upload(kind, assets_dir, model, gpu.device(), gpu.queue(), scene)
+            FigureModel::upload(kind, assets_dir, model, gpu.device, gpu.queue, scene)
         };
         let mut models: Vec<(&'static FigureKind, Rc<FigureModel>)> = Vec::new();
         let mut figures = Vec::new();
@@ -1313,6 +1361,7 @@ impl WorldScreen {
                 figure.skill_picks =
                     state.owed_picks(save.map_or(save::SAVE_VERSION, |save| save.version));
                 figure.ward = state.ward;
+                figure.rename(state.name.as_deref().unwrap_or_default(), display.language);
             }
             // Its items before its squad, whose leadership they may raise: a save's worn
             // and carried, or those the map gives.
@@ -1401,55 +1450,43 @@ impl WorldScreen {
             }
         }
         let mut portraits = Vec::new();
+        let mut faces = Vec::new();
         for kind in portrait_kinds {
-            let Some(file) = kind.portrait else {
+            let picture = |file: Option<&'static str>| {
+                let file = file?;
+                let path = assets_dir.join(file);
+                if !path.is_file() {
+                    return None;
+                }
+                (crate::engine::assets::load_rgba(&path))
+                    .inspect_err(|error| tracing::error!("no portrait: {error}"))
+                    .ok()
+                    .map(|image| (file, image))
+            };
+            let mut upload = |(file, image): (&str, &crate::engine::assets::RgbaImage)| {
+                renderer.create_texture_set(gpu.device, gpu.queue, file, image, None)
+            };
+            let Some((file, image)) = picture(kind.portrait) else {
                 continue;
             };
-            let path = assets_dir.join(file);
-            if !path.is_file() {
-                continue;
-            }
-            match crate::engine::assets::load_rgba(&path) {
-                Ok(image) => portraits.push((
-                    kind,
-                    renderer.create_texture_set(gpu.device(), gpu.queue(), file, &image, None),
-                )),
-                Err(error) => tracing::error!("no portrait: {error}"),
-            }
+            let wide = picture(kind.wide_portrait);
+            let portrait = Portrait {
+                picture: upload((file, &image)),
+                wide: wide.map(|(file, image)| upload((file, &image))),
+            };
+            portraits.push((kind, portrait));
+            faces.push((kind, upload((file, &cut_round(&image)))));
         }
         let models: Vec<Rc<FigureModel>> = models.into_iter().map(|(_, model)| model).collect();
         // Props keep clear of where the map places its figures, the same in a new game
         // and a saved one (where the figures may have walked off).
-        let reserved: Vec<(usize, usize)> = config
-            .figures()
-            .iter()
-            .map(|placement| placement.tile)
-            .chain(config.capital().map(|capital| capital.tile))
-            .chain(config.sites().iter().map(|site| site.tile))
-            .chain(config.cities().iter().map(|city| city.tile))
-            .chain(config.treasures().iter().map(|treasure| treasure.tile))
-            .chain(config.merchants().iter().map(|merchant| merchant.tile))
-            .chain(config.towers().iter().map(|tower| tower.tile))
-            .chain(config.camps().iter().map(|camp| camp.tile))
-            .chain(config.training_camps().iter().copied())
-            .chain(config.markets().iter().map(|market| market.tile))
-            .chain(config.ruins().iter().map(|ruin| ruin.tile))
-            .collect();
+        let reserved = config.taken_tiles();
         // Figures walk round the props placed by hand.
         let prop_tiles: Vec<(usize, usize)> = config
             .placed_props()
             .filter_map(|point| map.tile_at(point.x, point.y))
             .collect();
-        let scenery = Scenery::new(
-            &map,
-            &config,
-            &reserved,
-            image,
-            assets_dir,
-            gpu.device(),
-            gpu.queue(),
-            scene,
-        );
+        let scenery = Scenery::new(&config, landscape, assets_dir, gpu.device, gpu.queue, scene);
         // Where the relief rises, nobody walks (the ground is painted from the map as it
         // was, its surfaces know only the open ground). Nothing the map places belongs
         // there; a figure an older save left there steps down to the nearest free tile.
@@ -1482,7 +1519,7 @@ impl WorldScreen {
         let mut camera = IsoCamera::new(
             world,
             Vec2::from(viewport),
-            START_ZOOM * scale,
+            MIN_ZOOM * scale,
             MIN_ZOOM * scale,
             MAX_ZOOM * scale,
         );
@@ -1509,7 +1546,17 @@ impl WorldScreen {
                 align: TextAlign::Left,
             },
         );
-        let battle = BattleView::new(renderer, language);
+        let field_image = load_color(&assets_dir.join(arena::PICTURE), [1, 1], [20, 18, 18, 255]);
+        let field =
+            renderer.create_texture_set(gpu.device, gpu.queue, "battlefield", &field_image, None);
+        let marks = Marks::new(gpu, renderer);
+        scene.set_ground_mark(gpu.device, gpu.queue, &rune_circle::picture());
+        let frame = BattleArt::load(
+            |name, picture| renderer.create_texture_set(gpu.device, gpu.queue, name, picture, None),
+            &assets_dir.join("ui"),
+        );
+        let bones = Bones::load(assets_dir, gpu, scene);
+        let battle = BattleView::new(renderer, language, [field, marks.line], frame, bones);
         let end_turn_button = StoneButton::new(renderer, "End turn", true);
         let squad_button = StoneButton::new(renderer, "Squad", false);
         squad_button.relabel(renderer, language);
@@ -1518,7 +1565,6 @@ impl WorldScreen {
         let squad_view = SquadView::new(renderer, language, SQUAD_VIEW_BASE);
         let buildings_view = BuildingsView::new(renderer, language, BUILDINGS_VIEW_BASE);
         let hire_view = HireView::new(renderer, language, HIRE_VIEW_BASE);
-        let gear_view = GearView::new(renderer, language, GEAR_VIEW_BASE);
         let merchant_view = MerchantView::new(renderer, language, MERCHANT_VIEW_BASE);
         let tower_view = TowerView::new(renderer, language, PLAYER_MANA, TOWER_VIEW_BASE);
         let camp_view = CampView::new(renderer, language, CAMP_VIEW_BASE);
@@ -1656,7 +1702,6 @@ impl WorldScreen {
         } else {
             PLAYER_SIDE
         };
-        let marks = Marks::new(gpu, renderer);
         let minimap = Minimap::new(
             gpu,
             renderer,
@@ -1672,10 +1717,11 @@ impl WorldScreen {
             scenery,
             figures,
             models,
-            scene_texture,
+            scene_textures,
             zoom_target: camera.zoom(),
             zoom_anchor: Vec2::from(viewport) / 2.0,
             yaw_target: camera.yaw(),
+            pitch_target: camera.pitch(),
             turn_drag: None,
             camera,
             viewport,
@@ -1698,15 +1744,17 @@ impl WorldScreen {
             shown_tile: None,
             prop_tiles,
             portraits,
+            faces,
             mode: Mode::Map,
             attack_target: None,
             selected: None,
-            ring_angle: 0.0,
+            circle_angle: 0.0,
             battle,
             map_click: false,
             turns,
             end_turn_button,
             squad_button,
+            hero_clicks: DoubleClick::default(),
             capital_button,
             spells_button,
             diplomacy_button,
@@ -1722,7 +1770,6 @@ impl WorldScreen {
             squad_view,
             buildings_view,
             hire_view,
-            gear_view,
             merchant_view,
             trading: None,
             tower_view,
@@ -1832,6 +1879,10 @@ impl WorldScreen {
             defeat_dialog,
             end_dialog_open: false,
             fade,
+            over: None,
+            opening: Opening::done(),
+            replaced: false,
+            backdrop: Tween::new(0.0),
             leaving: false,
         };
         screen.layout_dialog();
@@ -1848,10 +1899,10 @@ impl WorldScreen {
         if screen.fogs[seat].take_changes() {
             let size = [map_width, map_height].map(|side| side as u32);
             let sight = screen.sight();
-            if let Err(problem) = scene.set_sight(gpu.device(), gpu.queue(), size, &sight) {
+            if let Err(problem) = scene.set_sight(gpu.device, gpu.queue, size, &sight) {
                 tracing::error!("the fog of war cannot be shown: {problem}");
             }
-            screen.minimap.show(gpu.queue(), &screen.fogs[seat]);
+            screen.minimap.show(gpu.queue, &screen.fogs[seat]);
         }
         // The player's figure starts selected, ready for orders (in a saved game, the
         // figure selected when it was saved).
@@ -1875,6 +1926,7 @@ impl WorldScreen {
 
     /// Frees the GPU resources this screen created; call when leaving it for good.
     pub fn release(self, scene: &mut SceneRenderer) {
+        self.battle.release(scene);
         self.scenery.release(scene);
         for model in &self.models {
             model.release(scene);
@@ -1888,17 +1940,10 @@ impl WorldScreen {
         self.camera.set_viewport(Vec2::from(self.viewport));
         // Keep the same view of the world when the UI scale changes with the window.
         if previous_scale > 0.0 && self.scale > 0.0 {
-            let ratio = self.scale / previous_scale;
-            let center = Vec2::from(self.viewport) / 2.0;
-            self.camera.zoom_at(center, self.camera.zoom() * ratio);
+            rescale_zoom(&mut self.camera, previous_scale, self.scale);
         }
         self.zoom_target = self.camera.zoom();
         self.layout_dialog();
-        if self.battle.is_fighting() {
-            self.battle
-                .frame_camera(&mut self.camera, self.scenery.relief());
-            self.zoom_target = self.camera.zoom();
-        }
         self.refresh_hover();
     }
 
@@ -1919,13 +1964,45 @@ impl WorldScreen {
             self.drag = Some(position);
         }
         self.look_where_minimap_shows();
+        self.drag_on_squad_view([x, y]);
         if let Some(last) = self.turn_drag {
-            // The ground before the eye follows the pointer sideways: dragging right
-            // circles the eye to the left.
-            self.yaw_target -= (x - last) / self.scale.max(1e-3) * TURN_PER_PIXEL;
-            self.turn_drag = Some(x);
+            // The ground before the eye follows the pointer: dragging right circles the
+            // eye to the left, dragging down raises it.
+            let turn = (position - last) / self.scale.max(1e-3) * TURN_PER_PIXEL;
+            self.yaw_target -= turn.x;
+            self.pitch_target = IsoCamera::clamp_pitch(self.pitch_target + turn.y);
+            self.turn_drag = Some(position);
         }
         self.refresh_hover();
+    }
+
+    /// Whether the squad screen takes the pointer: open, with nothing over it.
+    fn squad_view_in_front(&self) -> bool {
+        self.squad_view.is_open()
+            && !self.leaving
+            && !self.exit_dialog_open
+            && !self.end_dialog_open
+            && self.curtain.is_none()
+            && self.talk.is_none()
+            && self.spy_at.is_none()
+            && self.skill_view.figure().is_none()
+            && !self.hire_view.is_open()
+            && !self.buildings_view.is_open()
+    }
+
+    /// The pointer moved to `at` over the squad screen: what it holds goes with it.
+    fn drag_on_squad_view(&mut self, at: [f32; 2]) {
+        if !self.squad_view_in_front() {
+            return;
+        }
+        let hold = self.squad_view_hold();
+        let figure = self.squad_view.figure();
+        let figure = figure.and_then(|index| self.figures.get(index));
+        let garrison = garrison_of(hold, &self.capital, &self.cities);
+        if self.squad_view.pointer_moved(at, figure, garrison) {
+            // What was pressed is dragged now, not clicked.
+            self.router.reset();
+        }
     }
 
     /// While the minimap is held, the view goes where the pointer is on it.
@@ -1959,6 +2036,8 @@ impl WorldScreen {
         self.keys = HeldKeys::default();
         self.drag = None;
         self.turn_drag = None;
+        self.battle.put_back();
+        self.squad_view.put_back();
         self.router.reset();
         self.refresh_hover();
     }
@@ -1982,6 +2061,22 @@ impl WorldScreen {
             self.look_where_minimap_shows();
             return;
         }
+        if self.battle.drag(self.router.hovered()) {
+            self.refresh_hover();
+            return;
+        }
+        if self.is_typing() && !self.squad_view.is_name(self.router.hovered()) {
+            self.finish_typing();
+        }
+        if self.squad_view_in_front()
+            && let Some(at) = self.pointer.get()
+        {
+            let hold = self.squad_view_hold();
+            let figure = self.squad_view.figure();
+            let figure = figure.and_then(|index| self.figures.get(index));
+            let garrison = garrison_of(hold, &self.capital, &self.cities);
+            self.squad_view.press(at, figure, garrison);
+        }
         let on_button = self.on_map() && (self.router.hovered().is_some() || self.over_hud);
         let squad_open = self.squad_view.is_open();
         let skill_open = self.skill_view.figure().is_some();
@@ -1994,11 +2089,7 @@ impl WorldScreen {
             || squad_open
             || skill_open
             || self.spells_view.is_open()
-            || self.merchant_view.is_open()
-            || self.tower_view.is_open()
-            || self.camp_view.is_open()
-            || self.training_view.is_open()
-            || self.market_view.is_open()
+            || self.at_a_place()
             || on_button
         {
             self.router.press();
@@ -2013,6 +2104,13 @@ impl WorldScreen {
         let map_click = std::mem::take(&mut self.map_click);
         let released = self.router.release();
         if self.leaving {
+            return;
+        }
+        if self.battle.is_dragging() {
+            let over = (self.pointer.last())
+                .and_then(|[x, y]| self.battle.hit_test(x, y, &self.kit).interactive());
+            self.battle.drop_on(over, &mut self.figures);
+            self.refresh_hover();
             return;
         }
         if self.exit_dialog_open {
@@ -2060,6 +2158,10 @@ impl WorldScreen {
                 Some(SpellsEvent::Cast(spell)) => self.aim_spell(spell),
                 None => {}
             }
+        } else if self.at_a_place() && self.hero_clicked_twice() {
+            // The first of the two clicks opened the window of the place the hero is at.
+            self.close_place();
+            self.open_squad();
         } else if self.camp_view.is_open() {
             match self.camp_view.click(released) {
                 Some(CampEvent::Back) => self.close_camp(),
@@ -2091,16 +2193,6 @@ impl WorldScreen {
                 Some(MerchantEvent::Sell(index)) => self.trade(false, index),
                 None => {}
             }
-        } else if self.gear_view.is_open() {
-            match self.gear_view.click(released) {
-                Some(GearEvent::Back) => self.close_gear(),
-                Some(GearEvent::Wear(index)) => self.regear(|figure| figure.wear(index)),
-                Some(GearEvent::TakeOff(place)) => self.regear(|figure| figure.take_off(place)),
-                Some(GearEvent::Drink { index, member }) => {
-                    self.regear(|figure| figure.drink(index, member).map(|_| ()));
-                }
-                None => {}
-            }
         } else if self.hire_view.is_open() {
             match self.hire_view.click(released) {
                 Some(HireEvent::Back) => self.close_hire(),
@@ -2119,10 +2211,8 @@ impl WorldScreen {
             if figure.is_some_and(|index| index >= self.figures.len()) {
                 self.close_squad();
             } else {
-                let squad = figure
-                    .and_then(|index| self.figures.get_mut(index))
-                    .map(|figure| &mut figure.squad);
-                let garrison = match hold {
+                let mut figure = figure.and_then(|index| self.figures.get_mut(index));
+                let mut garrison = match hold {
                     Some(Hold::Capital) => {
                         self.capital.as_mut().map(|capital| &mut capital.garrison)
                     }
@@ -2131,7 +2221,16 @@ impl WorldScreen {
                     }
                     None => None,
                 };
-                match self.squad_view.click(released, squad, garrison) {
+                let at = self.pointer.last().unwrap_or_default();
+                let dropped =
+                    (self.squad_view).release(at, figure.as_deref_mut(), garrison.as_deref_mut());
+                let event = if dropped {
+                    None
+                } else {
+                    let now = Instant::now();
+                    (self.squad_view).click(released, now, figure, garrison.as_deref())
+                };
+                match event {
                     Some(SquadEvent::Close) => self.close_squad(),
                     Some(SquadEvent::Upgrade) => self.upgrade_city(hold),
                     Some(SquadEvent::Buildings) => self.open_buildings(),
@@ -2139,7 +2238,7 @@ impl WorldScreen {
                         self.open_hire(HireFor::Place(grid, cell));
                     }
                     Some(SquadEvent::HireHero) => self.open_hire(HireFor::Hero),
-                    Some(SquadEvent::Gear) => self.open_gear(),
+                    Some(SquadEvent::Turned) => self.turn_squad_view(),
                     None => {}
                 }
             }
@@ -2164,6 +2263,8 @@ impl WorldScreen {
         } else if map_click && self.on_map() && self.router.hovered().is_none() {
             if self.casting.is_some() {
                 self.cast_at_pointer();
+            } else if self.hero_clicked_twice() {
+                self.open_squad();
             } else {
                 self.click_map();
             }
@@ -2183,18 +2284,37 @@ impl WorldScreen {
             && !self.leaving
             && !self.squad_view.is_open()
             && !self.spells_view.is_open()
-            && !self.merchant_view.is_open()
-            && !self.tower_view.is_open()
-            && !self.camp_view.is_open()
-            && !self.training_view.is_open()
-            && !self.market_view.is_open()
+            && !self.at_a_place()
             && self.skill_view.figure().is_none()
     }
 
-    /// Right button down: start dragging the map.
+    /// Right button down: start dragging the map; in a battle, learn of the fighter there.
     pub fn drag_pressed(&mut self) {
         if self.pointer.pressed() {
             self.refresh_hover();
+        }
+        if self.mode == Mode::Battle && !self.exit_dialog_open && !self.leaving {
+            let at = self.pointer.get().map(Vec2::from);
+            if at.is_some_and(|at| self.battle.look_at(at)) {
+                self.router.reset();
+                self.refresh_hover();
+            }
+            return;
+        }
+        if self.squad_view_in_front() {
+            self.finish_typing();
+            let hold = self.squad_view_hold();
+            let figure = self.squad_view.figure();
+            let figure = figure.and_then(|index| self.figures.get(index));
+            let garrison = garrison_of(hold, &self.capital, &self.cities);
+            if let Some(at) = self.pointer.get()
+                && self.squad_view.look_at(at, figure, garrison)
+            {
+                self.squad_view.put_back();
+                self.router.reset();
+                self.refresh_hover();
+            }
+            return;
         }
         if !self.on_map() {
             return;
@@ -2214,7 +2334,7 @@ impl WorldScreen {
         if !self.on_map() {
             return;
         }
-        self.turn_drag = self.pointer.get().map(|[x, _]| x);
+        self.turn_drag = self.pointer.get().map(Vec2::from);
     }
 
     pub fn turn_drag_released(&mut self) {
@@ -2244,6 +2364,8 @@ impl WorldScreen {
         match key {
             TurnKey::Left => self.keys.turn_left = held,
             TurnKey::Right => self.keys.turn_right = held,
+            TurnKey::Higher => self.keys.higher = held,
+            TurnKey::Lower => self.keys.lower = held,
         }
     }
 
@@ -2253,16 +2375,11 @@ impl WorldScreen {
         if self.leaving {
             return;
         }
-        if self.casting.take().is_some() {
+        if self.casting.take().is_some()
+            || self.battle.put_back()
+            || (!self.exit_dialog_open && self.battle.close_window())
+        {
             self.refresh_hover();
-            return;
-        }
-        if self.mode == Mode::Battle && self.battle.close_supplies() {
-            self.refresh_hover();
-            return;
-        }
-        if self.gear_view.is_open() {
-            self.close_gear();
             return;
         }
         if self.spells_view.is_open() {
@@ -2298,7 +2415,11 @@ impl WorldScreen {
             return;
         }
         if self.squad_view.is_open() {
-            self.close_squad();
+            if self.squad_view.step_back() {
+                self.turn_squad_view();
+            } else {
+                self.close_squad();
+            }
             return;
         }
         if self.spy_at.is_some() && !self.exit_dialog_open {
@@ -2451,7 +2572,10 @@ impl WorldScreen {
             figure.update(if figure.is_walking() { dt * hurry } else { dt });
         }
         self.trail.update(dt);
-        self.reveal();
+        // (In a battle the leaders stand on its field, not on the map.)
+        if !self.battle.is_fighting() {
+            self.reveal();
+        }
         // A spell is aimed at the map only: a battle, a dialog or a view sets it aside.
         if self.casting.is_some() && !self.on_map() {
             self.casting = None;
@@ -2473,7 +2597,7 @@ impl WorldScreen {
             self.save_game(true);
         }
         if dt.is_finite() && dt > 0.0 {
-            self.ring_angle = (self.ring_angle + RING_SPEED * dt) % TAU;
+            self.circle_angle = rune_circle::turned(self.circle_angle, dt);
         }
         if self.leaving {
             return (self.fade.is_settled() && self.fade.value() >= 1.0)
@@ -2526,6 +2650,8 @@ impl WorldScreen {
                     self.camera.look_at(next);
                 }
                 self.yaw_target += self.keys.turn() * TURN_SPEED * dt;
+                self.pitch_target =
+                    IsoCamera::clamp_pitch(self.pitch_target + self.keys.tilt() * TILT_SPEED * dt);
             }
             self.turn_towards_target(dt);
         }
@@ -2609,10 +2735,6 @@ impl WorldScreen {
             self.hire_view.refresh(standings);
         }
         self.hire_view.animate(hovered, pressed, dt);
-        if let Some(figure) = self.gear_figure() {
-            self.gear_view.refresh(&self.figures[figure]);
-        }
-        self.gear_view.animate(hovered, pressed, dt);
         if self.save_note.is_some() && dt.is_finite() {
             self.save_note_left -= dt.max(0.0);
             if self.save_note_left <= 0.0 {
@@ -2646,7 +2768,76 @@ impl WorldScreen {
         };
         self.battle
             .update(dt, &mut self.figures, battle_hovered, battle_pressed);
+        self.open_over_map(dt);
         None
+    }
+
+    /// What is open over the map now.
+    fn over_map(&self) -> Option<Over> {
+        let open = [
+            (self.skill_view.figure().is_some(), Over::Skills),
+            (self.hire_view.is_open(), Over::Hire),
+            (self.spells_view.is_open(), Over::Spells),
+            (self.merchant_view.is_open(), Over::Merchant),
+            (self.tower_view.is_open(), Over::Tower),
+            (self.camp_view.is_open(), Over::Camp),
+            (self.training_view.is_open(), Over::Training),
+            (self.market_view.is_open(), Over::Market),
+            (self.buildings_view.is_open(), Over::Buildings),
+            (
+                self.squad_view.is_open() && self.squad_view.in_hero_window(),
+                Over::Hero,
+            ),
+            (self.squad_view.is_open(), Over::Squad),
+        ];
+        (open.into_iter())
+            .filter(|_| !matches!(self.mode, Mode::Battle | Mode::ToMap))
+            .find_map(|(open, over)| open.then_some(over))
+    }
+
+    /// Each window that comes over the map opens, and the map goes dark under it; as it
+    /// closes, what the map itself shows comes back so.
+    fn open_over_map(&mut self, dt: f32) {
+        let over = self.over_map();
+        if over != self.over {
+            self.over = over;
+            let seconds = match over {
+                Some(_) => WINDOW_FADE,
+                None => WINDOW_GONE,
+            };
+            self.opening.begin_in(seconds);
+            self.replaced = true;
+            let dark = over.map_or(0.0, Over::backdrop);
+            (self.backdrop).animate_to(dark, seconds, Easing::Linear);
+        }
+        self.opening.update(dt);
+        self.backdrop.update(dt);
+    }
+
+    /// Whether what is typed goes into a line of text: the hero's name.
+    pub fn is_typing(&self) -> bool {
+        self.squad_view.is_naming() && self.squad_view_in_front()
+    }
+
+    /// The text `typed` goes into the line.
+    pub fn type_text(&mut self, typed: &str) {
+        if let Some(line) = self.squad_view.typed() {
+            line.type_in(typed);
+        }
+    }
+
+    /// A key that changes the line.
+    pub fn type_key(&mut self, key: TextKey) {
+        if let Some(line) = self.squad_view.typed() {
+            line.press(key);
+        }
+    }
+
+    /// Enter, or a click elsewhere: the line is as it should be.
+    pub fn finish_typing(&mut self) {
+        let figure = self.squad_view.figure();
+        let figure = figure.and_then(|index| self.figures.get_mut(index));
+        self.squad_view.finish_naming(figure);
     }
 
     /// Moves between the map and a battle: the player's figure reaching the enemy it
@@ -2720,7 +2911,6 @@ impl WorldScreen {
                             garrison: &city.garrison,
                             tile: city.tile,
                             guard: city.guard(),
-                            name: GARRISON,
                         }
                     }
                     // Ruins lend their guard no armor, as a city does.
@@ -2730,7 +2920,6 @@ impl WorldScreen {
                             garrison: &ruin.guard,
                             tile: ruin.tile,
                             guard: 0,
-                            name: Ruin::GUARD,
                         }
                     }
                     Target::Capital => match &self.capital {
@@ -2738,7 +2927,6 @@ impl WorldScreen {
                             garrison: &capital.garrison,
                             tile: capital.tile,
                             guard: CAPITAL_GUARD,
-                            name: GARRISON,
                         },
                         None => {
                             // Taken in the meantime: no battle.
@@ -2756,12 +2944,9 @@ impl WorldScreen {
                     carry,
                     &self.models,
                     &self.portraits,
-                    &mut self.camera,
-                    self.scenery.relief(),
+                    &self.faces,
                     &kit,
                 );
-                self.zoom_target = self.camera.zoom();
-                self.yaw_target = self.camera.yaw();
                 self.mode = Mode::Battle;
                 self.router.reset();
                 self.fade.animate_to(0.0, BATTLE_FADE, Easing::EaseOutCubic);
@@ -2777,7 +2962,7 @@ impl WorldScreen {
                 };
                 let end = self
                     .battle
-                    .finish(&mut self.figures, &mut self.camera, garrison)
+                    .finish(&mut self.figures, garrison)
                     .unwrap_or_default();
                 // The gold and the city go to the side that fought on the left.
                 let side = self.battle_side;
@@ -2801,11 +2986,12 @@ impl WorldScreen {
                 {
                     self.loot_ruin(ruin, hero);
                 }
+                if let Some((beaten, foe)) = end.beaten {
+                    self.step_back(beaten, foe);
+                }
                 if let Some(fallen) = end.fallen {
                     self.remove_figure(fallen);
                 }
-                self.zoom_target = self.camera.zoom();
-                self.yaw_target = self.camera.yaw();
                 self.mode = Mode::Map;
                 self.router.reset();
                 self.shown_tile = None;
@@ -2825,6 +3011,45 @@ impl WorldScreen {
         self.turn_drag = None;
         self.fade
             .animate_to(1.0, BATTLE_FADE, Easing::EaseInOutCubic);
+    }
+
+    /// Figure `index` lost a battle to whoever stands on `foe` and got away: it steps back
+    /// from there onto a free tile (see [`path::step_back`]), unless it stands in a city or
+    /// has nowhere to go.
+    fn step_back(&mut self, index: usize, foe: (usize, usize)) {
+        let Some(at) = self.figures.get(index).map(Figure::tile) else {
+            return;
+        };
+        let walls = self.cities.iter().any(|city| city.tile == at)
+            || (self.capital.as_ref()).is_some_and(|capital| capital.tile == at);
+        if walls {
+            return;
+        }
+        let taken = |tile: (usize, usize)| {
+            self.prop_tiles.contains(&tile)
+                || self.is_place(tile)
+                || (self.figures.iter()).any(|other| !other.is_gone() && other.tile() == tile)
+        };
+        let Some(tile) = path::step_back(&self.map, at, foe, taken) else {
+            return;
+        };
+        tracing::info!(index, ?at, ?tile, "a beaten hero steps back");
+        // (Whatever walk brought it here is over.)
+        self.walk = self.walk.take().filter(|walk| walk.hero != index);
+        self.figures[index].walk([figure::tile_center(tile)]);
+        self.set_goal(index, None);
+        self.plan = None;
+        self.ways = None;
+    }
+
+    /// Whether something the map placed stands on `tile` that a figure enters or takes.
+    fn is_place(&self, tile: (usize, usize)) -> bool {
+        self.sites.iter().any(|place| place.tile == tile)
+            || self.cities.iter().any(|place| place.tile == tile)
+            || self.treasures.iter().any(|place| place.tile == tile)
+            || self.is_visited(tile)
+            || self.ruins.iter().any(|place| place.tile == tile)
+            || (self.capital.as_ref()).is_some_and(|place| place.tile == tile)
     }
 
     /// Figure `index` fell for good: it leaves the map, and what points at figures
@@ -2887,8 +3112,8 @@ impl WorldScreen {
     /// A left click on the map: a figure clicked on (its body, or the tile it stands on)
     /// is selected, unless the player's figure is selected and it is an enemy, which it
     /// then plans to attack; the ground clicked plans the player's selected figure's way
-    /// there (see [`Self::order`]), and with none selected clears the selection. While
-    /// that figure walks, a click anywhere stops it.
+    /// there (see [`Self::order`]), and with none selected clears the selection, or opens
+    /// the capital it is on. While that figure walks, a click anywhere stops it.
     fn click_map(&mut self) {
         let clicked = self.clicked_figure();
         let commander = self.commander();
@@ -2940,8 +3165,53 @@ impl WorldScreen {
             (None, None) => {
                 self.selected = None;
                 self.plan = None;
+                // With nobody to send there, the capital opens (once nobody walks).
+                let capital = self
+                    .hovered_tile()
+                    .is_some_and(|tile| self.is_own_capital(tile));
+                if capital && self.capital_button.enabled {
+                    self.open_capital();
+                }
             }
         }
+    }
+
+    /// A click where the pointer is, on the map or over the window of the place a hero is
+    /// at: whether it is the second of a double one on a hero of the player's (selected by
+    /// the first), which opens its squad. Only clicks on the map begin a double one.
+    fn hero_clicked_twice(&mut self) -> bool {
+        let hero = self
+            .clicked_figure()
+            .filter(|&index| self.is_mine(&self.figures[index]));
+        let Some(hero) = hero else {
+            self.hero_clicks.forget();
+            return false;
+        };
+        let twice = self.hero_clicks.click(hero, Instant::now());
+        if !twice && self.at_a_place() {
+            self.hero_clicks.forget();
+        }
+        // (A click while it walks stops it.)
+        twice && self.selected == Some(hero) && !self.figures[hero].is_walking()
+    }
+
+    /// Whether the window of a place on the map is open: a merchant's, a wizard's tower's,
+    /// a mercenary or training camp's or a market's.
+    fn at_a_place(&self) -> bool {
+        self.merchant_view.is_open()
+            || self.tower_view.is_open()
+            || self.camp_view.is_open()
+            || self.training_view.is_open()
+            || self.market_view.is_open()
+    }
+
+    /// Closes it.
+    fn close_place(&mut self) {
+        self.close_trade();
+        self.close_tower();
+        self.close_camp();
+        self.close_training();
+        self.close_market();
     }
 
     /// The figure a click selects or attacks: the one whose body is under the pointer, or
@@ -3073,6 +3343,12 @@ impl WorldScreen {
             MapKey::Spells if self.spells_button.enabled => self.open_spells(),
             MapKey::Squad if self.squad_figure().is_some() => self.open_squad(),
             MapKey::Capital | MapKey::Spells | MapKey::Squad => {}
+            MapKey::UsualView => {
+                // The short way round: the target is kept within a few turns of zero.
+                let turns = ((self.yaw_target - START_YAW) / TAU).round();
+                self.yaw_target = START_YAW + turns * TAU;
+                self.pitch_target = PITCH;
+            }
         }
         self.refresh_hover();
         true
@@ -3108,33 +3384,49 @@ impl WorldScreen {
 
     /// What a click where the pointer is would do.
     fn act_under_pointer(&self) -> Act {
-        if self.drag.is_some() || self.turn_drag.is_some() || self.minimap_drag {
+        let turned = self.drag.is_some() || self.turn_drag.is_some();
+        if turned || self.minimap_drag {
             return Act::Drag;
         }
-        if self.over_minimap {
-            return Act::Click;
+        let covered = self.exit_dialog_open || self.end_dialog_open || self.leaving;
+        if self.rival_turn.is_some() && self.mode == Mode::Map && !covered {
+            return Act::Wait;
         }
         let Some(tile) = self.hovered_tile() else {
             return Act::Nothing;
         };
-        if self.casting.is_some() {
-            return Act::Aim;
+        if let Some(spell) = self.casting {
+            return match self.aimed(spell) {
+                Some((_, _, Ok(()))) => Act::Cast,
+                _ => Act::NoCast,
+            };
         }
         let commander = self.commander();
         if commander.is_some_and(|hero| self.figures[hero].is_walking()) {
             return Act::Nothing;
         }
         let clicked = self.clicked_figure();
-        let tile = match (clicked, commander) {
-            (Some(index), Some(_)) if !self.is_mine(&self.figures[index]) => {
-                self.figures[index].tile()
-            }
-            (Some(_), _) => return Act::Click,
-            (None, _) => tile,
-        };
+        if let Some(index) = clicked.filter(|&index| self.is_mine(&self.figures[index])) {
+            return if self.selected != Some(index) {
+                Act::Select
+            } else if self.hold_of(index).is_some() {
+                Act::View
+            } else if self.is_visited(self.figures[index].tile())
+                && !figure::is_spy(self.figures[index].kind())
+            {
+                Act::Visit
+            } else {
+                Act::Nothing
+            };
+        }
         let Some(hero) = commander else {
-            return Act::Nothing;
+            return if clicked.is_none() && self.is_own_capital(tile) {
+                Act::View
+            } else {
+                Act::Nothing
+            };
         };
+        let tile = clicked.map_or(tile, |index| self.figures[index].tile());
         if self.figures[hero].tile() == tile {
             return Act::Nothing;
         }
@@ -3142,21 +3434,52 @@ impl WorldScreen {
             .ways
             .as_ref()
             .is_some_and(|ways| ways.hero == hero && ways.map.cost_to(tile).is_some());
-        match (leads, self.target_at(hero, tile)) {
-            (false, _) => Act::Barred,
-            (true, Some(_)) => Act::Attack,
-            (true, None) => Act::Click,
+        if !leads {
+            return Act::Barred;
+        }
+        let spy = figure::is_spy(self.figures[hero].kind());
+        if self.target_at(hero, tile).is_some() {
+            return if spy { Act::Deed } else { Act::Attack };
+        }
+        let side = side_of(&self.figures[hero]);
+        let home = self.is_own_capital(tile)
+            || (self.cities.iter()).any(|city| city.tile == tile && city.holder == side);
+        if home {
+            Act::Enter
+        } else if spy {
+            // (It takes nothing and trades nowhere.)
+            Act::Go
+        } else if self.is_visited(tile) {
+            Act::Visit
+        } else if (self.treasures.iter()).any(|treasure| !treasure.taken && treasure.tile == tile) {
+            Act::Take
+        } else {
+            Act::Go
         }
     }
 
-    /// The pointer's look for what a click would do.
-    pub fn cursor(&self) -> MapCursor {
-        match self.act {
-            Act::Nothing | Act::Barred => MapCursor::Arrow,
-            Act::Click => MapCursor::Hand,
-            Act::Attack | Act::Aim => MapCursor::Aim,
-            Act::Drag => MapCursor::Grab,
+    /// Whether the capital stands on `tile` and is the side's at the computer.
+    fn is_own_capital(&self, tile: (usize, usize)) -> bool {
+        self.seat == PLAYER_SIDE
+            && (self.capital.as_ref()).is_some_and(|capital| capital.tile == tile)
+    }
+
+    /// Whether a place stands on `tile` whose window opens for a hero there: a
+    /// merchant's, a wizard's tower, a mercenary or training camp or a market.
+    fn is_visited(&self, tile: (usize, usize)) -> bool {
+        self.merchants.iter().any(|place| place.tile == tile)
+            || self.towers.iter().any(|place| place.tile == tile)
+            || self.camps.iter().any(|place| place.tile == tile)
+            || (self.training_camps.iter()).any(|place| place.tile == tile)
+            || self.markets.iter().any(|place| place.tile == tile)
+    }
+
+    /// The mouse pointer's look for what a click would do.
+    pub fn pointer(&self) -> Pointer {
+        if self.mode == Mode::Battle && !self.exit_dialog_open && !self.leaving {
+            return self.battle.pointer(self.pointer.get().map(Vec2::from));
         }
+        self.act.pointer()
     }
 
     /// The figure whose body is under the pointer, the one nearest the viewer where
@@ -3319,9 +3642,16 @@ impl WorldScreen {
         let map = self.paths_of(hero);
         let moves = self.figures[hero].moves;
         let (width, height) = (self.map.width(), self.map.height());
-        let reach = (0..width * height)
+        let mut reach: Vec<bool> = (0..width * height)
             .map(|index| map.within((index % width, index / width), moves))
             .collect();
+        // Its own tile is no hole in the light over the rest.
+        if reach.contains(&true) {
+            let (x, y) = self.figures[hero].tile();
+            if let Some(own) = reach.get_mut(y * width + x) {
+                *own = true;
+            }
+        }
         let goal = self
             .goals
             .iter()
@@ -3425,11 +3755,7 @@ impl WorldScreen {
             .as_ref()
             .is_some_and(|capital| capital.tile == tile)
             || self.cities.iter().any(|city| city.tile == tile)
-            || self.merchants.iter().any(|merchant| merchant.tile == tile)
-            || self.towers.iter().any(|tower| tower.tile == tile)
-            || self.camps.iter().any(|camp| camp.tile == tile)
-            || self.training_camps.iter().any(|camp| camp.tile == tile)
-            || self.markets.iter().any(|market| market.tile == tile);
+            || self.is_visited(tile);
         self.keep_visit = (reached && attack.is_none() && to_keep && !spy).then_some(hero);
         self.set_goal(hero, (!reached).then_some(tile));
         self.plan = (!reached).then(|| Plan {
@@ -4160,14 +4486,22 @@ impl WorldScreen {
         let attacker = self.figures[hero].kind().name;
         if players || self.fogs[self.seat].is_seen(tile) {
             let language = self.language;
-            let winner = match (clash.attacker_stands, clash.defender_stands) {
-                (true, false) => Some(language.tr(attacker)),
-                (false, true) => Some(language.tr(defender)),
-                _ => None,
-            };
+            let winner = clash.winner.map(|winner| match winner {
+                Winner::Attacker => language.tr(attacker),
+                Winner::Defender => language.tr(defender),
+            });
             let note = language.battle_told(language.tr(attacker), language.tr(defender), winner);
             self.find_note = Some((note, false));
             self.find_note_left = FIND_NOTE_TIME;
+        }
+        // Whoever lost and lives steps back from the other.
+        match (clash.winner, prize) {
+            (Some(Winner::Attacker), Prize::Figure(index)) if clash.defender_stands => {
+                let foe = self.figures[hero].tile();
+                self.step_back(index, foe);
+            }
+            (Some(Winner::Defender), _) if clash.attacker_stands => self.step_back(hero, tile),
+            _ => {}
         }
         // The fallen leave the map (the hero last: indices shift).
         if let Prize::Figure(index) = prize
@@ -4495,14 +4829,15 @@ impl WorldScreen {
         }
     }
 
-    /// `target` named for the spy's window: the hero's kind, the city's sign, or the
+    /// `target` named for the spy's window: what the hero is called, the city's sign, or the
     /// capital.
     fn mark_name(&self, target: Target) -> String {
         let language = self.language;
         match target {
-            Target::Figure(index) => self.figures.get(index).map_or_else(String::new, |figure| {
-                language.tr(figure.kind().name).to_owned()
-            }),
+            Target::Figure(index) => self
+                .figures
+                .get(index)
+                .map_or_else(String::new, |figure| figure.called(language).to_owned()),
             Target::City(index) => self
                 .cities
                 .get(index)
@@ -4647,64 +4982,16 @@ impl WorldScreen {
         self.scouted = None;
         self.buildings_view.close();
         self.hire_view.close();
-        self.gear_view.close();
         self.router.reset();
         self.refresh_hover();
     }
 
-    /// The figure whose equipment is open, if it is open and the figure still stands.
-    fn gear_figure(&self) -> Option<usize> {
-        self.squad_view
-            .figure()
-            .filter(|&index| self.gear_view.is_open() && index < self.figures.len())
-    }
-
-    /// "Equipment" on the squad screen: the hero's equipment over it.
-    fn open_gear(&mut self) {
-        let Some(index) = self.squad_view.figure() else {
-            return;
-        };
-        let Some(figure) = self
-            .figures
-            .get(index)
-            .filter(|figure| self.is_mine(figure))
-        else {
-            return;
-        };
-        self.gear_view.open();
-        self.gear_view.refresh(figure);
+    /// The hero's window opened over the garrison's screen, or closed.
+    fn turn_squad_view(&mut self) {
         let kit = Rc::clone(&self.kit);
-        self.gear_view.layout(self.scale, self.viewport, &kit);
+        self.squad_view.layout(self.scale, self.viewport, &kit);
         self.router.reset();
         self.refresh_hover();
-    }
-
-    /// "Back": the squad screen again.
-    fn close_gear(&mut self) {
-        self.gear_view.close();
-        self.router.reset();
-        self.refresh_hover();
-    }
-
-    /// Changes the gear of the hero whose equipment is open with `change`; a refusal
-    /// shows its reason.
-    fn regear(&mut self, change: impl FnOnce(&mut Figure) -> Result<(), &'static str>) {
-        let Some(index) = self.gear_figure() else {
-            self.close_gear();
-            return;
-        };
-        let figure = &mut self.figures[index];
-        match change(figure) {
-            Ok(()) => {
-                tracing::info!(
-                    worn = ?figure.gear.worn().map(|item| item.map(|item| item.key)),
-                    carried = figure.gear.bag().len(),
-                    "gear changed"
-                );
-                self.gear_view.refresh(figure);
-            }
-            Err(reason) => self.gear_view.refuse(reason),
-        }
     }
 
     /// An empty place or the empty hero's card on the capital's screen: the hiring
@@ -4718,7 +5005,6 @@ impl WorldScreen {
         self.hire_view.refresh(standings);
         let kit = Rc::clone(&self.kit);
         self.hire_view.layout(self.scale, self.viewport, &kit);
-        self.gear_view.layout(self.scale, self.viewport, &kit);
         self.router.reset();
         self.refresh_hover();
     }
@@ -4737,7 +5023,7 @@ impl WorldScreen {
             None => Vec::new(),
             Some(HireFor::Hero) => {
                 let occupied = self.capital_occupied();
-                HEROES
+                hire::heroes()
                     .iter()
                     .map(|offer| hire::hero_standing(offer, gold, occupied))
                     .collect()
@@ -4749,7 +5035,7 @@ impl WorldScreen {
                     .and_then(|index| self.figures.get(index))
                     .map(|figure| &figure.squad);
                 let garrison = self.capital.as_ref().map(|capital| &capital.garrison);
-                FIGHTERS
+                hire::fighters()
                     .iter()
                     .map(|offer| {
                         let room = match (grid, squad, garrison) {
@@ -4936,24 +5222,14 @@ impl WorldScreen {
         self.find_note = None;
     }
 
-    /// A click on the map with a spell aimed: casts it at the tile under the pointer (a
-    /// figure's body counts for its tile), paid in mana, and says what it did; or says
-    /// why it would do nothing there, and the spell stays aimed.
-    fn cast_at_pointer(&mut self) {
-        let Some(spell) = self.casting else {
-            return;
-        };
-        if self.spellbook.casting(spell, &self.treasuries[self.seat]) != Casting::Ready {
-            self.casting = None;
-            return;
-        }
+    /// Where `spell` is aimed: the tile under the pointer (a figure's body counts for its
+    /// tile), the figure there that a spell could reach, and whether this one may be cast
+    /// at it. `None` off the map.
+    fn aimed(&self, spell: &Spell) -> Option<Aimed> {
         let under = self.figure_under_pointer();
-        let Some(tile) = under
+        let tile = under
             .map(|index| self.figures[index].tile())
-            .or_else(|| self.hovered_tile())
-        else {
-            return;
-        };
+            .or_else(|| self.hovered_tile())?;
         // The figure standing there, if the player can see it.
         let standing = under.or_else(|| {
             (0..self.figures.len()).find(|&index| {
@@ -4967,11 +5243,28 @@ impl WorldScreen {
             let figure = &self.figures[index];
             self.is_mine(figure) || self.diplomacy.hostile(Some(self.seat), side_of(figure))
         });
-        let aimed = spells::aim_at(
+        let may = spells::aim_at(
             spell.effect,
             self.fogs[self.seat].is_seen(tile),
             standing.map(|index| self.is_mine(&self.figures[index])),
         );
+        Some((tile, standing, may))
+    }
+
+    /// A click on the map with a spell aimed: casts it at the tile under the pointer (a
+    /// figure's body counts for its tile), paid in mana, and says what it did; or says
+    /// why it would do nothing there, and the spell stays aimed.
+    fn cast_at_pointer(&mut self) {
+        let Some(spell) = self.casting else {
+            return;
+        };
+        if self.spellbook.casting(spell, &self.treasuries[self.seat]) != Casting::Ready {
+            self.casting = None;
+            return;
+        }
+        let Some((tile, standing, aimed)) = self.aimed(spell) else {
+            return;
+        };
         let befell = match (aimed, spell.effect, standing) {
             (Err(miss), ..) => Err(miss),
             (Ok(()), SpellEffect::Reveal(radius), _) => {
@@ -5265,7 +5558,7 @@ impl WorldScreen {
             Branches::of(self.capital.as_ref().map(|capital| &capital.buildings)),
             gold,
         );
-        self.training_view.refresh(pupils, gold);
+        (self.training_view).refresh(figure.called(self.language), pupils, gold);
     }
 
     /// The hero at the training camp pays for `trainee`'s lesson: its bar fills and it
@@ -5548,7 +5841,7 @@ impl WorldScreen {
                 };
                 figure.learn(skill);
                 tracing::info!(
-                    skill = skill.key(),
+                    skill = skill.key,
                     kind = figure.kind().name,
                     "an enemy hero learned a skill"
                 );
@@ -5577,7 +5870,7 @@ impl WorldScreen {
 
     /// The player chose `skill` in the skill window: the hero learns it, and the next
     /// choice opens if it has more levels to choose for.
-    fn learn_skill(&mut self, skill: Skill) {
+    fn learn_skill(&mut self, skill: &'static Skill) {
         let Some(index) = self.skill_view.figure() else {
             return;
         };
@@ -5585,7 +5878,7 @@ impl WorldScreen {
         if let Some(figure) = self.figures.get_mut(index) {
             figure.learn(skill);
             tracing::info!(
-                skill = skill.key(),
+                skill = skill.key,
                 level = figure.rank.level,
                 picks_left = figure.skill_picks,
                 "skill learned"
@@ -5629,9 +5922,10 @@ impl WorldScreen {
         let mut figures = Vec::new();
         let mut selected = None;
         for (index, figure) in self.figures.iter().enumerate() {
-            let Some(kind) = figure::kind_name(figure.kind()).filter(|_| !figure.is_gone()) else {
+            if figure.is_gone() {
                 continue;
-            };
+            }
+            let kind = figure.kind().key;
             if self.selected == Some(index) {
                 selected = Some(figures.len());
             }
@@ -5639,6 +5933,7 @@ impl WorldScreen {
             let units = saved_units(figure.squad.units());
             figures.push(SavedFigure {
                 kind: kind.to_owned(),
+                name: figure.own_name().map(str::to_owned),
                 tile: [x, y],
                 player: figure.player,
                 neutral: figure.neutral,
@@ -5651,7 +5946,7 @@ impl WorldScreen {
                 skills: figure
                     .skills
                     .iter()
-                    .map(|skill| skill.key().to_owned())
+                    .map(|skill| skill.key.to_owned())
                     .collect(),
                 skill_picks: figure.skill_picks,
                 ward: figure.ward,
@@ -5749,11 +6044,9 @@ impl WorldScreen {
                     mercenaries: camp
                         .left()
                         .iter()
-                        .filter_map(|mercenary| {
-                            Some(SavedMercenary {
-                                kind: figure::kind_name(mercenary.kind)?.to_owned(),
-                                level: mercenary.level,
-                            })
+                        .map(|mercenary| SavedMercenary {
+                            kind: mercenary.kind.key.to_owned(),
+                            level: mercenary.level,
                         })
                         .collect(),
                 })
@@ -5818,17 +6111,19 @@ impl WorldScreen {
     /// The camera as it will rest once a zoom or a turn under way is done.
     fn heading(&self) -> Option<IsoCamera> {
         let moving = (self.camera.zoom() - self.zoom_target).abs() > 1e-3
-            || (self.camera.yaw() - self.yaw_target).abs() > 1e-4;
+            || (self.camera.yaw() - self.yaw_target).abs() > 1e-4
+            || (self.camera.pitch() - self.pitch_target).abs() > 1e-4;
         (moving && self.mode == Mode::Map).then(|| {
             let mut camera = self.camera;
             camera.zoom_at(self.zoom_anchor, self.zoom_target);
             camera.set_yaw(self.yaw_target);
+            camera.set_pitch(self.pitch_target);
             camera
         })
     }
 
-    /// Smooth turn: the camera's yaw approaches its target, the closer the faster (the
-    /// same `dt` makes the same progress at any frame rate).
+    /// Smooth turn: the camera's yaw and pitch approach their targets, the closer the
+    /// slower (the same `dt` makes the same progress at any frame rate).
     fn turn_towards_target(&mut self, dt: f32) {
         // Both are kept within a few turns of zero, so many turns lose no precision.
         let whole = (self.yaw_target / TAU).trunc() * TAU;
@@ -5836,18 +6131,142 @@ impl WorldScreen {
             self.yaw_target -= whole;
             self.camera.set_yaw(self.camera.yaw() - whole);
         }
-        let yaw = self.camera.yaw();
-        if (yaw - self.yaw_target).abs() <= 1e-4 {
-            return;
-        }
         let t = 1.0 - (-TURN_SHARPNESS * dt.max(0.0)).exp();
-        let next = yaw + (self.yaw_target - yaw) * t;
-        self.camera
-            .set_yaw(if (next - self.yaw_target).abs() <= 1e-4 {
-                self.yaw_target
+        let towards = |from: f32, target: f32| {
+            let next = from + (target - from) * t;
+            if (next - target).abs() <= 1e-4 {
+                target
             } else {
                 next
-            });
+            }
+        };
+        let (yaw, pitch) = (self.camera.yaw(), self.camera.pitch());
+        self.camera.set_yaw(towards(yaw, self.yaw_target));
+        self.camera.set_pitch(towards(pitch, self.pitch_target));
+    }
+
+    /// The circle on what the pointer is over, as Gallean's: with a spell aimed, on its
+    /// tile; else on a figure's or a place's, and with a hero to send on any the player has
+    /// seen, unless no way leads there. Not under the selected figure, which has its own.
+    fn pointed_circle(&self) -> Option<((usize, usize), Tells)> {
+        if let Some(spell) = self.casting {
+            return self.aimed(spell).map(|(tile, ..)| (tile, Tells::Aimed));
+        }
+        if matches!(self.act, Act::Drag | Act::Wait) {
+            return None;
+        }
+        let hovered = self.hovered_tile()?;
+        let clicked = self.clicked_figure();
+        if clicked.is_some() && clicked == self.selected {
+            return None;
+        }
+        let tile = clicked.map_or(hovered, |index| self.figures[index].tile());
+        let object = clicked.is_some() || self.is_place(tile);
+        let led = self.commander().is_some() && self.act != Act::Barred;
+        let attacked = self.act == Act::Attack;
+        let tells = if attacked {
+            Tells::Attack
+        } else {
+            Tells::Pointed
+        };
+        ((object || led) && self.fogs[self.seat].is_seen(tile)).then_some((tile, tells))
+    }
+
+    /// Whether the hero's planned way ends in an attack.
+    fn plan_attacks(&self, plan: &Plan) -> bool {
+        self.target_at(plan.hero, plan.goal).is_some()
+    }
+
+    /// The way planned for the selected hero, if there is one, and its steps.
+    fn shown_plan(&self) -> Option<(&Plan, Vec<Step>)> {
+        let plan = (self.plan.as_ref()).filter(|plan| Some(plan.hero) == self.selected)?;
+        let hero = self.figures.get(plan.hero)?;
+        let costs = path::step_costs(&self.map, &plan.tiles);
+        let turns = turns::turns_of_steps(&costs, hero.moves, hero.move_points());
+        let steps = trail::steps(&plan.tiles, &costs, &turns, self.plan_attacks(plan));
+        Some((plan, steps))
+    }
+
+    /// The circle where the planned way ends.
+    fn goal_circle(&self) -> Option<((usize, usize), Tells)> {
+        let (plan, steps) = self.shown_plan()?;
+        Some((plan.goal, steps.last()?.tells))
+    }
+
+    /// What the circle under the selected figure and the light about it tell.
+    fn selected_tells(&self) -> Option<(usize, Tells)> {
+        let index = self.selected?;
+        let figure = self.figures.get(index)?;
+        let tells = if self.is_mine(figure) {
+            if figure.moves > 0 {
+                Tells::Selected
+            } else {
+                Tells::Spent
+            }
+        } else if self.diplomacy.hostile(Some(self.seat), side_of(figure)) {
+            Tells::Foe
+        } else {
+            Tells::Pointed
+        };
+        Some((index, tells))
+    }
+
+    /// The figure the player is about to attack: the one under the pointer, or the one the
+    /// planned way ends at.
+    fn attacked_figure(&self) -> Option<usize> {
+        let at = |hero: usize, tile| match self.target_at(hero, tile) {
+            Some(Target::Figure(enemy)) => Some(enemy),
+            _ => None,
+        };
+        let pointed = (self.act == Act::Attack)
+            .then(|| self.clicked_figure())
+            .flatten();
+        pointed.or_else(|| {
+            let (plan, _) = self.shown_plan()?;
+            at(plan.hero, plan.goal)
+        })
+    }
+
+    /// The whole map, drawn into `scene`, as the background.
+    fn draw_map(&mut self, frame: &mut UiFrame, scene: &mut SceneFrame, material: SpriteMaterial) {
+        let selected = self.selected_tells();
+        let attacked = self.attacked_figure();
+        let goal = self.goal_circle();
+        // On the goal its own circle says enough.
+        let pointed = (self.pointed_circle())
+            .filter(|(tile, _)| self.casting.is_some() || goal.is_none_or(|(at, _)| at != *tile));
+        let on_tile = |(tile, tells)| (figure::tile_center(tile), tells);
+        let under = selected.map(|(index, tells)| (self.figures[index].position(), tells));
+        let circles = [under, goal.map(on_tile), pointed.map(on_tile)];
+        self.scenery.draw(&self.camera, scene);
+        scene.view.ground_marks = circles.map(|circle| {
+            circle.map(|(at, tells)| rune_circle::mark(at, tells, self.circle_angle))
+        });
+        scene.heading = (self.heading().as_ref()).map(super::scenery::Scenery::seen_by);
+        scene.view.fog = true;
+        scene.view.reach = self.ways.is_some() && self.casting.is_none();
+        for (index, figure) in self.figures.iter_mut().enumerate() {
+            if side_of(figure) != Some(self.seat) && !self.fogs[self.seat].is_seen(figure.tile()) {
+                continue;
+            }
+            let singled = selected
+                .filter(|(one, _)| *one == index)
+                .map(|(_, tells)| tells);
+            let light = if attacked == Some(index) {
+                Tells::Attack.light()
+            } else {
+                singled.and_then(Tells::light)
+            };
+            figure.draw(&self.camera, self.scenery.relief(), light, scene);
+        }
+        let [w, h] = self.viewport;
+        widgets::push_image(
+            &mut frame.background,
+            self.scene_textures[0],
+            Rect::new(0.0, 0.0, w, h),
+            FULL_UV,
+            material,
+        );
     }
 
     /// The UI frame, and the 3D layer's models in `scene`.
@@ -5858,62 +6277,33 @@ impl WorldScreen {
         scene: &mut SceneFrame,
     ) {
         let kit = Rc::clone(&self.kit);
-        frame.group_opacity = 1.0;
+        frame.group_opacity = if self.battle.is_fighting() {
+            1.0
+        } else {
+            self.opening.value()
+        };
+        frame.group_replaced = std::mem::take(&mut self.replaced);
         let hovered_tile = self.hovered_tile();
-        // The ring: under the selected figure on the map, under whoever's move it is in
-        // a battle; gold for the player's (and on the map for a side at peace), red for
-        // an enemy.
-        let marked = match self.mode {
-            Mode::Map | Mode::ToBattle { .. } => self
-                .selected
-                .and_then(|index| self.figures.get(index))
-                .map(|figure| {
-                    let friendly = self.is_mine(figure)
-                        || !self.diplomacy.hostile(Some(self.seat), side_of(figure));
-                    (figure.position(), friendly)
-                }),
-            Mode::Battle | Mode::ToMap => self.battle.active_ring(&self.figures),
-        };
-        let ring = marked.map(|(center, player)| GroundRing {
-            center,
-            radius: RING_RADIUS,
-            angle: self.ring_angle,
-            color: if player { RING_GOLD } else { RING_ENEMY },
-        });
-        let frame_color = match self.act {
-            Act::Attack => FRAME_ATTACK,
-            Act::Barred => FRAME_BARRED,
-            _ => FRAME_GOLD,
-        };
-        let framed = hovered_tile.map(|tile| (tile, frame_color));
-        self.scenery.draw(&self.camera, framed, ring, scene);
-        scene.heading = (self.heading().as_ref()).map(super::scenery::Scenery::seen_by);
-        scene.view.fog = true;
-        scene.view.reach = self.ways.is_some() && self.casting.is_none();
-        let fighting = self.battle.is_fighting();
-        for (index, figure) in self.figures.iter_mut().enumerate() {
-            if side_of(figure) != Some(self.seat) && !self.fogs[self.seat].is_seen(figure.tile()) {
-                continue;
+        let material = game_image_material(&self.display);
+        if self.battle.is_fighting() {
+            self.battle.draw_field(
+                frame,
+                scene,
+                &kit,
+                &mut self.figures,
+                self.scene_textures[0],
+                material,
+            );
+        } else {
+            self.draw_map(frame, scene, material);
+            let dark = (self.backdrop.value() * 255.0).round() as u8;
+            if dark > 0 {
+                let [width, height] = self.viewport;
+                let all = Rect::new(0.0, 0.0, width, height);
+                let black = [0, 0, 0, dark];
+                widgets::push_flat(&mut frame.background, &kit, all, black);
             }
-            // A battle shows the two squads only.
-            if fighting && !self.battle.is_leader(index) {
-                continue;
-            }
-            figure.draw(&self.camera, self.scenery.relief(), scene);
         }
-        // The units fighting a battle beside their leaders.
-        for troop in self.battle.troops_mut() {
-            troop.draw(&self.camera, self.scenery.relief(), scene);
-        }
-        // The whole map is the 3D layer's image.
-        let viewport = Vec2::from(self.viewport);
-        widgets::push_image(
-            &mut frame.background,
-            self.scene_texture,
-            Rect::new(0.0, 0.0, viewport.x, viewport.y),
-            FULL_UV,
-            game_image_material(&self.display),
-        );
         if hovered_tile != self.shown_tile {
             self.shown_tile = hovered_tile;
             // The terrain, the land (on maps with more than one) and the tile.
@@ -5925,7 +6315,8 @@ impl WorldScreen {
                 .map(|(x, y, terrain)| {
                     let land = lands
                         .and_then(|lands| lands.get(x, y))
-                        .map(|land| format!(" · {}", self.language.land(land + 1)))
+                        .and_then(|land| data::get().landscape.lands.get(land))
+                        .map(|land| format!(" · {}", self.language.tr(land.name)))
                         .unwrap_or_default();
                     // The capital, mine, mana source, city, treasure or bag of goods there.
                     let place = self
@@ -6019,76 +6410,10 @@ impl WorldScreen {
         }
 
         if matches!(self.mode, Mode::Battle | Mode::ToMap) {
-            self.battle.draw(
-                renderer,
-                frame,
-                &kit,
-                &self.camera,
-                self.scenery.relief(),
-                &self.figures,
-            );
-        } else if let Some(figure) = self
-            .skill_view
-            .figure()
-            .and_then(|index| self.figures.get(index))
-        {
-            let hovered = self.router.hovered();
-            self.skill_view.draw(renderer, frame, &kit, figure, hovered);
-        } else if let Some(figure) = self.gear_figure() {
-            let hovered = self.router.hovered();
-            self.gear_view
-                .draw(renderer, frame, &kit, &self.figures[figure], hovered);
-        } else if self.hire_view.is_open() {
-            self.hire_view.draw(
-                renderer,
-                frame,
-                &kit,
-                self.treasuries[self.seat].gold,
-                &self.portraits,
-            );
-        } else if self.spells_view.is_open() {
-            self.spells_view
-                .draw(renderer, frame, &kit, &self.treasuries[self.seat]);
-        } else if self.merchant_view.is_open() {
-            let hovered = self.router.hovered();
-            self.merchant_view.draw(renderer, frame, &kit, hovered);
-        } else if self.tower_view.is_open() {
-            let hovered = self.router.hovered();
-            self.tower_view.draw(renderer, frame, &kit, hovered);
-        } else if self.camp_view.is_open() {
-            let hovered = self.router.hovered();
-            self.camp_view
-                .draw(renderer, frame, &kit, hovered, &self.portraits);
-        } else if self.training_view.is_open() {
-            let hovered = self.router.hovered();
-            self.training_view
-                .draw(renderer, frame, &kit, hovered, &self.portraits);
-        } else if self.market_view.is_open() {
-            let hovered = self.router.hovered();
-            self.market_view.draw(renderer, frame, &kit, hovered);
-        } else if self.buildings_view.is_open() {
-            self.buildings_view
-                .draw(renderer, frame, &kit, self.treasuries[self.seat].gold);
-        } else if self.squad_view.is_open() {
-            let hovered = self.router.hovered();
-            let figure = self
-                .squad_view
-                .figure()
-                .and_then(|index| self.figures.get(index));
-            let garrison = match self.squad_view_hold() {
-                Some(Hold::Capital) => self.capital.as_ref().map(|capital| &capital.garrison),
-                Some(Hold::City(city)) => self.cities.get(city).map(|city| &city.garrison),
-                None => None,
-            };
-            self.squad_view.draw(
-                renderer,
-                frame,
-                &kit,
-                figure,
-                garrison,
-                &self.portraits,
-                hovered,
-            );
+            let pointer = self.pointer.last();
+            (self.battle).draw(renderer, frame, &kit, &self.figures, pointer);
+        } else if let Some(over) = self.over_map() {
+            self.draw_over_map(renderer, frame, scene, &kit, over, material);
         } else {
             self.draw_signs(renderer, frame, &kit);
             self.draw_plan(renderer, frame);
@@ -6114,7 +6439,7 @@ impl WorldScreen {
         // menu?" stands alone over the curtain.
         if let Some(side) = self.curtain {
             widgets::push_flat(
-                &mut frame.overlay_sprites,
+                &mut frame.popup_under,
                 &kit,
                 Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
                 CURTAIN_COLOR,
@@ -6152,6 +6477,61 @@ impl WorldScreen {
                 Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
                 [0, 0, 0, alpha],
             );
+        }
+    }
+
+    /// The window `over` the map; the hero in its own one is drawn into `scene`, which
+    /// shows through `material`.
+    fn draw_over_map(
+        &mut self,
+        renderer: &mut UiRenderer,
+        frame: &mut UiFrame,
+        scene: &mut SceneFrame,
+        kit: &UiKit,
+        over: Over,
+        material: SpriteMaterial,
+    ) {
+        let hovered = self.router.hovered();
+        let gold = self.treasuries[self.seat].gold;
+        match over {
+            Over::Skills => {
+                let figure = self.skill_view.figure();
+                if let Some(figure) = figure.and_then(|index| self.figures.get(index)) {
+                    self.skill_view.draw(renderer, frame, kit, figure, hovered);
+                }
+            }
+            Over::Hire => (self.hire_view).draw(renderer, frame, kit, gold, &self.portraits),
+            Over::Spells => {
+                (self.spells_view).draw(renderer, frame, kit, &self.treasuries[self.seat]);
+            }
+            Over::Merchant => self.merchant_view.draw(renderer, frame, kit, hovered),
+            Over::Tower => self.tower_view.draw(renderer, frame, kit, hovered),
+            Over::Camp => (self.camp_view).draw(renderer, frame, kit, hovered, &self.portraits),
+            Over::Training => {
+                (self.training_view).draw(renderer, frame, kit, hovered, &self.portraits);
+            }
+            Over::Market => self.market_view.draw(renderer, frame, kit, hovered),
+            Over::Buildings => self.buildings_view.draw(renderer, frame, kit, gold),
+            Over::Squad | Over::Hero => {
+                let hold = self.squad_view_hold();
+                let index = self.squad_view.figure();
+                if over == Over::Hero
+                    && let Some(figure) = index.and_then(|index| self.figures.get_mut(index))
+                {
+                    let front = self.scene_textures[1];
+                    (self.squad_view).draw_chamber(frame, scene, kit, figure, front, material);
+                }
+                self.squad_view.draw(
+                    renderer,
+                    frame,
+                    kit,
+                    index.and_then(|index| self.figures.get(index)),
+                    garrison_of(hold, &self.capital, &self.cities),
+                    &self.portraits,
+                    hovered,
+                    self.pointer.last(),
+                );
+            }
         }
     }
 
@@ -6293,21 +6673,11 @@ impl WorldScreen {
 
     /// The selected figure's planned way (see [`super::trail`]).
     fn draw_plan(&mut self, renderer: &mut UiRenderer, frame: &mut UiFrame) {
-        let Some(plan) = self
-            .plan
-            .as_ref()
-            .filter(|plan| Some(plan.hero) == self.selected)
-        else {
+        let Some((plan, steps)) = self.shown_plan() else {
             return;
         };
-        let Some(hero) = self.figures.get(plan.hero) else {
+        let Some(&from) = plan.tiles.first() else {
             return;
-        };
-        let costs = path::step_costs(&self.map, &plan.tiles);
-        let trail = Trail {
-            tiles: &plan.tiles,
-            turns: &turns::turns_of_steps(&costs, hero.moves, hero.move_points()),
-            attack: self.target_at(plan.hero, plan.goal).is_some(),
         };
         self.trail.draw(
             renderer,
@@ -6315,7 +6685,7 @@ impl WorldScreen {
             &self.marks,
             (&self.camera, self.scenery.relief()),
             self.scale,
-            &trail,
+            (from, &steps),
         );
     }
 
@@ -6586,6 +6956,13 @@ impl WorldScreen {
     }
 
     fn zoom_by(&mut self, notches: f32) {
+        if self.squad_view_in_front() {
+            let figure = self.squad_view.figure();
+            let figure = figure.and_then(|index| self.figures.get(index));
+            self.squad_view.scroll(notches, figure);
+            self.refresh_hover();
+            return;
+        }
         if !self.on_map() || !notches.is_finite() {
             return;
         }
@@ -6720,7 +7097,6 @@ impl WorldScreen {
         self.buildings_view.layout(self.scale, self.viewport, &kit);
         self.spells_view.layout(self.scale, self.viewport, &kit);
         self.hire_view.layout(self.scale, self.viewport, &kit);
-        self.gear_view.layout(self.scale, self.viewport, &kit);
         self.merchant_view.layout(self.scale, self.viewport, &kit);
         self.tower_view.layout(self.scale, self.viewport, &kit);
         self.camp_view.layout(self.scale, self.viewport, &kit);
@@ -6762,9 +7138,6 @@ impl WorldScreen {
             }
             Some([x, y]) if self.skill_view.figure().is_some() && !self.leaving => {
                 self.skill_view.hit_test(x, y).interactive()
-            }
-            Some([x, y]) if self.gear_view.is_open() && !self.leaving => {
-                self.gear_view.hit_test(x, y, &self.kit).interactive()
             }
             Some([x, y]) if self.spells_view.is_open() && !self.leaving => {
                 self.spells_view.hit_test(x, y, &self.kit).interactive()
@@ -6825,11 +7198,23 @@ impl WorldScreen {
     }
 }
 
+/// The garrison of `hold`.
+fn garrison_of<'a>(
+    hold: Option<Hold>,
+    capital: &'a Option<Capital>,
+    cities: &'a [City],
+) -> Option<&'a Garrison> {
+    match hold? {
+        Hold::Capital => capital.as_ref().map(|capital| &capital.garrison),
+        Hold::City(city) => cities.get(city).map(|city| &city.garrison),
+    }
+}
+
 /// The skills a save names, each once; a name the game does not know is skipped.
-fn saved_skills(keys: &[String]) -> Vec<Skill> {
+fn saved_skills(keys: &[String]) -> Vec<&'static Skill> {
     let mut known = Vec::new();
     for key in keys {
-        match Skill::named(key) {
+        match skills::named(key) {
             Some(skill) if !known.contains(&skill) => known.push(skill),
             Some(_) => {}
             None => tracing::warn!(skill = %key, "a save names an unknown skill"),
@@ -7036,20 +7421,26 @@ fn squad_for(
     squad
 }
 
-/// Units as a save keeps them (one of a kind without a save name is left out).
+/// Units as a save keeps them.
 fn saved_units(units: &[Unit]) -> Vec<SavedUnit> {
     units
         .iter()
-        .filter_map(|unit| {
-            Some(SavedUnit {
-                kind: figure::kind_name(unit.kind)?.to_owned(),
-                cell: unit.cell().name(),
-                health: unit.health,
-                level: unit.rank.level,
-                experience: unit.rank.experience,
-            })
+        .map(|unit| SavedUnit {
+            kind: unit.kind.key.to_owned(),
+            cell: unit.cell().name(),
+            health: unit.health,
+            level: unit.rank.level,
+            experience: unit.rank.experience,
         })
         .collect()
+}
+
+/// The window's change of size took the UI scale from `before` to `now`: shows the same
+/// view of the world, with the closest and the farthest as far from it as they were.
+fn rescale_zoom(camera: &mut IsoCamera, before: f32, now: f32) {
+    let zoom = camera.zoom() * now / before;
+    camera.set_zoom_range(MIN_ZOOM * now, MAX_ZOOM * now);
+    camera.zoom_at(camera.viewport() / 2.0, zoom);
 }
 
 /// Which way the pointer at `position` asks to pan: -1/0/1 per axis, for a band of
@@ -7073,6 +7464,215 @@ fn edge_pan(position: Vec2, viewport: Vec2, zone: f32) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::render::FrameTarget;
+    use crate::engine::render::scene_renderer::SceneRenderer;
+
+    /// The game's screens as pictures, with no window: how they look and what they do.
+    /// `SCREEN_STEPS` says what happens in a new game with the assets in the working
+    /// directory, step by step, in pixels of a picture `SCREEN_WIDTH` wide (16:9): `click 800 450`,
+    /// `twice`, `right`, `move`, `hold` (the button goes down) and `drop` (it comes up) all
+    /// take a place, `wheel` the notches, `wait` the seconds, `shot` a name; `back` is Esc.
+    /// `type` puts its words into the hero's name, `erase` and `left` are keys in it, `enter`
+    /// ends it. `pause` sets the seconds that go by after each step. `save` saves the game
+    /// beside the pictures, and `SCREEN_LOAD` names a save to begin with.
+    /// The pictures go to `SCREEN_OUT`:
+    ///
+    /// `SCREEN_STEPS="click 1432 710; shot squad" cargo test screens_to_pictures -- --ignored`
+    #[test]
+    fn the_pointer_tells_what_a_click_would_do() {
+        // What costs a fight or a spell looks like casting, what opens a place like the
+        // place; an order to walk, or one that leads nowhere, leaves the plain pointer.
+        for (act, pointer) in [
+            (Act::Attack, Pointer::Cast),
+            (Act::Cast, Pointer::Cast),
+            (Act::NoCast, Pointer::CastBarred),
+            (Act::Deed, Pointer::Negotiate),
+            (Act::Take, Pointer::Take),
+            (Act::Enter, Pointer::EnterCity),
+            (Act::View, Pointer::ViewCity),
+            (Act::Visit, Pointer::Visit),
+            (Act::Select, Pointer::Select),
+            (Act::Wait, Pointer::Wait),
+        ] {
+            assert_eq!(act.pointer(), pointer, "{act:?}");
+        }
+        for act in [Act::Nothing, Act::Drag, Act::Go, Act::Barred] {
+            assert_eq!(act.pointer(), Pointer::Arrow, "{act:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "draws pictures on the GPU"]
+    fn screens_to_pictures() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("warn,disciples2_rust=info,wgpu_hal=off")
+            .try_init();
+        let set = |name: &str, or: &str| std::env::var(name).unwrap_or_else(|_| or.to_owned());
+        let width: u32 = set("SCREEN_WIDTH", "1600").parse().unwrap();
+        let size = [width, width * 9 / 16];
+        let out = std::env::var_os("SCREEN_OUT").map_or_else(std::env::temp_dir, PathBuf::from);
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        };
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&options)).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let gpu = Gpu {
+            device: &device,
+            queue: &queue,
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let assets = crate::engine::assets::assets_dir();
+        data::load(&assets.join("data"));
+        let fonts = crate::game::locale::UI_FONTS.map(|font| assets.join(font));
+        let mut renderer = UiRenderer::new(&device, &queue, format, &fonts);
+        let mut scene = SceneRenderer::new(&device, &queue, format, 4);
+        scene.ensure_target(&device, size);
+        let layers = [
+            renderer.create_view_texture(&device, "3D layer", scene.target_view()),
+            renderer.create_view_texture(&device, "3D layer's front", scene.front_view()),
+        ];
+        let kit = Rc::new(UiKit::load(gpu, &mut renderer, &assets.join("ui")));
+        let saved = std::env::var_os("SCREEN_LOAD");
+        let saved = saved.map(|path| save::read(Path::new(&path)).unwrap());
+        let mut screen = WorldScreen::new(
+            gpu,
+            &mut renderer,
+            &mut scene,
+            layers,
+            kit,
+            &assets,
+            size,
+            DisplaySettings {
+                language: Language::Ukrainian,
+                ..Default::default()
+            },
+            None,
+            saved.as_ref(),
+            false,
+        )
+        .unwrap_or_else(|problem| panic!("{problem}"));
+        let picture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("screen picture"),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = picture.create_view(&Default::default());
+        let (mut frame, mut models) = (UiFrame::default(), SceneFrame::default());
+        let pass = |screen: &mut WorldScreen, seconds: f32| {
+            for _ in 0..(seconds * 60.0).ceil() as usize {
+                screen.update(1.0 / 60.0);
+            }
+        };
+        pass(&mut screen, 1.0);
+        // (How long since the last picture.)
+        let mut passed = 0.0;
+        let mut pause = 0.3;
+        for step in set("SCREEN_STEPS", "shot map").split(';') {
+            let mut words = step.split_whitespace();
+            let Some(what) = words.next() else { continue };
+            let words: Vec<&str> = words.collect();
+            let number = |index: usize| -> f32 { words[index].parse().unwrap() };
+            if matches!(what, "click" | "twice" | "right" | "move" | "hold" | "drop") {
+                screen.pointer_moved(number(0), number(1));
+            }
+            match what {
+                "click" | "twice" => {
+                    for _ in 0..if what == "twice" { 2 } else { 1 } {
+                        screen.pointer_pressed();
+                        screen.pointer_released();
+                    }
+                }
+                "right" => {
+                    screen.drag_pressed();
+                    screen.drag_released();
+                }
+                "hold" => screen.pointer_pressed(),
+                "drop" => screen.pointer_released(),
+                "move" => {}
+                "wheel" => screen.scroll_lines(number(0)),
+                "back" => screen.back(),
+                "type" => screen.type_text(&words.join(" ")),
+                "erase" => screen.type_key(TextKey::Erase),
+                "left" => screen.type_key(TextKey::Left),
+                "enter" => screen.finish_typing(),
+                "wait" => {
+                    pass(&mut screen, number(0));
+                    passed += number(0);
+                }
+                "pause" => pause = number(0),
+                "save" => {
+                    save::write_new(&out, &screen.snapshot()).unwrap();
+                }
+                "shot" => {
+                    // (Twice: what the first frame asks for is there in the second.)
+                    for _ in 0..2 {
+                        frame.clear();
+                        models.clear();
+                        screen.upload(&queue, &mut scene);
+                        screen.build_frame(&mut renderer, &mut frame, &mut models);
+                        frame.fade_closed(std::mem::take(&mut passed) / WINDOW_GONE);
+                        let target = FrameTarget {
+                            device: &device,
+                            queue: &queue,
+                            view: &view,
+                            width: size[0],
+                            height: size[1],
+                        };
+                        let mut encoder = device.create_command_encoder(&Default::default());
+                        if !models.is_empty() {
+                            scene.render(&target, &mut encoder, &models);
+                        }
+                        renderer.render(&target, &mut encoder, &frame);
+                        queue.submit([encoder.finish()]);
+                    }
+                    let shown = SceneRenderer::read_texture(&picture, &device, &queue);
+                    image::RgbaImage::from_raw(shown.width, shown.height, shown.pixels)
+                        .unwrap()
+                        .save(out.join(format!("{}.png", words[0])))
+                        .unwrap();
+                }
+                _ => panic!("no such step: {step}"),
+            }
+            pass(&mut screen, pause);
+            passed += pause;
+        }
+    }
+
+    #[test]
+    fn the_farthest_view_is_the_same_in_a_window_of_any_size() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let small = ui_scale(viewport.into());
+        let map = Vec2::splat(48.0);
+        let farthest = MIN_ZOOM * small;
+        let mut camera = IsoCamera::new(map, viewport, farthest, farthest, MAX_ZOOM * small);
+        // Made large and small again, it still shows as much and no more.
+        for (viewport, before, now) in [
+            (Vec2::new(1920.0, 1080.0), small, 1.0),
+            (Vec2::new(1280.0, 720.0), 1.0, small),
+        ] {
+            camera.set_viewport(viewport);
+            rescale_zoom(&mut camera, before, now);
+            assert!((camera.zoom() - MIN_ZOOM * now).abs() < 1e-3);
+            assert!((camera.clamp_zoom_value(1.0) - MIN_ZOOM * now).abs() < 1e-3);
+        }
+        // A closer view keeps its place between the two.
+        camera.zoom_at(viewport / 2.0, 200.0 * small);
+        camera.set_viewport(Vec2::new(1920.0, 1080.0));
+        rescale_zoom(&mut camera, small, 1.0);
+        assert!((camera.zoom() - 200.0).abs() < 1e-2);
+    }
 
     #[test]
     fn held_keys_combine_into_a_direction() {
@@ -7092,6 +7692,9 @@ mod tests {
         assert_eq!(keys.turn(), 1.0);
         keys.turn_left = true;
         assert_eq!(keys.turn(), 0.0, "opposite turns cancel");
+        assert_eq!(keys.tilt(), 0.0);
+        keys.lower = true;
+        assert_eq!(keys.tilt(), -1.0);
     }
 
     #[test]

@@ -5,7 +5,14 @@
 //! have neither. Drawing the world into its own target, cleared to transparent, gives a
 //! premultiplied image that the UI places like any sprite, under the HUD and dialogs.
 //!
-//! Two kinds of draws share the target and its depth buffer:
+//! The ground and what stands on it are drawn apart. Only the things have edges for
+//! multisampling to smooth, and four samples of every pixel of bare ground cost an
+//! integrated graphics card milliseconds a frame. So the things are drawn alone with four
+//! samples a pixel, hidden by the ground's depth, the ground with one, and the things are
+//! laid over it (`shaders/things.wgsl`). The price: where the ground hides ground, at the
+//! crest of a hill seen from low down, its edge is not smoothed (its rim has faded to black).
+//!
+//! Two kinds of draws make up the picture:
 //! - **figures**: skinned, animated models, one draw each, with their own block of a
 //!   shared uniform buffer (matrices, light, joints) bound with a dynamic offset;
 //! - **scenery**: static models (baked into their rest pose when uploaded, see
@@ -32,7 +39,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat2, Mat4, Vec2, Vec3};
+use glam::{Mat2, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt as _;
 
 use super::FrameTarget;
@@ -41,7 +48,10 @@ use crate::engine::assets::RgbaImage;
 use crate::engine::model::{MAX_JOINTS, ModelTexture, SkinnedModel, SkinnedVertex};
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// The silhouettes of the figures with light about them: a channel for each.
+const BODIES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
 /// Samples per pixel when the adapter supports it for the target formats; otherwise 1.
+/// `shaders/things.wgsl` puts as many together.
 pub const PREFERRED_SAMPLES: u32 = 4;
 
 /// Handle to a model uploaded with [`SceneRenderer::create_model`] or
@@ -67,6 +77,9 @@ pub struct SceneLight {
     pub ambient: f32,
     /// Strength of the rim light on silhouettes.
     pub rim: f32,
+    /// The light's color (linear), which everything lit takes on; white leaves the
+    /// models' own.
+    pub color: Vec3,
 }
 
 impl Default for SceneLight {
@@ -75,6 +88,7 @@ impl Default for SceneLight {
             direction: Vec3::new(-0.5, 0.7, 0.5),
             ambient: 0.35,
             rim: 0.08,
+            color: Vec3::ONE,
         }
     }
 }
@@ -99,16 +113,11 @@ pub struct SceneView {
     pub map_size: Vec2,
     /// World units over which scenery fades to black towards the map's edges.
     pub edge_fade: f32,
-    /// The line of sight as a world (x, z) step per unit of height, towards the eye: the
-    /// ground draws its square frame where the flat square shows along it (see
-    /// [`GroundSquare`]); zero draws it straight down.
+    /// The line of sight as a world (x, z) step per unit of height, towards the eye.
     pub sight_slant: Vec2,
-    /// A square frame the ground draws over itself (the hovered tile); only the ground
-    /// with detail draws it.
-    pub ground_square: Option<GroundSquare>,
-    /// A turning ring the ground draws over itself (under the selected figure); only the
-    /// ground with detail draws it.
-    pub ground_ring: Option<GroundRing>,
+    /// Round marks the ground draws over itself, a later one over the earlier; only the
+    /// ground with detail draws them.
+    pub ground_marks: [Option<GroundMark>; MAX_GROUND_MARKS],
     /// Where the wind blows: a unit world (x, z) direction, for copies that sway (see
     /// [`PropInstance::swaying`]).
     pub wind: Vec2,
@@ -121,6 +130,8 @@ pub struct SceneView {
     /// Whether the ground shows the tiles the sight map marks as within reach; only the
     /// ground with detail draws it.
     pub reach: bool,
+    /// Snow flying over a place on the map.
+    pub snowstorm: Option<Snowstorm>,
 }
 
 impl Default for SceneView {
@@ -131,47 +142,53 @@ impl Default for SceneView {
             map_size: Vec2::ZERO,
             edge_fade: 0.0,
             sight_slant: Vec2::ZERO,
-            ground_square: None,
-            ground_ring: None,
+            ground_marks: [None; MAX_GROUND_MARKS],
             wind: Vec2::X,
             wind_time: 0.0,
             fog: false,
             reach: false,
+            snowstorm: None,
         }
     }
 }
 
-/// A square frame over the ground, axis-aligned in world x and z: drawn where the flat
-/// square at `height` shows (carried along [`SceneView::sight_slant`]), over whatever
-/// ground lies there, so it keeps its shape on any slope.
+/// Snow flying on [`SceneView::wind`] over a round place on the ground, which darkens
+/// under it (`shaders/snowfall.wgsl`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GroundSquare {
-    /// World (x, z) of its corner with the smallest coordinates.
-    pub corner: Vec2,
-    /// World height of its plane.
-    pub height: f32,
-    /// Side, world units.
-    pub side: f32,
-    /// Width of its lines, world units.
-    pub width: f32,
-    /// Linear color, shown unlit.
-    pub color: [f32; 3],
-}
-
-/// A round emblem painted on the ground straight below a point (so it follows the
-/// slopes): a band of runes between gold rims, points outwards and inwards, the outer
-/// parts turned by `angle` and the inner points the other way (see
-/// `shaders/ground.wgsl`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GroundRing {
+pub struct Snowstorm {
     /// World (x, z) of its middle.
     pub center: Vec2,
-    /// Outer radius, world units.
+    /// World height of the ground under it.
+    pub ground: f32,
+    /// World units from its middle to its rim.
     pub radius: f32,
-    /// Turn, radians.
+    /// How strongly it blows, 0..1.
+    pub strength: f32,
+    /// Seconds it has blown: the flakes' places follow from it.
+    pub age: f32,
+    /// How many flakes fly in it.
+    pub flakes: u32,
+    /// Screen pixels per world unit: from afar flakes are drawn no thinner than they can
+    /// be seen.
+    pub zoom: f32,
+}
+
+/// Most round marks the ground shows at once.
+pub const MAX_GROUND_MARKS: usize = 3;
+
+/// A round mark painted on the ground straight below a point (so it follows the slopes):
+/// the picture set by [`SceneRenderer::set_ground_mark`], turned, in two colors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundMark {
+    /// World (x, z) of its middle.
+    pub center: Vec2,
+    /// Half the picture's side, world units; the picture shows within this circle.
+    pub radius: f32,
+    /// Its turn, radians, clockwise seen from above.
     pub angle: f32,
-    /// Linear color of its gold, shown unlit.
-    pub color: [f32; 3],
+    /// Linear colors, shown unlit, and how much of the ground each covers: the one within
+    /// and the one at its rim.
+    pub colors: [[f32; 4]; 2],
 }
 
 /// One placed copy of a static model.
@@ -184,8 +201,12 @@ pub struct PropInstance {
     pub tint: [f32; 4],
     /// The wind's hold on it (see [`Self::swaying`]): x, how far its top moves (world
     /// units, 0: still); y, its phase (radians); z, 1 / its top's height (model units); w,
-    /// 1 when it bends blade by blade (see [`Self::by_blades`]).
+    /// 1 when it bends blade by blade (see [`Self::by_blades`]). Of a still copy dug into
+    /// the ground (see [`Self::dug_in`]): y, how deep; z, 1 / how much of it is above.
     pub sway: [f32; 4],
+    /// The snow lying on it (see [`Self::under_snow`]): rgb, its color; w, how much of it
+    /// (0: none).
+    pub snow: [f32; 4],
 }
 
 impl PropInstance {
@@ -194,7 +215,17 @@ impl PropInstance {
             world_from_model: world_from_model.to_cols_array_2d(),
             tint,
             sway: [0.0; 4],
+            snow: [0.0; 4],
         }
+    }
+
+    /// Snow of `color` (linear) lies on the copy where its surface faces up, in uneven
+    /// caps (`shaders/props.wgsl`): the more of it (`amount`, 0..1), the steeper the sides
+    /// it holds on.
+    pub fn under_snow(mut self, amount: f32, color: [f32; 3]) -> Self {
+        let [r, g, b] = color;
+        self.snow = [r, g, b, amount.clamp(0.0, 1.0)];
+        self
     }
 
     /// The copy bends in the wind (`shaders/props.wgsl`): its top, `top` model units up
@@ -203,6 +234,16 @@ impl PropInstance {
     pub fn swaying(mut self, reach: f32, phase: f32, top: f32) -> Self {
         if reach > 0.0 && top > 1e-6 {
             self.sway = [reach, phase, 1.0 / top, 0.0];
+        }
+        self
+    }
+
+    /// A still copy, `top` model units high, stands `depth` of them deep in the ground: the
+    /// ground climbs its foot unevenly and shades it (`shaders/props.wgsl`).
+    pub fn dug_in(mut self, depth: f32, top: f32) -> Self {
+        let above = top - depth;
+        if self.sway[0] <= 0.0 && depth > 0.0 && above > 1e-6 {
+            self.sway = [0.0, depth, 1.0 / above, 0.0];
         }
         self
     }
@@ -216,11 +257,61 @@ impl PropInstance {
     }
 }
 
+/// How a figure crumbles away: raggedly, from its top down, the edges of what is left
+/// glowing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Crumbling {
+    /// How much of it is gone (0..1).
+    pub gone: f32,
+    /// The color its edges glow in (linear; black: they do not).
+    pub glow: [f32; 3],
+    /// What takes a point of the model (x, y, z, 1) to its height there: 0 at the feet, 1
+    /// at the top.
+    pub height: Vec4,
+}
+
+/// What is out of the ordinary about how a figure is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    /// The light on it is multiplied by this (linear).
+    pub tint: [f32; 3],
+    /// It is whole unless it is crumbling away.
+    pub crumbling: Option<Crumbling>,
+    /// Light about its outline, which singles it out; at most [`MAX_HALOS`] of a frame's
+    /// figures have it.
+    pub halo: Option<Halo>,
+}
+
+/// Most figures of a frame with light about them.
+pub const MAX_HALOS: usize = 2;
+
+/// Light about a figure (see `shaders/glow.wgsl`), over whatever stands beside it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Halo {
+    /// Linear color, shown unlit.
+    pub color: [f32; 3],
+    /// Pixels it reaches from the figure.
+    pub reach: f32,
+    /// The figure's pixels on the target, generously: left, top, right, bottom.
+    pub bounds: [f32; 4],
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            tint: [1.0; 3],
+            crumbling: None,
+            halo: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct SceneDraw {
     model: ModelId,
     clip_from_model: Mat4,
     light_from_model: Mat4,
+    look: Look,
     /// Into [`SceneFrame::joints`].
     joints: Range<usize>,
 }
@@ -244,8 +335,8 @@ pub struct GroundLayer<'a> {
     /// `glow` (lava).
     pub color: &'a RgbaImage,
     /// Tangent-space normal, OpenGL convention (green up the image), its x and y stored
-    /// 0.5·n + 0.5; blue: how much of the surface is grass or snow, which `blades` sharpen and `grain` does
-    /// not; alpha: the height, 0 the surface's lowest place and 1 its highest (what sticks out
+    /// 0.5·n + 0.5; blue: how much of the surface is grass, which `grain` leaves alone;
+    /// alpha: the height, 0 the surface's lowest place and 1 its highest (what sticks out
     /// wins where layers meet).
     pub normal: &'a RgbaImage,
     /// World units one repeat covers.
@@ -259,9 +350,7 @@ pub struct GroundLayer<'a> {
     /// How much snow the wind blows over it, and how much mist lies on it (0..1).
     pub drift: f32,
     pub mist: f32,
-    /// World units one repeat of the fine blades covers on its grass (0: none), and how
-    /// strongly the fine grain shows on the rest of it (0..1): see [`GroundDetail::fine`].
-    pub blades: f32,
+    /// How strongly the fine grain shows on it (0..1): see [`GroundDetail::fine`].
     pub grain: f32,
 }
 
@@ -270,10 +359,10 @@ pub struct GroundLayer<'a> {
 pub struct GroundDetail<'a> {
     /// 1..=[`MAX_GROUND_LAYERS`] layers, every image the size of the first layer's color.
     pub layers: &'a [GroundLayer<'a>],
-    /// Textures that sharpen the layers seen from close by, blades of grass and grain, the
-    /// size of the layers' images. Red: half how light it is against its surroundings;
+    /// A texture that sharpens the layers seen from close by, the grain of soil and stone,
+    /// the size of the layers' images. Red: half how light it is against its surroundings;
     /// green, blue: the normal's x and y as in [`GroundLayer::normal`].
-    pub fine: Option<[&'a RgbaImage; 2]>,
+    pub fine: Option<&'a RgbaImage>,
     /// Linear weights over the map (texel (0, 0) at its north-west corner): layers 0..4
     /// in the first image's r, g, b, a, layers 4..8 in the second's (the same size).
     /// Where they sum to zero (water) the ground shows its own painted texture.
@@ -291,15 +380,15 @@ pub struct GroundDetail<'a> {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct DetailUniforms {
-    /// x: layer count; y: brightness; z: relief; w: 1 with fine textures.
+    /// x: layer count; y: brightness; z: relief; w: 1 with a fine texture.
     params: [f32; 4],
     /// Each layer's size, depth, turn and glow.
     layers: [[f32; 4]; MAX_GROUND_LAYERS],
     /// Each layer's drift and mist, four layers per entry.
     drifts: [[f32; 4]; 2],
     mists: [[f32; 4]; 2],
-    /// Each layer's blades and grain; z, w: unused.
-    fines: [[f32; 4]; MAX_GROUND_LAYERS],
+    /// Each layer's grain, four layers per entry.
+    grains: [[f32; 4]; 2],
 }
 
 impl DetailUniforms {
@@ -314,7 +403,7 @@ impl DetailUniforms {
             layers: [[1.0, 0.0, 0.0, 0.0]; MAX_GROUND_LAYERS],
             drifts: [[0.0; 4]; 2],
             mists: [[0.0; 4]; 2],
-            fines: [[0.0; 4]; MAX_GROUND_LAYERS],
+            grains: [[0.0; 4]; 2],
         };
         for (index, layer) in detail.layers.iter().take(MAX_GROUND_LAYERS).enumerate() {
             uniforms.layers[index] = [
@@ -325,10 +414,29 @@ impl DetailUniforms {
             ];
             uniforms.drifts[index / 4][index % 4] = layer.drift.clamp(0.0, 1.0);
             uniforms.mists[index / 4][index % 4] = layer.mist.clamp(0.0, 1.0);
-            uniforms.fines[index] = [layer.blades.max(0.0), layer.grain.clamp(0.0, 1.0), 0.0, 0.0];
+            uniforms.grains[index / 4][index % 4] = layer.grain.clamp(0.0, 1.0);
         }
         uniforms
     }
+}
+
+/// Why a model of `vertices` and `indices` cannot be uploaded to a device whose buffers
+/// hold at most `most` bytes, if it cannot: wgpu panics on a larger one. The game's models
+/// are far smaller; one this large was not made light for the game.
+fn check_model_size(vertices: usize, indices: usize, most: u64) -> Result<(), String> {
+    let bytes = |count: usize, each: usize| count as u64 * each as u64;
+    let needed = bytes(vertices, std::mem::size_of::<SkinnedVertex>())
+        .max(bytes(indices, std::mem::size_of::<u32>()));
+    if needed <= most {
+        return Ok(());
+    }
+    Err(format!(
+        "too large: {} triangles, {vertices} vertices need a buffer of {} MiB, the graphics \
+         card takes {} MiB at most; make the model lighter",
+        indices / 3,
+        needed.div_ceil(1 << 20),
+        most >> 20,
+    ))
 }
 
 /// Why `detail` cannot be uploaded, if it cannot.
@@ -353,13 +461,13 @@ fn check_ground_detail(detail: &GroundDetail<'_>) -> Result<(), String> {
             }
         }
     }
-    for image in detail.fine.into_iter().flatten() {
-        if (image.width, image.height) != side {
-            return Err(format!(
-                "a fine ground texture is {}x{}, the layers {}x{}",
-                image.width, image.height, side.0, side.1
-            ));
-        }
+    if let Some(image) = detail.fine
+        && (image.width, image.height) != side
+    {
+        return Err(format!(
+            "the fine ground texture is {}x{}, the layers {}x{}",
+            image.width, image.height, side.0, side.1
+        ));
     }
     let [low, high] = detail.weights;
     if (low.width, low.height) != (high.width, high.height) {
@@ -380,10 +488,14 @@ pub struct SceneFrame {
     joints: Vec<Mat4>,
     batches: Vec<PropBatch>,
     instances: Vec<PropInstance>,
+    /// Which of the draws come first before all the rest, and their light (see
+    /// [`Self::begin_front`]).
+    front: Option<(usize, SceneLight)>,
 }
 
 impl SceneFrame {
     pub fn clear(&mut self) {
+        self.front = None;
         self.draws.clear();
         self.joints.clear();
         self.batches.clear();
@@ -406,6 +518,7 @@ impl SceneFrame {
         clip_from_model: Mat4,
         light_from_model: Mat4,
         joints: &[Mat4],
+        look: Look,
     ) {
         let start = self.joints.len();
         self.joints
@@ -414,8 +527,36 @@ impl SceneFrame {
             model,
             clip_from_model,
             light_from_model,
+            look,
             joints: start..self.joints.len(),
         });
+    }
+
+    /// The skinned models queued from here on stand apart from all queued before: in
+    /// `light`, in a picture of their own ([`SceneRenderer::front_view`]), so that the UI
+    /// can lay something between the two.
+    pub fn begin_front(&mut self, light: SceneLight) {
+        self.front = Some((self.draws.len(), light));
+    }
+
+    /// Where the draws in front begin; past the last if there are none.
+    fn front_from(&self) -> usize {
+        self.front.map_or(self.draws.len(), |(from, _)| from)
+    }
+
+    /// The figures with light about them, each with its draw's index.
+    fn halos(&self) -> impl Iterator<Item = (usize, Halo)> + '_ {
+        (self.draws.iter().enumerate())
+            .filter_map(|(index, draw)| Some((index, draw.look.halo?)))
+            .take(MAX_HALOS)
+    }
+
+    /// The light on the draw `index`.
+    fn light_on(&self, index: usize) -> &SceneLight {
+        match &self.front {
+            Some((from, light)) if index >= *from => light,
+            _ => &self.light,
+        }
     }
 
     /// Queues copies of a static model (one uploaded with
@@ -467,23 +608,67 @@ struct DrawUniforms {
     light_from_model: [[f32; 4]; 4],
     light: [f32; 4],
     surface: [f32; 4],
+    height: [f32; 4],
+    /// The glow of the edges, and how much is gone.
+    crumbling: [f32; 4],
     joints: [[[f32; 4]; 4]; MAX_JOINTS],
 }
 
 impl DrawUniforms {
     fn new(draw: &SceneDraw, light: &SceneLight, joints: &[Mat4]) -> Self {
+        let Look {
+            tint, crumbling, ..
+        } = draw.look;
+        let [r, g, b, rim] = surface(light);
         let mut uniforms = Self {
             clip_from_model: draw.clip_from_model.to_cols_array_2d(),
             light_from_model: draw.light_from_model.to_cols_array_2d(),
             light: light_vector(light),
-            // No per-draw color change yet: white keeps the materials' colors.
-            surface: [1.0, 1.0, 1.0, light.rim],
+            surface: [r * tint[0], g * tint[1], b * tint[2], rim],
+            height: crumbling.map_or([0.0; 4], |one| one.height.to_array()),
+            crumbling: crumbling.map_or([0.0; 4], |one| {
+                let [r, g, b] = one.glow;
+                [r, g, b, one.gone.clamp(0.0, 1.0)]
+            }),
             joints: [Mat4::IDENTITY.to_cols_array_2d(); MAX_JOINTS],
         };
         for (slot, joint) in uniforms.joints.iter_mut().zip(joints) {
             *slot = joint.to_cols_array_2d();
         }
         uniforms
+    }
+}
+
+/// The uniform `lights` of `shaders/glow.wgsl`, one of its entries.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct HaloUniforms {
+    /// The pixels it may reach: left, top, right, bottom.
+    bounds: [f32; 4],
+    /// Its color, and the channel of its figure's silhouette.
+    color: [f32; 4],
+    /// The target's size, how far it reaches, unused.
+    size: [f32; 4],
+}
+
+impl HaloUniforms {
+    /// `halo` about the figure in `channel` of the silhouettes, on a target of `size`.
+    fn new(halo: &Halo, channel: usize, size: [u32; 2]) -> Self {
+        let [width, height] = size.map(|side| side as f32);
+        // The outline and the blur's last samples lie within the reach.
+        let reach = halo.reach.max(1.0);
+        let [left, top, right, bottom] = halo.bounds;
+        let [r, g, b] = halo.color;
+        Self {
+            bounds: [
+                (left - reach).clamp(0.0, width),
+                (top - reach).clamp(0.0, height),
+                (right + reach).clamp(0.0, width),
+                (bottom + reach).clamp(0.0, height),
+            ],
+            color: [r, g, b, channel as f32],
+            size: [width, height, reach, 0.0],
+        }
     }
 }
 
@@ -496,51 +681,58 @@ struct PropsUniforms {
     light: [f32; 4],
     surface: [f32; 4],
     map: [f32; 4],
-    /// The ground square: corner x, z, side, line width; and its color, a 1 when shown.
-    square: [f32; 4],
-    square_color: [f32; 4],
-    /// The sight slant (x, z), the ground square's height, a 1 to show the reach.
+    /// The sight slant (x, z), unused, a 1 to show the reach.
     sight: [f32; 4],
     /// The wind's direction (x, z), its time (seconds), unused.
     wind: [f32; 4],
-    /// The ground ring: middle x, z, radius, angle; and its color, a 1 when shown.
-    ring: [f32; 4],
-    ring_color: [f32; 4],
+    /// The ground's round marks, each one's middle x, z, radius (0: not shown) and angle,
+    /// and its two colors.
+    marks: [[f32; 4]; 3 * MAX_GROUND_MARKS],
+    /// The snowstorm: middle x, z, radius, strength (0: none); and the ground's height
+    /// under it, its age, the zoom, how many copies are drawn.
+    storm: [f32; 4],
+    storm_flight: [f32; 4],
 }
 
 impl PropsUniforms {
     fn new(view: &SceneView, light: &SceneLight) -> Self {
+        let mut marks = [[0.0; 4]; 3 * MAX_GROUND_MARKS];
+        for (slot, mark) in marks.as_chunks_mut().0.iter_mut().zip(&view.ground_marks) {
+            if let Some(mark) = mark {
+                let [within, rim] = mark.colors;
+                let place = [mark.center.x, mark.center.y, mark.radius, mark.angle];
+                *slot = [place, within, rim];
+            }
+        }
         Self {
             clip_from_world: view.clip_from_world.to_cols_array_2d(),
             light_from_world: view.light_from_world.to_cols_array_2d(),
             light: light_vector(light),
-            surface: [1.0, 1.0, 1.0, light.rim],
+            surface: surface(light),
             map: [
                 view.map_size.x,
                 view.map_size.y,
                 view.edge_fade,
                 if view.fog { 1.0 } else { 0.0 },
             ],
-            square: view.ground_square.map_or([0.0; 4], |square| {
-                [square.corner.x, square.corner.y, square.side, square.width]
-            }),
-            square_color: view.ground_square.map_or([0.0; 4], |square| {
-                let [r, g, b] = square.color;
-                [r, g, b, 1.0]
-            }),
             sight: [
                 view.sight_slant.x,
                 view.sight_slant.y,
-                view.ground_square.map_or(0.0, |square| square.height),
+                0.0,
                 if view.reach { 1.0 } else { 0.0 },
             ],
             wind: [view.wind.x, view.wind.y, view.wind_time, 0.0],
-            ring: view.ground_ring.map_or([0.0; 4], |ring| {
-                [ring.center.x, ring.center.y, ring.radius, ring.angle]
+            marks,
+            storm: view.snowstorm.map_or([0.0; 4], |storm| {
+                [
+                    storm.center.x,
+                    storm.center.y,
+                    storm.radius.max(0.01),
+                    storm.strength.clamp(0.0, 1.0),
+                ]
             }),
-            ring_color: view.ground_ring.map_or([0.0; 4], |ring| {
-                let [r, g, b] = ring.color;
-                [r, g, b, 1.0]
+            storm_flight: view.snowstorm.map_or([0.0; 4], |storm| {
+                [storm.ground, storm.age, storm.zoom, storm.flakes as f32]
             }),
         }
     }
@@ -566,13 +758,11 @@ impl GroundKey {
     /// The ground of `frame`, but by `view` and `light`.
     fn seen(frame: &SceneFrame, view: &SceneView, light: &SceneLight, changes: u64) -> Self {
         let mut uniforms = PropsUniforms::new(view, light);
-        uniforms.square = [0.0; 4];
-        uniforms.square_color = [0.0; 4];
-        uniforms.sight[2] = 0.0;
         uniforms.sight[3] = 0.0;
         uniforms.wind = [0.0; 4];
-        uniforms.ring = [0.0; 4];
-        uniforms.ring_color = [0.0; 4];
+        uniforms.marks = [[0.0; 4]; 3 * MAX_GROUND_MARKS];
+        uniforms.storm = [0.0; 4];
+        uniforms.storm_flight = [0.0; 4];
         let ground = frame
             .batches
             .iter()
@@ -711,6 +901,31 @@ impl GroundKey {
         }
     }
 
+    /// The ground to draw at once when nothing drawn shows this frame's view: the one the
+    /// camera goes to (`heading`), if that shows it, or else enough around it to show the way
+    /// there, so that the next frames need no other whole picture.
+    fn at_once(&self, heading: Option<&GroundKey>) -> GroundKey {
+        let Some(heading) = heading else {
+            return self.clone();
+        };
+        if self.covered_by(heading) {
+            return heading.clone();
+        }
+        match heading.reach_on(self) {
+            Some(reach) if reach > COVERED => self.widened(reach.min(AROUND_SPAN)),
+            _ => self.clone(),
+        }
+    }
+
+    /// Whether the picture of `page` is a good one of the ground around this frame's view.
+    fn amid(&self, page: &GroundKey) -> bool {
+        page.changes == self.changes
+            && page.uniforms.light_from_world == self.uniforms.light_from_world
+            && self
+                .reach_on(page)
+                .is_some_and(|reach| AROUND_FITS.contains(&reach))
+    }
+
     /// How many pixels of the picture of `page` lie across one of this frame's (its
     /// sharpness: under 1 it blurs).
     fn pixels_of(&self, page: &GroundKey) -> f32 {
@@ -756,26 +971,24 @@ impl Shift {
     }
 }
 
-/// How the ground's cache follows a frame (see [`Shown::plan`]).
+/// How the sharp picture of the ground follows a frame (see [`Shown::plan`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Redraw {
-    /// The sharp picture is the frame's ground, and the one around it is ready.
+    /// It is the frame's ground.
     Keep,
     /// The camera panned: the picture moves, and the ground is drawn where it does not
     /// reach.
     Shift(Shift),
-    /// A picture is drawn a band of rows a frame (see [`band_rows`]) and shows once whole.
-    /// While anything but a pan changes the view (a zoom, a turn, spreading lands) it is
-    /// the next sharp one: the last stays meanwhile, laid on the ground where it was
-    /// drawn, and beyond its edges the one around it shows.
+    /// Anything but a pan changes the view (a zoom, a turn, spreading lands): the next
+    /// picture is drawn a band of rows a frame (see [`band_rows`]) and shows once whole.
+    /// The last stays meanwhile, laid on the ground where it was drawn, and beyond its
+    /// edges the one around it shows.
     Band {
-        /// At rest: it is the picture around the view.
-        around: bool,
         /// Whatever was being drawn is given up.
         anew: bool,
     },
-    /// The sharp picture is drawn whole at once: there is nothing to show meanwhile (the
-    /// first frame, a jump).
+    /// The picture is drawn whole at once: there is nothing to show meanwhile (the first
+    /// frame, a jump).
     Full,
 }
 
@@ -793,7 +1006,7 @@ const AROUND_SPAN: f32 = 2.0;
 const COVERED: f32 = 1.004;
 
 /// How far out the view may lie on the picture around it before
-/// that is drawn anew at rest; just drawn it is `1.0 / AROUND_SPAN`.
+/// that is drawn anew; just drawn it is `1.0 / AROUND_SPAN`.
 const AROUND_FITS: std::ops::RangeInclusive<f32> = 0.3..=0.7;
 
 /// The sharp picture gives way to the one around it as the camera zooms out this many
@@ -814,7 +1027,12 @@ struct Drawing {
     ground: GroundKey,
     /// The next band to draw.
     band: u32,
-    around: bool,
+}
+
+impl Drawing {
+    fn new(ground: GroundKey) -> Self {
+        Self { ground, band: 0 }
+    }
 }
 
 /// What the pages of the ground's cache show.
@@ -824,33 +1042,21 @@ struct Shown {
     sharp: Option<GroundKey>,
     /// The ground of the picture around it.
     around: Option<GroundKey>,
-    drawing: Option<Drawing>,
+    /// The next of each, while it is being drawn.
+    next_sharp: Option<Drawing>,
+    next_around: Option<Drawing>,
 }
 
 impl Shown {
-    /// How the pages, `size` big, follow a frame whose ground is `key`. Whatever moves
-    /// keeps moving smoothly: but for a jump no frame bears the cost of a whole picture.
+    /// How the sharp picture, `size` big, follows a frame whose ground is `key`. Whatever
+    /// moves keeps moving smoothly: but for a jump no frame bears the cost of a whole
+    /// picture.
     fn plan(&self, key: &GroundKey, size: [u32; 2]) -> Redraw {
         let Some(sharp) = &self.sharp else {
             return Redraw::Full;
         };
         if sharp == key {
-            let ready = self.around.as_ref().is_some_and(|around| {
-                key.reach_on(around)
-                    .is_some_and(|reach| AROUND_FITS.contains(&reach))
-                    && around.changes == key.changes
-                    && around.uniforms.light_from_world == key.uniforms.light_from_world
-            });
-            if ready {
-                return Redraw::Keep;
-            }
-            let goes_on = self.drawing.as_ref().is_some_and(|drawing| {
-                drawing.around && drawing.ground == key.widened(AROUND_SPAN)
-            });
-            return Redraw::Band {
-                around: true,
-                anew: !goes_on,
-            };
+            return Redraw::Keep;
         }
         if let Some(shift) = key.shift_since(sharp, size) {
             return Redraw::Shift(shift);
@@ -861,35 +1067,41 @@ impl Shown {
         }
         // What is being drawn is of use unless the camera went far from it. (It may show
         // lands that spread since: they do so every frame, and it must get done.)
-        let of_use = self.drawing.as_ref().is_some_and(|drawing| {
-            !drawing.around
-                && key
-                    .reach_on(&drawing.ground)
-                    .is_some_and(|reach| reach <= AROUND_SPAN)
+        let of_use = self.next_sharp.as_ref().is_some_and(|drawing| {
+            key.reach_on(&drawing.ground)
+                .is_some_and(|reach| reach <= AROUND_SPAN)
         });
-        Redraw::Band {
-            around: false,
-            anew: !of_use,
+        Redraw::Band { anew: !of_use }
+    }
+
+    /// Whether the picture around the view of `key` needs another band while the sharp one
+    /// costs little (at rest, or in a pan: whatever the camera does next finds its
+    /// surroundings ready), and whether that begins it `anew`.
+    fn plan_around(&self, key: &GroundKey) -> Option<bool> {
+        if self.around.as_ref().is_some_and(|around| key.amid(around)) {
+            return None;
         }
+        let goes_on = (self.next_around.as_ref()).is_some_and(|next| key.amid(&next.ground));
+        Some(!goes_on)
     }
 }
 
 /// The ground as `fs_main` of `shaders/ground.wgsl` last drew it (see Cache there), in pages
-/// the size of the 3D layer: two for the sharp picture, one showing the last while the next
-/// is drawn into the other, and one for the ground around the view. The pages keep colors
-/// only: the ground's mesh gives the depth as it is shown.
+/// the size of the 3D layer: two for the sharp picture and two for the ground around the
+/// view, one of each showing the last while the next is drawn into the other. They keep
+/// colors only: the ground's mesh gives the depth as it is shown. One sample a pixel is
+/// enough for the ground, which has no edges but its hills' against the ground behind them.
 struct GroundCache {
     size: [u32; 2],
-    pages: [GroundPage; 2],
-    around: wgpu::TextureView,
-    /// The multisampled colors drawn into and resolved into a page: it keeps a picture's
-    /// bands from frame to frame, so nothing else may draw into it meanwhile. `None`
-    /// without multisampling.
-    scratch: Option<wgpu::TextureView>,
+    sharp: [wgpu::TextureView; 2],
+    around: [wgpu::TextureView; 2],
+    /// Each sharp page with each one around (`[sharp][around]`), the uniforms and the
+    /// sampler, for `fs_cover` and `fs_shift` (group 1).
+    bind_groups: [[wgpu::BindGroup; 2]; 2],
     /// Their [`PageUniforms`].
     uniforms: wgpu::Buffer,
-    /// Which page shows the sharp picture.
-    front: usize,
+    /// Which of the sharp pages and which of those around show.
+    front: [usize; 2],
     shown: Shown,
 }
 
@@ -908,39 +1120,32 @@ struct PageUniforms {
     layer: [f32; 4],
 }
 
-struct GroundPage {
-    /// The resolved color, single-sampled.
-    color: wgpu::TextureView,
-    /// It with the page around, the uniforms and the sampler, for `fs_cover` and
-    /// `fs_shift` (group 1).
-    bind_group: wgpu::BindGroup,
-}
-
 impl GroundCache {
     fn new(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         color_format: wgpu::TextureFormat,
-        samples: u32,
         size: [u32; 2],
     ) -> Self {
-        let around = create_texture_view(device, "ground around", color_format, 1, size);
+        let pages = |label| {
+            [0; 2].map(|_: usize| create_texture_view(device, label, color_format, 1, size))
+        };
+        let (sharp, around) = (pages("ground cache"), pages("ground around"));
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ground cache pages"),
             size: std::mem::size_of::<PageUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let page = || {
-            let color = create_texture_view(device, "ground cache", color_format, 1, size);
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = |sharp: &wgpu::TextureView, around: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ground cache"),
                 layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&color),
+                        resource: wgpu::BindingResource::TextureView(sharp),
                     },
                     wgpu::BindGroupEntry {
                         binding: 8,
@@ -952,28 +1157,48 @@ impl GroundCache {
                     },
                     wgpu::BindGroupEntry {
                         binding: 10,
-                        resource: wgpu::BindingResource::TextureView(&around),
+                        resource: wgpu::BindingResource::TextureView(around),
                     },
                 ],
-            });
-            GroundPage { color, bind_group }
+            })
         };
+        let bind_groups =
+            [0, 1].map(|s: usize| [0, 1].map(|a: usize| bind_group(&sharp[s], &around[a])));
         Self {
             size,
-            pages: [page(), page()],
-            scratch: (samples > 1).then(|| {
-                create_texture_view(device, "ground cache scratch", color_format, samples, size)
-            }),
+            sharp,
             around,
+            bind_groups,
             uniforms,
-            front: 0,
+            front: [0; 2],
             shown: Shown::default(),
         }
     }
 
-    /// The page that shows the sharp picture.
-    fn front(&self) -> &GroundPage {
-        &self.pages[self.front]
+    /// The pages that show.
+    fn showing(&self) -> &wgpu::BindGroup {
+        &self.bind_groups[self.front[0]][self.front[1]]
+    }
+
+    /// The sharp page to draw the next picture into, and the one around.
+    fn next_sharp(&self) -> &wgpu::TextureView {
+        &self.sharp[1 - self.front[0]]
+    }
+
+    fn next_around(&self) -> &wgpu::TextureView {
+        &self.around[1 - self.front[1]]
+    }
+
+    /// Shows the sharp page just drawn, which holds `ground`.
+    fn show_sharp(&mut self, ground: GroundKey) {
+        self.front[0] = 1 - self.front[0];
+        self.shown.sharp = Some(ground);
+    }
+
+    /// The same for the page around.
+    fn show_around(&mut self, ground: GroundKey) {
+        self.front[1] = 1 - self.front[1];
+        self.shown.around = Some(ground);
     }
 
     /// The uniforms to show the pages with in a frame whose ground is `key`, moving the
@@ -1004,8 +1229,7 @@ impl GroundCache {
     }
 }
 
-/// A 2D texture to draw into, `size` big; a single-sampled color (a page) is read from
-/// too.
+/// A 2D texture to draw into, `size` big; a color is read from, too.
 fn create_texture_view(
     device: &wgpu::Device,
     label: &str,
@@ -1013,10 +1237,17 @@ fn create_texture_view(
     samples: u32,
     size: [u32; 2],
 ) -> wgpu::TextureView {
-    let usage = if samples > 1 || format == DEPTH_FORMAT {
+    let usage = if format == DEPTH_FORMAT {
         wgpu::TextureUsages::RENDER_ATTACHMENT
     } else {
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+    };
+    // Tests read the pictures back.
+    #[cfg(test)]
+    let usage = if samples > 1 {
+        usage
+    } else {
+        usage | wgpu::TextureUsages::COPY_SRC
     };
     device
         .create_texture(&wgpu::TextureDescriptor {
@@ -1036,20 +1267,24 @@ fn create_texture_view(
         .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-/// A pass that draws the ground into a page of its cache: `color` and what it resolves into.
-fn begin_page_pass<'encoder>(
+/// A pass that draws into `color`; what `depth` holds is of no use after it.
+fn begin_pass<'encoder>(
     encoder: &'encoder mut wgpu::CommandEncoder,
-    (color, resolve_target): (&wgpu::TextureView, Option<&wgpu::TextureView>),
-    ops: wgpu::Operations<wgpu::Color>,
+    label: &str,
+    color: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
     depth: &wgpu::TextureView,
 ) -> wgpu::RenderPass<'encoder> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("ground cache pass"),
+        label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: color,
             depth_slice: None,
-            resolve_target,
-            ops,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
         })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth,
@@ -1063,16 +1298,87 @@ fn begin_page_pass<'encoder>(
     })
 }
 
+/// A camera's uniforms with their bind group.
+struct Camera {
+    uniforms: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
 /// The ground's own look (`fs_main` of `shaders/ground.wgsl`), as it is drawn into its cache.
 struct GroundDraw<'a> {
     pipeline: &'a wgpu::RenderPipeline,
+    shift_pipeline: &'a wgpu::RenderPipeline,
     detail: &'a wgpu::BindGroup,
     instances: &'a wgpu::Buffer,
     models: &'a [Option<GpuModel>],
     frame: &'a SceneFrame,
+    queue: &'a wgpu::Queue,
+    /// The pages' depth.
+    depth: &'a wgpu::TextureView,
+    size: [u32; 2],
 }
 
 impl GroundDraw<'_> {
+    /// Draws `ground` into `page`, whole or, with a shift, where `moved` (the pages shown)
+    /// leaves it bare.
+    fn page(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &Camera,
+        ground: &GroundKey,
+        page: &wgpu::TextureView,
+        moved: Option<(Shift, &wgpu::BindGroup)>,
+    ) {
+        let [width, height] = self.size;
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        let mut pass = self.begin(encoder, camera, ground, page, clear);
+        match moved {
+            Some((shift, shown)) => {
+                pass.set_pipeline(self.shift_pipeline);
+                pass.set_bind_group(1, shown, &[]);
+                pass.draw(0..3, 0..1);
+                self.draw(&mut pass, &shift.exposed(self.size));
+            }
+            None => self.draw(&mut pass, &[[0, 0, width, height]]),
+        }
+    }
+
+    /// Draws the next band of `drawing` into `page`; true once that is whole.
+    fn band(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &Camera,
+        drawing: &mut Drawing,
+        page: &wgpu::TextureView,
+    ) -> bool {
+        let load = if drawing.band == 0 {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        // Each band is drawn whole within its rows: no depth carries over.
+        let mut pass = self.begin(encoder, camera, &drawing.ground, page, load);
+        let (y, rows) = band_rows(self.size[1], drawing.band);
+        self.draw(&mut pass, &[[0, y, self.size[0], rows]]);
+        drawing.band += 1;
+        drawing.band == PAGE_BANDS
+    }
+
+    fn begin<'encoder>(
+        &self,
+        encoder: &'encoder mut wgpu::CommandEncoder,
+        camera: &Camera,
+        ground: &GroundKey,
+        page: &wgpu::TextureView,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> wgpu::RenderPass<'encoder> {
+        let seen = bytemuck::bytes_of(&ground.uniforms);
+        self.queue.write_buffer(&camera.uniforms, 0, seen);
+        let mut pass = begin_pass(encoder, "ground cache pass", page, load, self.depth);
+        pass.set_bind_group(0, &camera.bind_group, &[]);
+        pass
+    }
+
     /// Draws it within each of `areas` (x, y, width, height; empty ones nothing); the
     /// pass's group 0 tells the camera.
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, areas: &[[u32; 4]]) {
@@ -1120,6 +1426,12 @@ fn light_vector(light: &SceneLight) -> [f32; 4] {
     [direction.x, direction.y, direction.z, light.ambient]
 }
 
+/// The light's color, and the rim's strength.
+fn surface(light: &SceneLight) -> [f32; 4] {
+    let [r, g, b] = light.color.to_array();
+    [r, g, b, light.rim]
+}
+
 struct GpuPart {
     indices: Range<u32>,
     texture: Rc<wgpu::BindGroup>,
@@ -1133,12 +1445,26 @@ struct GpuModel {
     baked: bool,
 }
 
+/// The 3D layer's image and what it is drawn with. The ground and what stands on it are
+/// drawn apart: only the things have edges to smooth, and four samples of every pixel of the
+/// bare ground would cost more than all the rest.
 struct SceneTarget {
     size: [u32; 2],
-    /// Multisampled color, resolved into `resolve`; `None` without multisampling.
-    multisampled: Option<wgpu::TextureView>,
-    resolve: wgpu::TextureView,
-    depth: wgpu::TextureView,
+    /// The things alone, premultiplied, with all their samples; and as `shaders/things.wgsl`
+    /// reads them.
+    things: wgpu::TextureView,
+    things_bind_group: wgpu::BindGroup,
+    things_depth: wgpu::TextureView,
+    /// Silhouettes of the figures with light about them, a channel each; and as
+    /// `shaders/glow.wgsl` reads them, with the lights.
+    bodies: wgpu::TextureView,
+    halo_bind_group: wgpu::BindGroup,
+    /// The image: the ground with the things over it.
+    layer: wgpu::TextureView,
+    /// The image of what stands in front of it all (see [`SceneFrame::begin_front`]).
+    front: wgpu::TextureView,
+    /// The ground's own depth, single-sampled; for the pages of its cache too.
+    ground_depth: wgpu::TextureView,
 }
 
 pub struct SceneRenderer {
@@ -1146,12 +1472,26 @@ pub struct SceneRenderer {
     samples: u32,
     skinned_pipeline: wgpu::RenderPipeline,
     props_pipeline: wgpu::RenderPipeline,
+    /// The ground's own look, into its cache.
     ground_pipeline: wgpu::RenderPipeline,
+    /// The ground's mesh among the things: their depth only (`fs_hides`).
+    hiding_pipeline: wgpu::RenderPipeline,
     /// The ground's mesh with its look from its cache and the frame's overlays
     /// (`fs_cover`).
     cover_pipeline: wgpu::RenderPipeline,
     /// Moves the ground's cache from page to page as the camera pans (`fs_shift`).
     shift_pipeline: wgpu::RenderPipeline,
+    /// The flying snow, over everything else.
+    snowfall_pipeline: wgpu::RenderPipeline,
+    /// Lays the things over the ground.
+    things_pipeline: wgpu::RenderPipeline,
+    things_layout: wgpu::BindGroupLayout,
+    /// The silhouettes of the figures with light about them, a pipeline for each channel,
+    /// and that light.
+    body_pipelines: [wgpu::RenderPipeline; MAX_HALOS],
+    halo_pipeline: wgpu::RenderPipeline,
+    halo_layout: wgpu::BindGroupLayout,
+    halo_uniforms: wgpu::Buffer,
     cover_layout: wgpu::BindGroupLayout,
     /// Reads a page of the ground's cache where it was drawn by another camera.
     cache_sampler: wgpu::Sampler,
@@ -1180,12 +1520,16 @@ pub struct SceneRenderer {
     props_layout: wgpu::BindGroupLayout,
     props_uniforms: wgpu::Buffer,
     props_bind_group: wgpu::BindGroup,
-    /// The same for the camera a page of the ground's cache is drawn by.
-    page_uniforms: wgpu::Buffer,
-    page_bind_group: wgpu::BindGroup,
+    /// The same for the cameras a sharp page of the ground's cache and one around the view
+    /// are drawn by.
+    sharp_camera: Camera,
+    around_camera: Camera,
     /// What the player has seen of the map and what is within reach on it, a pair of
     /// bytes a tile (see [`SceneRenderer::set_sight`]); 1x1 until a map sets it.
     sight: wgpu::Texture,
+    /// The picture of the ground's round marks (see [`SceneRenderer::set_ground_mark`]);
+    /// 1x1 and clear until it is set.
+    mark: wgpu::Texture,
     sight_sampler: wgpu::Sampler,
     instance_buffer: wgpu::Buffer,
     /// Instances the instance buffer holds.
@@ -1202,8 +1546,8 @@ pub struct SceneRenderer {
 
 impl SceneRenderer {
     /// `color_format` is the composited target's format (the surface's, so the UI can
-    /// sample it like its other textures); `samples` is 1 or a count the adapter supports
-    /// for `color_format` and [`DEPTH_FORMAT`].
+    /// sample it like its other textures); `samples` is [`PREFERRED_SAMPLES`] if the adapter
+    /// supports as many for `color_format` and [`DEPTH_FORMAT`], or 1.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1224,7 +1568,7 @@ impl SceneRenderer {
                 count: None,
             }],
         });
-        // The frame's uniforms, and the sight map with its sampler.
+        // The frame's uniforms, the sight map with its sampler, the round marks' picture.
         let props_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scenery frame layout"),
             entries: &[
@@ -1242,7 +1586,7 @@ impl SceneRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -1252,8 +1596,18 @@ impl SceneRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -1291,8 +1645,9 @@ impl SceneRenderer {
             6 => Float32x4,
         ];
         // The scenery reads the same vertices without their joints, plus one instance
-        // (four matrix columns, a tint and the wind's hold) per copy. Where a figure's
-        // vertex has its weights, a plant's has its strand (see `create_plant_model`).
+        // (four matrix columns, a tint, the wind's hold and the snow) per copy. Where a
+        // figure's vertex has its weights, a plant's has its strand (see
+        // `create_plant_model`).
         let [position, normal, color, uv, texture_weight] = wgpu::vertex_attr_array![
             0 => Float32x3,
             1 => Float32x3,
@@ -1313,21 +1668,38 @@ impl SceneRenderer {
             8 => Float32x4,
             9 => Float32x4,
             10 => Float32x4,
+            12 => Float32x4,
         ];
-        let skinned_pipeline = create_pipeline(
-            device,
-            "skinned",
-            include_str!("../../../shaders/skinned.wgsl"),
-            "fs_main",
-            &[&uniform_layout, &texture_layout],
-            &[wgpu::VertexBufferLayout {
-                array_stride: vertex_stride,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &skinned_attributes,
-            }],
-            color_format,
-            samples,
-        );
+        let opaque = wgpu::ColorTargetState {
+            format: color_format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let skinned = |label: &str, fragment: &str, color: wgpu::ColorTargetState, samples| {
+            create_pipeline(
+                device,
+                label,
+                include_str!("../../../shaders/skinned.wgsl"),
+                fragment,
+                &[&uniform_layout, &texture_layout],
+                &[wgpu::VertexBufferLayout {
+                    array_stride: vertex_stride,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &skinned_attributes,
+                }],
+                color,
+                samples,
+            )
+        };
+        let skinned_pipeline = skinned("skinned", "fs_main", opaque.clone(), samples);
+        let body_pipelines = [wgpu::ColorWrites::RED, wgpu::ColorWrites::GREEN].map(|channel| {
+            let bodies = wgpu::ColorTargetState {
+                format: BODIES_FORMAT,
+                blend: None,
+                write_mask: channel,
+            };
+            skinned("silhouettes", "fs_silhouette", bodies, 1)
+        });
         let props_source = include_str!("../../../shaders/props.wgsl");
         #[cfg(test)]
         let props_source = &shader_as_it_is("props.wgsl", props_source);
@@ -1349,7 +1721,7 @@ impl SceneRenderer {
                     attributes: &instance_attributes,
                 },
             ],
-            color_format,
+            opaque.clone(),
             samples,
         );
 
@@ -1376,7 +1748,20 @@ impl SceneRenderer {
             "fs_main",
             &[&props_layout, &texture_layout, &detail_layout],
             &ground_buffers,
-            color_format,
+            opaque.clone(),
+            1,
+        );
+        let hiding_pipeline = create_pipeline(
+            device,
+            "ground among the things",
+            ground_source,
+            "fs_hides",
+            &[&props_layout],
+            &ground_buffers,
+            wgpu::ColorTargetState {
+                write_mask: wgpu::ColorWrites::empty(),
+                ..opaque.clone()
+            },
             samples,
         );
         let cover_layout = create_cover_layout(device);
@@ -1393,13 +1778,61 @@ impl SceneRenderer {
             "fs_cover",
             &[&props_layout, &cover_layout, &detail_layout],
             &ground_buffers,
-            color_format,
-            samples,
+            opaque.clone(),
+            1,
         );
-        let shift_pipeline = create_shift_pipeline(
+        let shift_pipeline = create_screen_pipeline(
             device,
+            "ground shift",
             ground_source,
+            ["vs_cover", "fs_shift"],
             &[&props_layout, &cover_layout],
+            color_format,
+            None,
+        );
+        let things_layout = create_things_layout(device, samples);
+        let things_pipeline = create_screen_pipeline(
+            device,
+            "things over the ground",
+            include_str!("../../../shaders/things.wgsl"),
+            [
+                "vs_main",
+                if samples > 1 {
+                    "fs_sampled"
+                } else {
+                    "fs_plain"
+                },
+            ],
+            &[&things_layout],
+            color_format,
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        );
+        let halo_layout = create_halo_layout(device);
+        let halo_source = include_str!("../../../shaders/glow.wgsl");
+        #[cfg(test)]
+        let halo_source = &shader_as_it_is("glow.wgsl", halo_source);
+        let halo_pipeline = create_screen_pipeline(
+            device,
+            "light about figures",
+            halo_source,
+            ["vs_main", "fs_main"],
+            &[&halo_layout],
+            color_format,
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        );
+        let halo_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lights about figures"),
+            size: (std::mem::size_of::<HaloUniforms>() * MAX_HALOS) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let snowfall_source = include_str!("../../../shaders/snowfall.wgsl");
+        #[cfg(test)]
+        let snowfall_source = &shader_as_it_is("snowfall.wgsl", snowfall_source);
+        let snowfall_pipeline = create_snowfall_pipeline(
+            device,
+            snowfall_source,
+            &props_layout,
             color_format,
             samples,
         );
@@ -1417,24 +1850,41 @@ impl SceneRenderer {
                 mapped_at_creation: false,
             })
         };
-        // Linear between tile middles, so the edge of what was seen is soft.
+        // Linear between tile middles, so the edge of what was seen is soft; and between
+        // the sizes of the round marks' picture.
         let sight_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sight sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let sight = create_sight(device, queue, [1, 1], &[[u8::MAX, 0]]);
+        let mark = create_mark(device, queue, &RgbaImage::solid(1, 1, [0; 4]));
+        let pictures = [&sight, &mark];
         let frame_binding = |uniforms: &wgpu::Buffer| {
-            create_props_bind_group(device, &props_layout, uniforms, &sight, &sight_sampler)
+            create_props_bind_group(device, &props_layout, uniforms, pictures, &sight_sampler)
         };
         let props_uniforms = frame_uniforms();
         let props_bind_group = frame_binding(&props_uniforms);
-        let page_uniforms = frame_uniforms();
-        let page_bind_group = frame_binding(&page_uniforms);
+        let camera = || {
+            let uniforms = frame_uniforms();
+            let bind_group = frame_binding(&uniforms);
+            Camera {
+                uniforms,
+                bind_group,
+            }
+        };
+        let (sharp_camera, around_camera) = (camera(), camera());
         let instance_capacity = 256;
         let instance_buffer = create_instance_buffer(device, instance_capacity);
-        let target = SceneTarget::new(device, color_format, samples, [1, 1]);
+        let parts = TargetParts {
+            things_layout: &things_layout,
+            halo_layout: &halo_layout,
+            halo_uniforms: &halo_uniforms,
+            sampler: &sight_sampler,
+        };
+        let target = SceneTarget::new(device, &parts, color_format, samples, [1, 1]);
         // Texture coordinates outside 0..1 repeat, as FBX textures wrap by default.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("model texture sampler"),
@@ -1460,8 +1910,16 @@ impl SceneRenderer {
             skinned_pipeline,
             props_pipeline,
             ground_pipeline,
+            hiding_pipeline,
             cover_pipeline,
             shift_pipeline,
+            snowfall_pipeline,
+            things_pipeline,
+            things_layout,
+            body_pipelines,
+            halo_pipeline,
+            halo_layout,
+            halo_uniforms,
             cover_layout,
             cache_sampler,
             detail_layout,
@@ -1479,9 +1937,10 @@ impl SceneRenderer {
             props_layout,
             props_uniforms,
             props_bind_group,
-            page_uniforms,
-            page_bind_group,
+            sharp_camera,
+            around_camera,
             sight,
+            mark,
             sight_sampler,
             instance_buffer,
             instance_capacity,
@@ -1494,13 +1953,15 @@ impl SceneRenderer {
         }
     }
 
-    /// Uploads a skinned model (a figure); the slot of a released model is reused.
+    /// Uploads a skinned model (a figure); the slot of a released model is reused. The
+    /// error says why it cannot be uploaded (see [`check_model_size`]), as with the other
+    /// kinds of models.
     pub fn create_model(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         model: &SkinnedModel,
-    ) -> ModelId {
+    ) -> Result<ModelId, String> {
         self.upload(device, queue, model, model.vertices(), false)
     }
 
@@ -1511,7 +1972,7 @@ impl SceneRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         model: &SkinnedModel,
-    ) -> ModelId {
+    ) -> Result<ModelId, String> {
         self.upload(device, queue, model, &model.rest_pose_vertices(), true)
     }
 
@@ -1522,7 +1983,7 @@ impl SceneRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         model: &SkinnedModel,
-    ) -> ModelId {
+    ) -> Result<ModelId, String> {
         let mut vertices = model.rest_pose_vertices();
         let strands = model.strands(&vertices);
         for (vertex, strand) in vertices.iter_mut().zip(strands) {
@@ -1538,7 +1999,12 @@ impl SceneRenderer {
         model: &SkinnedModel,
         vertices: &[SkinnedVertex],
         baked: bool,
-    ) -> ModelId {
+    ) -> Result<ModelId, String> {
+        check_model_size(
+            vertices.len(),
+            model.indices().len(),
+            device.limits().max_buffer_size,
+        )?;
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("model vertices"),
             contents: bytemuck::cast_slice(vertices),
@@ -1567,7 +2033,7 @@ impl SceneRenderer {
             baked,
         };
         self.ground_changes += 1;
-        match self.models.iter().position(Option::is_none) {
+        Ok(match self.models.iter().position(Option::is_none) {
             Some(slot) => {
                 self.models[slot] = Some(gpu);
                 ModelId(slot)
@@ -1576,7 +2042,7 @@ impl SceneRenderer {
                 self.models.push(Some(gpu));
                 ModelId(self.models.len() - 1)
             }
-        }
+        })
     }
 
     /// The bind group of `texture`, shared with every model that uses the same key.
@@ -1614,24 +2080,23 @@ impl SceneRenderer {
         check_ground_detail(detail)?;
         let started = std::time::Instant::now();
         // Mip chains for every color and normal map, built side by side.
-        let (colors, mut normals): (Vec<Vec<RgbaImage>>, Vec<Vec<RgbaImage>>) =
-            std::thread::scope(|scope| {
-                let workers: Vec<_> = detail
-                    .layers
-                    .iter()
-                    .map(|layer| {
-                        scope.spawn(move || (mip_chain(layer.color), mip_chain(layer.normal)))
-                    })
-                    .collect();
-                workers
-                    .into_iter()
-                    .map(|worker| worker.join().map_err(|_| "a mip chain failed".to_string()))
-                    .collect::<Result<Vec<_>, String>>()
-            })?
-            .into_iter()
-            .unzip();
-        // The fine textures lie after the layers' normals in their array.
-        normals.extend(detail.fine.into_iter().flatten().map(mip_chain));
+        let layers = (detail.layers.iter()).map(|layer| (layer.color, layer.normal));
+        let mut colors: Vec<Vec<RgbaImage>> = Vec::new();
+        let mut normals: Vec<Vec<RgbaImage>> = Vec::new();
+        for (color, normal) in std::thread::scope(|scope| {
+            let workers: Vec<_> = layers
+                .map(|(color, normal)| scope.spawn(|| (mip_chain(color), mip_chain(normal))))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().map_err(|_| "a mip chain failed".to_string()))
+                .collect::<Result<Vec<_>, String>>()
+        })? {
+            colors.push(color);
+            normals.push(normal);
+        }
+        // The fine texture lies after the layers' normals in their array.
+        normals.extend(detail.fine.map(mip_chain));
         let array_view = |texture: &wgpu::Texture| {
             texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -1859,7 +2324,17 @@ impl SceneRenderer {
     /// The composited image as it was last drawn (its format must be RGBA).
     #[cfg(test)]
     pub fn read_target(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> RgbaImage {
-        let [width, height] = self.target.size;
+        Self::read_texture(self.target.layer.texture(), device, queue)
+    }
+
+    /// The pixels of `texture` (its format must be RGBA).
+    #[cfg(test)]
+    pub fn read_texture(
+        texture: &wgpu::Texture,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> RgbaImage {
+        let [width, height] = [texture.width(), texture.height()];
         let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("3D layer readback"),
@@ -1868,7 +2343,6 @@ impl SceneRenderer {
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        let texture = self.target.resolve.texture();
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -1925,18 +2399,38 @@ impl SceneRenderer {
         }
         check_sight(size, tiles)?;
         self.sight = create_sight(device, queue, size, tiles);
+        self.bind_frame(device);
+        Ok(())
+    }
+
+    /// Sets the picture of the ground's round marks (see [`GroundMark`]), linear: red, how
+    /// much of a mark's color shows; green, how much of the shade under it; blue, which of
+    /// its colors, from 0 for the one within to 255 for the one at its rim.
+    pub fn set_ground_mark(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        picture: &RgbaImage,
+    ) {
+        self.mark = create_mark(device, queue, picture);
+        self.bind_frame(device);
+    }
+
+    /// Makes the frame's bind groups anew after one of their pictures was replaced.
+    fn bind_frame(&mut self, device: &wgpu::Device) {
         let binding = |uniforms: &wgpu::Buffer| {
             create_props_bind_group(
                 device,
                 &self.props_layout,
                 uniforms,
-                &self.sight,
+                [&self.sight, &self.mark],
                 &self.sight_sampler,
             )
         };
         self.props_bind_group = binding(&self.props_uniforms);
-        self.page_bind_group = binding(&self.page_uniforms);
-        Ok(())
+        for camera in [&mut self.sharp_camera, &mut self.around_camera] {
+            camera.bind_group = binding(&camera.uniforms);
+        }
     }
 
     /// Rewrites the sight map set by [`Self::set_sight`] in place (`tiles` is the same
@@ -1975,13 +2469,25 @@ impl SceneRenderer {
         if self.target.size == size {
             return false;
         }
-        self.target = SceneTarget::new(device, self.color_format, self.samples, size);
+        let parts = TargetParts {
+            things_layout: &self.things_layout,
+            halo_layout: &self.halo_layout,
+            halo_uniforms: &self.halo_uniforms,
+            sampler: &self.sight_sampler,
+        };
+        self.target = SceneTarget::new(device, &parts, self.color_format, self.samples, size);
         true
     }
 
     /// The composited image (single-sampled, premultiplied alpha).
     pub fn target_view(&self) -> &wgpu::TextureView {
-        &self.target.resolve
+        &self.target.layer
+    }
+
+    /// The image of what stands in front (see [`SceneFrame::begin_front`]); only a frame
+    /// with something there draws it anew.
+    pub fn front_view(&self) -> &wgpu::TextureView {
+        &self.target.front
     }
 
     /// Clears the target and draws `frame` into it: the scenery, then the figures. Call
@@ -2000,50 +2506,20 @@ impl SceneRenderer {
             self.update_ground_cache(target.device, target.queue, encoder, frame);
         }
         let scene = &self.target;
-        let cache = self.ground_cache.as_ref().filter(|_| cached);
-        let (view, resolve_target) = match &scene.multisampled {
-            Some(multisampled) => (multisampled, Some(&scene.resolve)),
-            None => (&scene.resolve, None),
-        };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("3D layer pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    // Only the resolved image is needed afterwards.
-                    store: if resolve_target.is_some() {
-                        wgpu::StoreOp::Discard
-                    } else {
-                        wgpu::StoreOp::Store
-                    },
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &scene.depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
-
-        if let (Some(cache), Some(detail)) = (cache, &self.detail) {
-            // The ground's mesh, its look from the cache (see `fs_cover`): the mesh costs
-            // little without its own look, and gives exact depth at every sample.
-            pass.set_pipeline(&self.cover_pipeline);
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        // The things on their own, hidden by the ground where they stand in it.
+        let things = &scene.things;
+        let mut pass = begin_pass(encoder, "things pass", things, clear, &scene.things_depth);
+        if cached {
+            pass.set_pipeline(&self.hiding_pipeline);
             pass.set_bind_group(0, &self.props_bind_group, &[]);
-            pass.set_bind_group(1, &cache.front().bind_group, &[]);
-            pass.set_bind_group(2, detail, &[]);
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
             draw_ground(&mut pass, &self.models, frame, false);
         }
         if !frame.batches.is_empty() {
-            let mut ground_bound = None;
+            pass.set_pipeline(&self.props_pipeline);
+            pass.set_bind_group(0, &self.props_bind_group, &[]);
+            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
             for batch in &frame.batches {
                 if cached && batch.ground {
                     continue;
@@ -2053,19 +2529,6 @@ impl SceneRenderer {
                 };
                 if !model.baked {
                     continue;
-                }
-                let detail = self.detail.as_ref().filter(|_| batch.ground);
-                if ground_bound != Some(detail.is_some()) {
-                    match detail {
-                        Some(detail) => {
-                            pass.set_pipeline(&self.ground_pipeline);
-                            pass.set_bind_group(2, detail, &[]);
-                        }
-                        None => pass.set_pipeline(&self.props_pipeline),
-                    }
-                    pass.set_bind_group(0, &self.props_bind_group, &[]);
-                    pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-                    ground_bound = Some(detail.is_some());
                 }
                 pass.set_vertex_buffer(0, model.vertices.slice(..));
                 pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -2077,11 +2540,92 @@ impl SceneRenderer {
         }
 
         pass.set_pipeline(&self.skinned_pipeline);
+        self.draw_skinned(&mut pass, frame, 0..frame.front_from());
+
+        // Over all the rest, which hides what flies behind it. The storm's uniforms go up
+        // with the scenery's.
+        let storm = frame.view.snowstorm.filter(|storm| storm.strength > 0.0);
+        if let Some(storm) = storm.filter(|_| !frame.batches.is_empty()) {
+            pass.set_pipeline(&self.snowfall_pipeline);
+            pass.set_bind_group(0, &self.props_bind_group, &[]);
+            pass.draw(0..6, 0..storm.flakes);
+        }
+        drop(pass);
+
+        // The figures with light about them once more, only where they are.
+        let halos = self.upload_halos(target.queue, frame);
+        if halos > 0 {
+            let depth = &scene.ground_depth;
+            let mut pass = begin_pass(encoder, "silhouettes pass", &scene.bodies, clear, depth);
+            for ((index, _), pipeline) in frame.halos().zip(&self.body_pipelines) {
+                pass.set_pipeline(pipeline);
+                self.draw_skinned(&mut pass, frame, index..index + 1);
+            }
+        }
+
+        // The ground, the things over it, and the light about figures.
+        let layer = &scene.layer;
+        let mut pass = begin_pass(encoder, "3D layer pass", layer, clear, &scene.ground_depth);
+        let cache = self.ground_cache.as_ref().filter(|_| cached);
+        if let (Some(cache), Some(detail)) = (cache, &self.detail) {
+            // The ground's mesh, its look from the cache (see `fs_cover`).
+            pass.set_pipeline(&self.cover_pipeline);
+            pass.set_bind_group(0, &self.props_bind_group, &[]);
+            pass.set_bind_group(1, cache.showing(), &[]);
+            pass.set_bind_group(2, detail, &[]);
+            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+            draw_ground(&mut pass, &self.models, frame, false);
+        }
+        pass.set_pipeline(&self.things_pipeline);
+        pass.set_bind_group(0, &scene.things_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        if halos > 0 {
+            pass.set_pipeline(&self.halo_pipeline);
+            pass.set_bind_group(0, &scene.halo_bind_group, &[]);
+            pass.draw(0..6, 0..halos);
+        }
+        drop(pass);
+
+        // What stands in front, through the same targets into its own picture.
+        if frame.front.is_some() {
+            let mut pass = begin_pass(encoder, "front pass", things, clear, &scene.things_depth);
+            pass.set_pipeline(&self.skinned_pipeline);
+            self.draw_skinned(&mut pass, frame, frame.front_from()..frame.draws.len());
+            drop(pass);
+            let depth = &scene.ground_depth;
+            let mut pass = begin_pass(encoder, "3D front pass", &scene.front, clear, depth);
+            pass.set_pipeline(&self.things_pipeline);
+            pass.set_bind_group(0, &scene.things_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// Writes the lights about `frame`'s figures; how many there are.
+    fn upload_halos(&self, queue: &wgpu::Queue, frame: &SceneFrame) -> u32 {
+        let mut lights = [HaloUniforms::zeroed(); MAX_HALOS];
+        let mut count = 0;
+        for (light, (_, halo)) in lights.iter_mut().zip(frame.halos()) {
+            *light = HaloUniforms::new(&halo, count, self.target.size);
+            count += 1;
+        }
+        if count > 0 {
+            queue.write_buffer(&self.halo_uniforms, 0, bytemuck::bytes_of(&lights));
+        }
+        count as u32
+    }
+
+    /// Draws the skinned models `which` of `frame`'s, with the pipeline that is set.
+    fn draw_skinned(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: &SceneFrame,
+        which: Range<usize>,
+    ) {
         for (index, draw) in frame.draws.iter().enumerate() {
             let Some(Some(model)) = self.models.get(draw.model.0) else {
                 continue;
             };
-            if model.baked {
+            if model.baked || !which.contains(&index) {
                 continue;
             }
             let offset = (index as u64 * self.stride) as u32;
@@ -2116,7 +2660,6 @@ impl SceneRenderer {
                 &self.cover_layout,
                 &self.cache_sampler,
                 self.color_format,
-                self.samples,
                 size,
             ));
         }
@@ -2126,98 +2669,54 @@ impl SceneRenderer {
         };
         let ground = GroundDraw {
             pipeline: &self.ground_pipeline,
+            shift_pipeline: &self.shift_pipeline,
             detail,
             instances: &self.instance_buffer,
             models: &self.models,
             frame,
+            queue,
+            depth: &self.target.ground_depth,
+            size,
         };
-        let plan = cache.shown.plan(&key, cache.size);
+        let plan = cache.shown.plan(&key, size);
         let heading = GroundKey::heading(frame, self.ground_changes);
         let heading = heading.as_ref();
-        let whole = |ground: GroundKey| Drawing {
-            ground,
-            band: 0,
-            around: false,
-        };
-        // Whatever else was being drawn is out of date.
-        let going_on = cache.shown.drawing.take();
-        let (drawing, shift) = match plan {
-            Redraw::Keep => (None, None),
-            Redraw::Shift(shift) => (Some(whole(key.clone())), Some(shift)),
+        // Whatever sharp picture was being drawn is out of date, unless it goes on.
+        let next = cache.shown.next_sharp.take();
+        let camera = &self.sharp_camera;
+        let mut shift = None;
+        match plan {
+            Redraw::Keep => {}
+            Redraw::Shift(moved) => {
+                let from = Some((moved, cache.showing()));
+                ground.page(encoder, camera, &key, cache.next_sharp(), from);
+                cache.show_sharp(key.clone());
+                shift = Some(moved);
+            }
             Redraw::Full => {
-                let ahead = heading.filter(|heading| key.covered_by(heading));
-                (Some(whole(ahead.unwrap_or(&key).clone())), None)
+                let whole = key.at_once(heading);
+                ground.page(encoder, camera, &whole, cache.next_sharp(), None);
+                cache.show_sharp(whole);
             }
-            Redraw::Band { around, anew } => {
-                let drawing = going_on.filter(|_| !anew).unwrap_or_else(|| Drawing {
-                    ground: if around {
-                        key.widened(AROUND_SPAN)
-                    } else {
-                        key.next_towards(heading)
-                    },
-                    band: 0,
-                    around,
-                });
-                (Some(drawing), None)
+            Redraw::Band { anew } => {
+                let mut next = (next.filter(|_| !anew))
+                    .unwrap_or_else(|| Drawing::new(key.next_towards(heading)));
+                if ground.band(encoder, camera, &mut next, cache.next_sharp()) {
+                    cache.show_sharp(next.ground);
+                } else {
+                    cache.shown.next_sharp = Some(next);
+                }
             }
-        };
-        if let Some(mut drawing) = drawing {
-            let by_bands = matches!(plan, Redraw::Band { .. });
-            let camera = &drawing.ground.uniforms;
-            queue.write_buffer(&self.page_uniforms, 0, bytemuck::bytes_of(camera));
-            // A picture keeps its bands in the scratch from frame to frame, and is
-            // resolved with the last; anything else is drawn whole in one pass.
-            let first = drawing.band == 0;
-            let last = !by_bands || drawing.band + 1 == PAGE_BANDS;
-            let behind = 1 - cache.front;
-            let page = if drawing.around {
-                &cache.around
+        }
+        if matches!(plan, Redraw::Keep | Redraw::Shift(_))
+            && let Some(anew) = cache.shown.plan_around(&key)
+        {
+            let mut next = (cache.shown.next_around.take().filter(|_| !anew))
+                .unwrap_or_else(|| Drawing::new(key.widened(AROUND_SPAN)));
+            if ground.band(encoder, &self.around_camera, &mut next, cache.next_around()) {
+                cache.show_around(next.ground);
             } else {
-                &cache.pages[behind].color
-            };
-            let (view, resolve_target, store) = match &cache.scratch {
-                Some(scratch) if last => (scratch, Some(page), wgpu::StoreOp::Discard),
-                Some(scratch) => (scratch, None, wgpu::StoreOp::Store),
-                None => (page, None, wgpu::StoreOp::Store),
-            };
-            if drawing.around && cache.scratch.is_none() {
-                // Its page is drawn into band by band.
-                cache.shown.around = None;
-            }
-            let load = if first {
-                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-            } else {
-                wgpu::LoadOp::Load
-            };
-            // Each band is drawn whole within its rows: no depth carries over.
-            let mut pass = begin_page_pass(
-                encoder,
-                (view, resolve_target),
-                wgpu::Operations { load, store },
-                &self.target.depth,
-            );
-            pass.set_bind_group(0, &self.page_bind_group, &[]);
-            let [width, height] = cache.size;
-            if let Some(shift) = shift {
-                pass.set_pipeline(&self.shift_pipeline);
-                pass.set_bind_group(1, &cache.front().bind_group, &[]);
-                pass.draw(0..3, 0..1);
-                ground.draw(&mut pass, &shift.exposed(cache.size));
-            } else if by_bands {
-                let (y, rows) = band_rows(height, drawing.band);
-                ground.draw(&mut pass, &[[0, y, width, rows]]);
-            } else {
-                ground.draw(&mut pass, &[[0, 0, width, height]]);
-            }
-            drop(pass);
-            if !last {
-                drawing.band += 1;
-                cache.shown.drawing = Some(drawing);
-            } else if drawing.around {
-                cache.shown.around = Some(drawing.ground);
-            } else {
-                cache.front = behind;
-                cache.shown.sharp = Some(drawing.ground);
+                cache.shown.next_around = Some(next);
             }
         }
         let uniforms = cache.page_uniforms(&key, shift);
@@ -2239,7 +2738,7 @@ impl SceneRenderer {
             .resize(frame.draws.len() * self.stride as usize, 0);
         for (index, draw) in frame.draws.iter().enumerate() {
             let joints = frame.joints.get(draw.joints.clone()).unwrap_or_default();
-            let uniforms = DrawUniforms::new(draw, &frame.light, joints);
+            let uniforms = DrawUniforms::new(draw, frame.light_on(index), joints);
             let start = index * self.stride as usize;
             let bytes = bytemuck::bytes_of(&uniforms);
             self.staging[start..start + bytes.len()].copy_from_slice(bytes);
@@ -2266,62 +2765,63 @@ impl SceneRenderer {
     }
 }
 
+/// What a [`SceneTarget`]'s bind groups are made of besides its own pictures.
+struct TargetParts<'a> {
+    things_layout: &'a wgpu::BindGroupLayout,
+    halo_layout: &'a wgpu::BindGroupLayout,
+    halo_uniforms: &'a wgpu::Buffer,
+    sampler: &'a wgpu::Sampler,
+}
+
 impl SceneTarget {
     fn new(
         device: &wgpu::Device,
+        parts: &TargetParts<'_>,
         color_format: wgpu::TextureFormat,
         samples: u32,
         size: [u32; 2],
     ) -> Self {
         let size = size.map(|side| side.max(1));
-        let texture = |label, format, samples, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: size[0],
-                    height: size[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
         let view =
-            |texture: &wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+            |label, format, samples| create_texture_view(device, label, format, samples, size);
+        let things = view("things", color_format, samples);
+        let things_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("things"),
+            layout: parts.things_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: things_binding(samples),
+                resource: wgpu::BindingResource::TextureView(&things),
+            }],
+        });
+        let bodies = view("silhouettes", BODIES_FORMAT, 1);
+        let halo_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light about figures"),
+            layout: parts.halo_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&bodies),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(parts.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: parts.halo_uniforms.as_entire_binding(),
+                },
+            ],
+        });
         Self {
             size,
-            multisampled: (samples > 1).then(|| {
-                view(&texture(
-                    "3D layer (multisampled)",
-                    color_format,
-                    samples,
-                    attachment,
-                ))
-            }),
-            resolve: view(&texture(
-                "3D layer",
-                color_format,
-                1,
-                attachment
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    // Read back by tests that look at the picture.
-                    | if cfg!(test) {
-                        wgpu::TextureUsages::COPY_SRC
-                    } else {
-                        wgpu::TextureUsages::empty()
-                    },
-            )),
-            depth: view(&texture(
-                "3D layer depth",
-                DEPTH_FORMAT,
-                samples,
-                attachment,
-            )),
+            things,
+            things_bind_group,
+            things_depth: view("things depth", DEPTH_FORMAT, samples),
+            bodies,
+            halo_bind_group,
+            layer: view("3D layer", color_format, 1),
+            front: view("3D layer's front", color_format, 1),
+            ground_depth: view("ground depth", DEPTH_FORMAT, 1),
         }
     }
 }
@@ -2346,7 +2846,7 @@ fn create_pipeline(
     fragment: &str,
     bind_group_layouts: &[&wgpu::BindGroupLayout],
     buffers: &[wgpu::VertexBufferLayout<'_>],
-    color_format: wgpu::TextureFormat,
+    color: wgpu::ColorTargetState,
     samples: u32,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2389,11 +2889,7 @@ fn create_pipeline(
             module: &shader,
             entry_point: Some(fragment),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &[Some(color)],
         }),
         multiview_mask: None,
         cache: None,
@@ -2441,17 +2937,81 @@ fn create_cover_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// A triangle over the target that writes a page of the ground's cache moved into the
-/// other (`fs_shift`), color only.
-fn create_shift_pipeline(
+/// Group 0 of `shaders/glow.wgsl`: the silhouettes, their sampler and the lights.
+fn create_halo_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty,
+        count: None,
+    };
+    let size = (std::mem::size_of::<HaloUniforms>() * MAX_HALOS) as u64;
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("light about figures layout"),
+        entries: &[
+            entry(
+                0,
+                wgpu::ShaderStages::FRAGMENT,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            ),
+            entry(
+                1,
+                wgpu::ShaderStages::FRAGMENT,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            ),
+            entry(
+                2,
+                wgpu::ShaderStages::VERTEX_FRAGMENT,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(size),
+                },
+            ),
+        ],
+    })
+}
+
+/// Where `shaders/things.wgsl` reads the picture of the things: a multisampled texture or a
+/// plain one.
+fn things_binding(samples: u32) -> u32 {
+    if samples > 1 { 0 } else { 1 }
+}
+
+/// Group 0 of `shaders/things.wgsl`: the picture of the things.
+fn create_things_layout(device: &wgpu::Device, samples: u32) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("things layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: things_binding(samples),
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: samples > 1,
+            },
+            count: None,
+        }],
+    })
+}
+
+/// A triangle over a single-sampled target, color only: `entries` are the shader's vertex and
+/// fragment entries.
+fn create_screen_pipeline(
     device: &wgpu::Device,
+    label: &str,
     source: &str,
+    entries: [&str; 2],
     bind_group_layouts: &[&wgpu::BindGroupLayout],
     color_format: wgpu::TextureFormat,
-    samples: u32,
+    blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("ground shift"),
+        label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
     let layouts: Vec<Option<&wgpu::BindGroupLayout>> = bind_group_layouts
@@ -2459,16 +3019,16 @@ fn create_shift_pipeline(
         .map(|layout| Some(*layout))
         .collect();
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("ground shift"),
+        label: Some(label),
         bind_group_layouts: &layouts,
         immediate_size: 0,
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("ground shift"),
+        label: Some(label),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: Some("vs_cover"),
+            entry_point: Some(entries[0]),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[],
         },
@@ -2480,17 +3040,69 @@ fn create_shift_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some(entries[1]),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// The pipeline of the flying snow (`shaders/snowfall.wgsl`), which makes its own quads:
+/// blended over the picture (premultiplied), hidden by what stands before it, hiding
+/// nothing itself.
+fn create_snowfall_pipeline(
+    device: &wgpu::Device,
+    source: &str,
+    frame_layout: &wgpu::BindGroupLayout,
+    color_format: wgpu::TextureFormat,
+    samples: u32,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("snowfall"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("snowfall"),
+        bind_group_layouts: &[Some(frame_layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("snowfall"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
         multisample: wgpu::MultisampleState {
             count: samples,
             ..Default::default()
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some("fs_shift"),
+            entry_point: Some("fs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: color_format,
-                blend: None,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -2531,15 +3143,28 @@ fn create_sight(
     )
 }
 
-/// Group 0 of the scenery and ground pipelines: the frame's uniforms and the sight map.
+/// The picture of the ground's round marks, linear (it is data, not color), in all sizes.
+fn create_mark(device: &wgpu::Device, queue: &wgpu::Queue, picture: &RgbaImage) -> wgpu::Texture {
+    super::texture::create_texture_with_mips(
+        device,
+        queue,
+        "round mark",
+        wgpu::TextureFormat::Rgba8Unorm,
+        &super::texture::mip_chain(picture),
+    )
+}
+
+/// Group 0 of the scenery and ground pipelines: the frame's uniforms, the sight map and the
+/// round marks' picture.
 fn create_props_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniforms: &wgpu::Buffer,
-    sight: &wgpu::Texture,
+    pictures: [&wgpu::Texture; 2],
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
-    let view = sight.create_view(&wgpu::TextureViewDescriptor::default());
+    let [sight, mark] =
+        pictures.map(|one| one.create_view(&wgpu::TextureViewDescriptor::default()));
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("scenery frame"),
         layout,
@@ -2550,11 +3175,15 @@ fn create_props_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&view),
+                resource: wgpu::BindingResource::TextureView(&sight),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&mark),
             },
         ],
     })
@@ -2682,31 +3311,53 @@ mod tests {
 
     #[test]
     fn the_uniform_blocks_match_the_shader_layouts() {
-        // WGSL: two mat4x4 (64 each), two vec4 (16 each), array<mat4x4, MAX_JOINTS>.
+        // WGSL: two mat4x4 (64 each), four vec4 (16 each), array<mat4x4, MAX_JOINTS>.
         assert_eq!(
             std::mem::size_of::<DrawUniforms>(),
-            64 * 2 + 16 * 2 + 64 * MAX_JOINTS
+            64 * 2 + 16 * 4 + 64 * MAX_JOINTS
         );
         assert_eq!(std::mem::offset_of!(DrawUniforms, light), 128);
-        assert_eq!(std::mem::offset_of!(DrawUniforms, joints), 160);
+        assert_eq!(std::mem::offset_of!(DrawUniforms, height), 160);
+        assert_eq!(std::mem::offset_of!(DrawUniforms, crumbling), 176);
+        assert_eq!(std::mem::offset_of!(DrawUniforms, joints), 192);
         let source = include_str!("../../../shaders/skinned.wgsl");
         assert!(source.contains(&format!("const MAX_JOINTS: u32 = {MAX_JOINTS}u;")));
-        // The scenery: two mat4x4 and nine vec4 (props.wgsl and ground.wgsl alike).
-        assert_eq!(std::mem::size_of::<PropsUniforms>(), 64 * 2 + 16 * 9);
+        // The scenery: two mat4x4 and sixteen vec4 (alike in all the shaders that read it).
+        assert_eq!(std::mem::size_of::<PropsUniforms>(), 64 * 2 + 16 * 16);
         assert_eq!(std::mem::offset_of!(PropsUniforms, map), 160);
-        assert_eq!(std::mem::offset_of!(PropsUniforms, square_color), 192);
-        assert_eq!(std::mem::offset_of!(PropsUniforms, sight), 208);
-        assert_eq!(std::mem::offset_of!(PropsUniforms, wind), 224);
-        assert_eq!(std::mem::offset_of!(PropsUniforms, ring), 240);
-        assert_eq!(std::mem::offset_of!(PropsUniforms, ring_color), 256);
+        assert_eq!(std::mem::offset_of!(PropsUniforms, sight), 176);
+        assert_eq!(std::mem::offset_of!(PropsUniforms, wind), 192);
+        assert_eq!(std::mem::offset_of!(PropsUniforms, marks), 208);
+        assert_eq!(std::mem::offset_of!(PropsUniforms, storm), 352);
+        assert_eq!(std::mem::offset_of!(PropsUniforms, storm_flight), 368);
+        let marks = format!("marks: array<vec4<f32>, {}>,", 3 * MAX_GROUND_MARKS);
         for source in [
             include_str!("../../../shaders/props.wgsl"),
             include_str!("../../../shaders/ground.wgsl"),
+            include_str!("../../../shaders/snowfall.wgsl"),
         ] {
-            assert!(source.contains("    square_color: vec4<f32>,\n"));
-            assert!(source.contains("    sight: vec4<f32>,\n"));
-            assert!(source.contains("    wind: vec4<f32>,\n"));
-            assert!(source.contains("    ring: vec4<f32>,\n    ring_color: vec4<f32>,\n}"));
+            // The fields in order, whatever is said of them.
+            let start = source.find("struct Frame {").unwrap();
+            let block = &source[start..start + source[start..].find('}').unwrap()];
+            let fields: Vec<&str> = block
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .filter(|line| !line.starts_with("//") && !line.is_empty())
+                .collect();
+            let expected = [
+                "clip_from_world: mat4x4<f32>,",
+                "light_from_world: mat4x4<f32>,",
+                "light: vec4<f32>,",
+                "surface: vec4<f32>,",
+                "map: vec4<f32>,",
+                "sight: vec4<f32>,",
+                "wind: vec4<f32>,",
+                marks.as_str(),
+                "storm: vec4<f32>,",
+                "storm_flight: vec4<f32>,",
+            ];
+            assert_eq!(fields, expected);
         }
         // The pages of the ground's cache: two mat4x4 and two vec4.
         assert_eq!(std::mem::size_of::<PageUniforms>(), 64 * 2 + 16 * 2);
@@ -2716,28 +3367,22 @@ mod tests {
             "struct Page {\n    // The cameras the sharp page and the one around it were drawn by.\n    \
              sharp_from_world: mat4x4<f32>,\n    around_from_world: mat4x4<f32>,\n"
         ));
-        let square = GroundSquare {
-            corner: Vec2::new(3.0, 4.0),
-            height: 2.5,
-            side: 1.0,
-            width: 0.05,
-            color: [0.5, 0.25, 0.125],
-        };
+        assert!(source.contains(&format!("const MARKS: u32 = {MAX_GROUND_MARKS}u;")));
+        // The lights about figures: three vec4 each.
+        assert_eq!(std::mem::size_of::<HaloUniforms>(), 48);
+        let source = include_str!("../../../shaders/glow.wgsl");
+        assert!(source.contains(&format!("lights: array<Light, {MAX_HALOS}>;")));
         let view = SceneView {
             sight_slant: Vec2::new(0.75, 0.5),
-            ground_square: Some(square),
             wind: Vec2::new(0.6, 0.8),
             wind_time: 12.5,
             ..SceneView::default()
         };
         let uniforms = PropsUniforms::new(&view, &SceneLight::default());
-        assert_eq!(uniforms.square, [3.0, 4.0, 1.0, 0.05]);
-        assert_eq!(uniforms.square_color, [0.5, 0.25, 0.125, 1.0]);
-        assert_eq!(uniforms.sight, [0.75, 0.5, 2.5, 0.0]);
+        assert_eq!(uniforms.sight, [0.75, 0.5, 0.0, 0.0]);
         assert_eq!(uniforms.wind, [0.6, 0.8, 12.5, 0.0]);
         let hidden = PropsUniforms::new(&SceneView::default(), &SceneLight::default());
-        assert_eq!(hidden.square_color[3], 0.0);
-        assert_eq!(hidden.ring_color[3], 0.0);
+        assert!(hidden.marks.iter().all(|entry| *entry == [0.0; 4]));
         assert_eq!(hidden.map[3], 0.0, "no fog of war unless asked");
         let fogged = SceneView {
             fog: true,
@@ -2747,19 +3392,62 @@ mod tests {
             PropsUniforms::new(&fogged, &SceneLight::default()).map[3],
             1.0
         );
-        let ring = GroundRing {
+        let mark = GroundMark {
             center: Vec2::new(5.5, 6.5),
             radius: 0.4,
             angle: 1.25,
-            color: [1.0, 0.75, 0.25],
+            colors: [[1.0, 0.75, 0.25, 0.9], [0.5, 0.25, 0.0, 0.8]],
         };
         let view = SceneView {
-            ground_ring: Some(ring),
+            ground_marks: [None, Some(mark), None],
             ..SceneView::default()
         };
         let uniforms = PropsUniforms::new(&view, &SceneLight::default());
-        assert_eq!(uniforms.ring, [5.5, 6.5, 0.4, 1.25]);
-        assert_eq!(uniforms.ring_color, [1.0, 0.75, 0.25, 1.0]);
+        assert_eq!(uniforms.marks[..3], [[0.0; 4]; 3], "the first is not shown");
+        assert_eq!(uniforms.marks[3], [5.5, 6.5, 0.4, 1.25]);
+        assert_eq!(uniforms.marks[4..6], mark.colors);
+        assert_eq!(uniforms.storm, [0.0; 4], "no storm unless asked");
+        let view = SceneView {
+            snowstorm: Some(Snowstorm {
+                center: Vec2::new(8.5, 12.5),
+                ground: 0.25,
+                radius: 6.0,
+                strength: 1.5,
+                age: 7.0,
+                flakes: 2000,
+                zoom: 42.0,
+            }),
+            ..SceneView::default()
+        };
+        let uniforms = PropsUniforms::new(&view, &SceneLight::default());
+        assert_eq!(uniforms.storm, [8.5, 12.5, 6.0, 1.0]);
+        assert_eq!(uniforms.storm_flight, [0.25, 7.0, 42.0, 2000.0]);
+    }
+
+    #[test]
+    fn at_most_two_figures_have_light_about_them() {
+        let halo = |reach: f32| Halo {
+            color: [0.2, 0.4, 1.0],
+            reach,
+            bounds: [100.0, 5.0, 180.0, 170.0],
+        };
+        let mut frame = SceneFrame::default();
+        for look in [None, Some(12.0), Some(14.0), Some(16.0)] {
+            let look = Look {
+                halo: look.map(halo),
+                ..Look::default()
+            };
+            frame.push(ModelId(0), Mat4::IDENTITY, Mat4::IDENTITY, &[], look);
+        }
+        let lit: Vec<(usize, f32)> = (frame.halos())
+            .map(|(index, halo)| (index, halo.reach))
+            .collect();
+        assert_eq!(lit, [(1, 12.0), (2, 14.0)]);
+        // The light's box is the figure's and as much more as it reaches, on the target.
+        let light = HaloUniforms::new(&halo(12.0), 1, [185, 400]);
+        assert_eq!(light.bounds, [88.0, 0.0, 185.0, 182.0]);
+        assert_eq!(light.color, [0.2, 0.4, 1.0, 1.0]);
+        assert_eq!(light.size, [185.0, 400.0, 12.0, 0.0]);
     }
 
     #[test]
@@ -2773,10 +3461,15 @@ mod tests {
         assert_eq!(std::mem::offset_of!(SkinnedVertex, texture_weight), 44);
         assert_eq!(std::mem::offset_of!(SkinnedVertex, joints), 48);
         assert_eq!(std::mem::offset_of!(SkinnedVertex, weights), 52);
-        // Locations 5..10 of the scenery: four matrix columns, the tint, the sway.
-        assert_eq!(std::mem::size_of::<PropInstance>(), 16 * 6);
+        // Locations 5..10 of the scenery: four matrix columns, the tint, the sway; and 12,
+        // the snow.
+        assert_eq!(std::mem::size_of::<PropInstance>(), 16 * 7);
         assert_eq!(std::mem::offset_of!(PropInstance, tint), 64);
         assert_eq!(std::mem::offset_of!(PropInstance, sway), 80);
+        assert_eq!(std::mem::offset_of!(PropInstance, snow), 96);
+        assert!(
+            include_str!("../../../shaders/props.wgsl").contains("@location(12) snow: vec4<f32>,")
+        );
         // The ground reads none of it but the matrix.
         assert!(
             include_str!("../../../shaders/props.wgsl").contains("@location(10) sway: vec4<f32>,")
@@ -2795,6 +3488,19 @@ mod tests {
             still.swaying(0.25, 1.0, 2.0).by_blades().sway,
             [0.25, 1.0, 0.5, 1.0]
         );
+        // A still one dug in the ground keeps how deep, and the inverted height above it; one
+        // that sways, or stands on the ground, keeps nothing of it.
+        assert_eq!(still.dug_in(0.5, 2.5).sway, [0.0, 0.5, 0.5, 0.0]);
+        assert_eq!(still.dug_in(0.0, 2.5).sway, [0.0; 4]);
+        assert_eq!(still.dug_in(2.5, 2.5).sway, [0.0; 4]);
+        let bent = still.swaying(0.25, 1.0, 2.0);
+        assert_eq!(bent.dug_in(0.5, 2.5).sway, bent.sway);
+        // No snow unless some is laid.
+        assert_eq!(still.snow, [0.0; 4]);
+        assert_eq!(
+            still.under_snow(1.5, [0.7, 0.8, 0.9]).snow,
+            [0.7, 0.8, 0.9, 1.0]
+        );
         // The uniform block fits the smallest binding size every adapter allows.
         assert!(std::mem::size_of::<DrawUniforms>() <= 16 * 1024);
     }
@@ -2804,8 +3510,19 @@ mod tests {
         let mut frame = SceneFrame::default();
         let a = [Mat4::from_translation(Vec3::X); 2];
         let b = [Mat4::from_translation(Vec3::Y); 3];
-        frame.push(ModelId(0), Mat4::IDENTITY, Mat4::IDENTITY, &a);
-        frame.push(ModelId(1), Mat4::IDENTITY, Mat4::IDENTITY, &b);
+        let half_gone = Crumbling {
+            gone: 0.5,
+            glow: [1.0, 0.5, 0.25],
+            height: Vec4::Y,
+        };
+        let as_it_is = Mat4::IDENTITY;
+        frame.push(ModelId(0), as_it_is, as_it_is, &a, Look::default());
+        let look = Look {
+            tint: [0.5, 1.0, 1.0],
+            crumbling: Some(half_gone),
+            halo: None,
+        };
+        frame.push(ModelId(1), as_it_is, as_it_is, &b, look);
         assert_eq!(frame.draws[0].joints, 0..2);
         assert_eq!(frame.draws[1].joints, 2..5);
         let second = &frame.draws[1];
@@ -2815,12 +3532,18 @@ mod tests {
         assert_eq!(uniforms.joints[3], Mat4::IDENTITY.to_cols_array_2d());
         let light = Vec3::from_slice(&uniforms.light[..3]);
         assert!((light.length() - 1.0).abs() < 1e-6);
+        assert_eq!(uniforms.crumbling, [1.0, 0.5, 0.25, 0.5]);
+        let first = DrawUniforms::new(&frame.draws[0], &frame.light, &a);
+        assert_eq!(first.crumbling[3], 0.0, "whole");
+        assert_eq!(uniforms.surface[0], 0.5 * first.surface[0]);
+        assert_eq!(uniforms.surface[1..], first.surface[1..]);
         // More joints than the shader holds are cut off, not overrun.
         frame.push(
             ModelId(0),
             Mat4::IDENTITY,
             Mat4::IDENTITY,
             &[Mat4::IDENTITY; MAX_JOINTS + 5],
+            Look::default(),
         );
         assert_eq!(frame.draws[2].joints.len(), MAX_JOINTS);
         frame.clear();
@@ -2864,6 +3587,14 @@ mod tests {
         validate(include_str!("../../../shaders/skinned.wgsl"));
         validate(include_str!("../../../shaders/props.wgsl"));
         validate(include_str!("../../../shaders/ground.wgsl"));
+        validate(include_str!("../../../shaders/snowfall.wgsl"));
+        validate(include_str!("../../../shaders/glow.wgsl"));
+        let things = include_str!("../../../shaders/things.wgsl");
+        validate(things);
+        assert_eq!(
+            things.matches("textureLoad(sampled, at, ").count(),
+            PREFERRED_SAMPLES as usize
+        );
     }
 
     #[test]
@@ -2888,20 +3619,22 @@ mod tests {
 
         // What the cover draws over the cache never calls for a new one.
         let overlaid = SceneView {
-            ground_square: Some(GroundSquare {
-                corner: Vec2::new(2.0, 3.0),
-                height: 1.5,
-                side: 1.0,
-                width: 0.05,
-                color: [1.0; 3],
-            }),
-            ground_ring: Some(GroundRing {
+            ground_marks: [Some(GroundMark {
                 center: Vec2::new(2.5, 3.5),
                 radius: 0.4,
                 angle: 0.75,
-                color: [1.0; 3],
-            }),
+                colors: [[1.0; 4]; 2],
+            }); MAX_GROUND_MARKS],
             wind_time: 42.0,
+            snowstorm: Some(Snowstorm {
+                center: Vec2::new(4.0, 5.0),
+                ground: 0.0,
+                radius: 5.0,
+                strength: 1.0,
+                age: 3.0,
+                flakes: 100,
+                zoom: 42.0,
+            }),
             ..view
         };
         let mut swaying = frame(overlaid, Vec3::ZERO);
@@ -2983,38 +3716,34 @@ mod tests {
         let size = [800, 600];
         let camera = map_camera(size);
         let key = ground_key(&camera, 1);
-        let around = |key: &GroundKey| key.widened(AROUND_SPAN);
-        let band = |around, anew| Redraw::Band { around, anew };
-        let drawing = |ground: GroundKey, around| {
-            Some(Drawing {
-                ground,
-                band: 3,
-                around,
-            })
-        };
+        let band = |anew| Redraw::Band { anew };
+        let drawing = |ground: GroundKey| Some(Drawing { ground, band: 3 });
         // Nothing drawn yet: drawn whole; then its surroundings are made ready.
         let mut shown = Shown::default();
         assert_eq!(shown.plan(&key, size), Redraw::Full);
         shown.sharp = Some(key.clone());
-        assert_eq!(shown.plan(&key, size), band(true, true));
-        shown.drawing = drawing(around(&key), true);
-        assert_eq!(shown.plan(&key, size), band(true, false));
-        shown.drawing = None;
-        shown.around = Some(around(&key));
         assert_eq!(shown.plan(&key, size), Redraw::Keep);
+        assert_eq!(shown.plan_around(&key), Some(true));
+        shown.next_around = drawing(key.widened(AROUND_SPAN));
+        assert_eq!(shown.plan_around(&key), Some(false));
+        shown.around = Some(key.widened(AROUND_SPAN));
+        assert_eq!(shown.plan_around(&key), None);
 
-        // A pan moves the picture; once at rest its surroundings follow, if it went far.
+        // A pan moves the picture; its surroundings follow on the way, once it went far.
         let panned = |right: f32| {
             let mut panned = camera;
             panned.pan_screen(Vec2::new(right, -7.0));
             ground_key(&panned, 1)
         };
         assert!(matches!(shown.plan(&panned(300.0), size), Redraw::Shift(_)));
-        shown.sharp = Some(panned(20.0));
-        assert_eq!(shown.plan(&panned(20.0), size), Redraw::Keep);
-        shown.sharp = Some(panned(300.0));
-        assert_eq!(shown.plan(&panned(300.0), size), band(true, true));
-        shown.sharp = Some(key.clone());
+        assert_eq!(shown.plan_around(&panned(20.0)), None);
+        assert_eq!(shown.plan_around(&panned(300.0)), Some(true));
+        // What is being drawn goes on until the view leaves its middle.
+        shown.next_around = drawing(panned(280.0).widened(AROUND_SPAN));
+        assert_eq!(shown.plan_around(&panned(300.0)), Some(false));
+        assert_eq!(shown.plan_around(&panned(600.0)), Some(true));
+        // Changed lands need new surroundings, too.
+        assert_eq!(shown.plan_around(&ground_key(&camera, 2)), Some(true));
 
         // A zoom or a changed ground: the next picture is drawn band by band, whatever
         // else was being drawn, and goes on as the camera does.
@@ -3023,13 +3752,11 @@ mod tests {
             camera.zoom_at(Vec2::new(400.0, 300.0), zoom);
             ground_key(&camera, 1)
         };
-        assert_eq!(shown.plan(&zoomed(60.0), size), band(false, true));
-        assert_eq!(shown.plan(&ground_key(&camera, 2), size), band(false, true));
-        shown.drawing = drawing(around(&key), true);
-        assert_eq!(shown.plan(&zoomed(60.0), size), band(false, true));
-        shown.drawing = drawing(zoomed(60.0), false);
-        assert_eq!(shown.plan(&zoomed(70.0), size), band(false, false));
-        assert_eq!(shown.plan(&zoomed(24.0), size), band(false, true));
+        assert_eq!(shown.plan(&zoomed(60.0), size), band(true));
+        assert_eq!(shown.plan(&ground_key(&camera, 2), size), band(true));
+        shown.next_sharp = drawing(zoomed(60.0));
+        assert_eq!(shown.plan(&zoomed(70.0), size), band(false));
+        assert_eq!(shown.plan(&zoomed(24.0), size), band(true));
         // Past the surroundings, or after a jump, there is nothing to show meanwhile.
         assert_eq!(shown.plan(&zoomed(19.0), size), Redraw::Full);
         let mut elsewhere = camera;
@@ -3055,6 +3782,17 @@ mod tests {
         let reach = |zoom: f32| zoomed(zoom).reach_on(&next).expect("a camera");
         assert!((reach(60.0) - 1.0).abs() < 0.02, "{}", reach(60.0));
         assert!((zoomed(90.0).pixels_of(&next) - 1.0 / 1.5).abs() < 0.01);
+        // With nothing to show meanwhile it is drawn at once, and shows the way as well: all
+        // of the view, and as much around it as a turn will need.
+        assert_eq!(key.at_once(None), key);
+        assert_eq!(key.at_once(Some(&zoomed(20.0))), zoomed(20.0));
+        assert_eq!(key.at_once(Some(&zoomed(90.0))), key);
+        let mut turned = camera;
+        turned.set_yaw(1.2);
+        let turned = ground_key(&turned, 1);
+        assert!(!turned.covered_by(&key));
+        let whole = key.at_once(Some(&turned));
+        assert!(key.covered_by(&whole) && turned.covered_by(&whole));
         // A frame tells where its camera is heading.
         let mut frame = SceneFrame::default();
         assert_eq!(GroundKey::heading(&frame, 1), None);
@@ -3147,15 +3885,34 @@ mod tests {
         assert!(frame.batches[0].ground && !frame.batches[1].ground);
     }
 
+    /// wgpu panics on a buffer over the device's limit, so a model that needs one is
+    /// refused before, in words that say what to do; up to the limit it passes.
+    #[test]
+    fn a_model_over_the_buffer_limit_is_refused() {
+        let most = wgpu::Limits::default().max_buffer_size;
+        let vertices = (most / std::mem::size_of::<SkinnedVertex>() as u64) as usize;
+        let indices = (most / 4) as usize;
+        assert_eq!(check_model_size(vertices, indices, most), Ok(()));
+        assert!(check_model_size(vertices + 1, 3, most).is_err());
+        assert!(check_model_size(3, indices + 1, most).is_err());
+        // 3.4 million triangles, each with corners of its own.
+        let problem = check_model_size(10_200_000, 10_200_000, most).unwrap_err();
+        assert_eq!(
+            problem,
+            "too large: 3400000 triangles, 10200000 vertices need a buffer of 662 MiB, the \
+             graphics card takes 256 MiB at most; make the model lighter"
+        );
+    }
+
     #[test]
     fn ground_detail_packs_its_layers_and_refuses_what_cannot_be_drawn() {
-        // WGSL: vec4, array<vec4, 8>, array<vec4, 2>, array<vec4, 2>, array<vec4, 8>.
+        // WGSL: vec4, array<vec4, 8>, three of array<vec4, 2>.
         assert_eq!(
             std::mem::size_of::<DetailUniforms>(),
-            16 * (1 + 2 * MAX_GROUND_LAYERS + 4)
+            16 * (1 + MAX_GROUND_LAYERS + 6)
         );
         assert_eq!(std::mem::offset_of!(DetailUniforms, drifts), 144);
-        assert_eq!(std::mem::offset_of!(DetailUniforms, fines), 208);
+        assert_eq!(std::mem::offset_of!(DetailUniforms, grains), 208);
         let source = include_str!("../../../shaders/ground.wgsl");
         assert!(source.contains(&format!("const MAX_LAYERS: i32 = {MAX_GROUND_LAYERS};")));
         let big = RgbaImage::solid(4, 4, [128; 4]);
@@ -3169,13 +3926,12 @@ mod tests {
             glow: size * 0.5,
             drift: 0.0,
             mist: if size > 5.0 { 2.0 } else { 0.0 },
-            blades: size * 0.25,
-            grain: 1.5,
+            grain: size * 0.25,
         };
         let layers: Vec<GroundLayer<'_>> = (1..=6).map(|i| layer(i as f32)).collect();
         let detail = GroundDetail {
             layers: &layers,
-            fine: Some([&big, &big]),
+            fine: Some(&big),
             weights: [&small, &small],
             shade: &small,
             brightness: 1.5,
@@ -3184,7 +3940,10 @@ mod tests {
         assert_eq!(check_ground_detail(&detail), Ok(()));
         let uniforms = DetailUniforms::new(&detail);
         assert_eq!(uniforms.params, [6.0, 1.5, 2.0, 1.0]);
-        assert_eq!(uniforms.fines[1], [0.5, 1.0, 0.0, 0.0]);
+        assert_eq!(
+            uniforms.grains,
+            [[0.25, 0.5, 0.75, 1.0], [1.0, 1.0, 0.0, 0.0]]
+        );
         assert_eq!(uniforms.layers[1], [2.0, 0.2, 1.0, 1.0]);
         assert_eq!(uniforms.layers[7], [1.0, 0.0, 0.0, 0.0]);
         // The sixth layer's mist, no more than whole.
@@ -3208,7 +3967,7 @@ mod tests {
         };
         assert!(check_ground_detail(&mismatched).is_err());
         let odd_fine = GroundDetail {
-            fine: Some([&big, &small]),
+            fine: Some(&small),
             ..detail
         };
         assert!(check_ground_detail(&odd_fine).is_err());

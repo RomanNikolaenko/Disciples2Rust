@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::engine::animation::{Easing, Tween};
 use crate::engine::assets::{self, MaskImage, RgbaImage};
-use crate::engine::render::GpuContext;
+use crate::engine::render::Gpu;
 use crate::engine::render::ui_renderer::{
     LabelDraw, LabelId, Sprite, SpriteMaterial, SpriteShape, TextAlign, TextStyle, TextureSetId,
     UiFrame, UiRenderer,
@@ -18,6 +18,7 @@ use crate::engine::ui::hit::{
     AlphaMask, DEFAULT_ALPHA_THRESHOLD, Hit, HitShape, HitTarget, topmost_hit,
 };
 use crate::game::locale::Language;
+use crate::game::menus::gothic::GothicArt;
 use crate::game::settings::{DisplaySettings, MAX_VOLUME};
 
 /// Uniform UI scale relative to the 1920x1080 reference.
@@ -66,7 +67,7 @@ const BUTTON_BORDERS: NineSlice = NineSlice {
 };
 const BUTTON_FALLBACK_SIZE: [u32; 2] = [1410, 342];
 /// Linear RGB: the turquoise the crystals light up with on hover.
-const BUTTON_GLOW_COLOR: [f32; 3] = [0.06, 0.62, 0.78];
+pub(super) const BUTTON_GLOW_COLOR: [f32; 3] = [0.06, 0.62, 0.78];
 const BUTTON_GLOW_INTENSITY: f32 = 0.9;
 /// Linear RGB: the slider knob's teal gem.
 const KNOB_GLOW_COLOR: [f32; 3] = [0.25, 0.95, 0.95];
@@ -76,9 +77,9 @@ const SELECTED_TINT: [f32; 4] = [0.09, 0.09, 0.09, 1.0];
 /// Secondary buttons (Back to Menu): darker stone, normal text and behavior.
 const DARK_TINT: [f32; 4] = [0.16, 0.16, 0.16, 1.0];
 
-const HOVER_IN: f32 = 0.16;
-const HOVER_OUT: f32 = 0.35;
-const PRESS_DURATION: f32 = 0.06;
+pub(super) const HOVER_IN: f32 = 0.16;
+pub(super) const HOVER_OUT: f32 = 0.35;
+pub(super) const PRESS_DURATION: f32 = 0.06;
 
 pub struct ButtonArt {
     pub textures: TextureSetId,
@@ -99,11 +100,13 @@ pub struct UiKit {
     pub ornament_divider: TextureSetId,
     /// Option selector arrow, pointing left (mirrored for the right arrow).
     pub arrow: TextureSetId,
+    /// The pieces of the battle's and the hero's windows.
+    pub gothic: GothicArt,
 }
 
 impl UiKit {
-    pub fn load(gpu: &GpuContext, renderer: &mut UiRenderer, ui_dir: &Path) -> Self {
-        let (device, queue) = (gpu.device(), gpu.queue());
+    pub fn load(gpu: Gpu<'_>, renderer: &mut UiRenderer, ui_dir: &Path) -> Self {
+        let (device, queue) = (gpu.device, gpu.queue);
         let mut upload = |name: &str, image: &RgbaImage, glow: Option<&MaskImage>| {
             renderer.create_texture_set(device, queue, name, image, glow)
         };
@@ -173,6 +176,7 @@ impl UiKit {
                 ),
                 None,
             ),
+            gothic: GothicArt::load(upload, ui_dir),
         }
     }
 }
@@ -966,13 +970,81 @@ const DIALOG_BUTTON_GAP: f32 = 40.0;
 /// A dialog with more buttons sets them two to a row, this far apart, and grows.
 const DIALOG_ROW_GAP: f32 = 20.0;
 const _: () = assert!(2.0 * STONE_BUTTON_SIZE[0] + DIALOG_BUTTON_GAP < DIALOG_PANEL[2]);
-const DIALOG_FADE: f32 = 0.15;
 /// Backdrop that dims everything behind a dialog.
 const DIALOG_BACKDROP: [u8; 4] = [0, 0, 0, 150];
 const DIALOG_FRAME: [u8; 4] = [120, 88, 52, 255];
-const DIALOG_FILL: [u8; 4] = [16, 13, 11, 250];
+const DIALOG_FILL: [u8; 4] = [16, 13, 11, 255];
 
-/// A modal dialog on the overlay layer: dimmed backdrop, framed panel, title, message,
+/// How long a window takes to appear, and how long to be gone once it is closed (seconds):
+/// the owner's (2026-12-29).
+pub const WINDOW_FADE: f32 = 0.1;
+pub const WINDOW_GONE: f32 = 0.02;
+
+/// How far a window has opened: it appears by its opacity alone (the owner, 2026-12-29), as
+/// one with all that is in it. What has closed fades out by itself (see
+/// [`UiFrame::fade_closed`]).
+#[derive(Debug, Clone)]
+pub struct Opening {
+    opacity: Tween,
+    shows: bool,
+}
+
+impl Opening {
+    /// Open already.
+    pub fn done() -> Self {
+        Self {
+            opacity: Tween::new(1.0),
+            shows: false,
+        }
+    }
+
+    /// Opens again, from nothing.
+    pub fn begin(&mut self) {
+        self.begin_in(WINDOW_FADE);
+    }
+
+    /// Like [`Self::begin`], in so many seconds: what a closed window hid is back as soon
+    /// as the window is gone.
+    pub fn begin_in(&mut self, seconds: f32) {
+        self.opacity.set(0.0);
+        self.opacity.animate_to(1.0, seconds, Easing::Linear);
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        self.opacity.update(dt);
+    }
+
+    /// Like [`Self::update`], and opens it as it comes to be `shown`.
+    pub fn follow(&mut self, shown: bool, dt: f32) {
+        if shown && !self.shows {
+            self.begin();
+        }
+        self.shows = shown;
+        self.update(dt);
+    }
+
+    /// The window's opacity: 0 (not seen yet) to 1 (open).
+    pub fn value(&self) -> f32 {
+        self.opacity.value()
+    }
+
+    /// The popup drawn into `frame` is open this far, all that is under it dimmed by as
+    /// much of `shade` over `[width, height]`.
+    pub fn draw_popup(
+        &self,
+        frame: &mut UiFrame,
+        kit: &UiKit,
+        mut shade: [u8; 4],
+        [width, height]: [f32; 2],
+    ) {
+        shade[3] = (f32::from(shade[3]) * self.value()).round() as u8;
+        let all = Rect::new(0.0, 0.0, width, height);
+        push_flat(&mut frame.popup_under, kit, all, shade);
+        frame.popup_opacity = self.value();
+    }
+}
+
+/// A modal dialog on the popup layer: dimmed backdrop, framed panel, title, message,
 /// and `N` stone buttons, two to a row (with two, confirm on the left, cancel on the
 /// right).
 pub struct Dialog<const N: usize = 2> {
@@ -988,7 +1060,7 @@ pub struct Dialog<const N: usize = 2> {
     message_rect: Rect,
     scale: f32,
     viewport: [f32; 2],
-    opacity: Tween,
+    opening: Opening,
 }
 
 impl<const N: usize> Dialog<N> {
@@ -1010,7 +1082,7 @@ impl<const N: usize> Dialog<N> {
             message_rect: empty,
             scale: 1.0,
             viewport: [0.0; 2],
-            opacity: Tween::new(0.0),
+            opening: Opening::done(),
         }
     }
 
@@ -1052,11 +1124,9 @@ impl<const N: usize> Dialog<N> {
         }
     }
 
-    /// Starts fading the dialog in.
+    /// Opens the dialog.
     pub fn show(&mut self) {
-        self.opacity.set(0.0);
-        self.opacity
-            .animate_to(1.0, DIALOG_FADE, Easing::EaseOutCubic);
+        self.opening.begin();
         for button in &mut self.buttons {
             button.reset_animation();
         }
@@ -1096,7 +1166,7 @@ impl<const N: usize> Dialog<N> {
         base_id: usize,
         dt: f32,
     ) {
-        self.opacity.update(dt);
+        self.opening.update(dt);
         for (index, button) in self.buttons.iter_mut().enumerate() {
             let id = Some(base_id + index);
             button.animate(hovered == id, pressed == id, dt);
@@ -1104,21 +1174,9 @@ impl<const N: usize> Dialog<N> {
     }
 
     pub fn draw(&self, frame: &mut UiFrame, kit: &UiKit) {
-        let opacity = self.opacity.value();
         let scale = self.scale;
-        let fade = |color: [u8; 4]| {
-            let mut color = color;
-            color[3] = (f32::from(color[3]) * opacity).round() as u8;
-            color
-        };
-        let [width, height] = self.viewport;
-        let sprites = &mut frame.overlay_sprites;
-        push_flat(
-            sprites,
-            kit,
-            Rect::new(0.0, 0.0, width, height),
-            fade(DIALOG_BACKDROP),
-        );
+        (self.opening).draw_popup(frame, kit, DIALOG_BACKDROP, self.viewport);
+        let sprites = &mut frame.popup_sprites;
         let border = (2.0 * scale).round().max(1.0);
         let panel = self.panel;
         push_flat(
@@ -1130,26 +1188,23 @@ impl<const N: usize> Dialog<N> {
                 panel.w + 2.0 * border,
                 panel.h + 2.0 * border,
             ),
-            fade(DIALOG_FRAME),
+            DIALOG_FRAME,
         );
-        push_flat(sprites, kit, panel, fade(DIALOG_FILL));
+        push_flat(sprites, kit, panel, DIALOG_FILL);
         push_image(
             sprites,
             kit.ornament_divider,
             self.divider,
             FULL_UV,
-            SpriteMaterial {
-                opacity,
-                ..SpriteMaterial::PLAIN
-            },
+            SpriteMaterial::PLAIN,
         );
-        let labels = &mut frame.overlay_labels;
+        let labels = &mut frame.popup_labels;
         push_label_to(
             labels,
             self.title,
             self.title_rect,
             (30.0 * scale).round(),
-            fade(palette::TEXT),
+            palette::TEXT,
             false,
         );
         push_label_to(
@@ -1157,16 +1212,16 @@ impl<const N: usize> Dialog<N> {
             self.message,
             self.message_rect,
             (22.0 * scale).round(),
-            fade(palette::TEXT),
+            palette::TEXT,
             false,
         );
         for button in &self.buttons {
             button.draw_to(
-                &mut frame.overlay_sprites,
-                &mut frame.overlay_labels,
+                &mut frame.popup_sprites,
+                &mut frame.popup_labels,
                 &kit.button,
                 scale,
-                opacity,
+                1.0,
             );
         }
     }

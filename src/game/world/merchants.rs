@@ -41,7 +41,7 @@ impl Merchant {
     }
 
     /// Sells the ware at `index` for its price from `treasury` into the hero's bag
-    /// (`gear`; an item to wear too, to put on from the equipment screen); it is gone
+    /// (`gear`; an item to wear too, to put on in its own window); it is gone
     /// from the stall. Refused (with the reason) when the treasury holds less, and
     /// `None` without a ware there; nothing changes then.
     pub fn buy(
@@ -85,7 +85,7 @@ impl Merchant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::world::items::{self, ITEMS};
+    use crate::game::world::items;
 
     fn item(key: &str) -> &'static Item {
         items::named(key).unwrap()
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn every_item_has_a_price_and_sells_for_something() {
-        for item in &ITEMS {
+        for item in items::all() {
             assert!(item.price > 0, "{}", item.key);
             assert!(sale_price(item) > 0, "{}", item.key);
             assert!(sale_price(item) < item.price, "{}", item.key);

@@ -35,7 +35,7 @@ use super::widgets::{
     STONE_BUTTON_GAP, STONE_BUTTON_SIZE, StoneButton, UiKit, game_image_material, palette, scaled,
     ui_scale,
 };
-use crate::engine::render::GpuContext;
+use crate::engine::render::Gpu;
 use crate::engine::render::ui_renderer::{
     LabelId, SpriteMaterial, TextStyle, TextureSetId, UiFrame, UiRenderer,
 };
@@ -46,6 +46,7 @@ use crate::game::locale::Language;
 use crate::game::save;
 use crate::game::settings::{DisplayInfo, Settings};
 use crate::game::update::{UpdateState, Updater};
+use crate::game::world::data;
 
 const MENU_LEFT: f32 = 110.0;
 /// Top of the main column, so that the column is centered vertically.
@@ -63,6 +64,15 @@ const LOADING: &str = "Loading…";
 const NEW_GAME_MESSAGE: &str = "Who plays the Ash Forge?";
 const LOADING_HEIGHT: f32 = 64.0;
 const LOADING_TEXT_SIZE: f32 = 46.0;
+/// Shown right of the panel when a data file has a mistake, above where it is and what
+/// is wrong: the plate's gap to the sides, its top (under the FPS counter) and height,
+/// and each line's top within it, height and text size (reference pixels).
+const DATA_PROBLEM: &str =
+    "A data file has a mistake, so the game plays with the numbers it was built with";
+const DATA_PROBLEM_MARGIN: f32 = 24.0;
+const DATA_PROBLEM_PLATE: [f32; 2] = [72.0, 124.0];
+const DATA_PROBLEM_LINES: [[f32; 3]; 3] =
+    [[14.0, 32.0, 22.0], [50.0, 30.0, 20.0], [84.0, 26.0, 16.0]];
 /// The Update button's gap to the screen's bottom edge and to its right edge (the
 /// same), reference pixels.
 const UPDATE_MARGIN: f32 = 16.0;
@@ -206,11 +216,13 @@ pub struct MainMenu {
     /// The fade-out ended in a game opening: "Loading…" shows over the background.
     game_loading: bool,
     loading_label: LabelId,
+    /// What is wrong with the data files, if anything (see `game::world::data`).
+    data_problem: Option<(&'static str, [LabelId; 3])>,
 }
 
 impl MainMenu {
     pub fn new(
-        gpu: &GpuContext,
+        gpu: Gpu<'_>,
         renderer: &mut UiRenderer,
         assets_dir: &Path,
         viewport: [u32; 2],
@@ -218,7 +230,7 @@ impl MainMenu {
         display: DisplayInfo,
         updater: Updater,
     ) -> Self {
-        let (device, queue) = (gpu.device(), gpu.queue());
+        let (device, queue) = (gpu.device, gpu.queue);
         let ui_dir = assets_dir.join("ui");
         let kit = Rc::new(UiKit::load(gpu, renderer, &ui_dir));
 
@@ -248,6 +260,11 @@ impl MainMenu {
         );
         let update_state = updater.state();
         let loading_label = renderer.create_label(LOADING, TextStyle::CENTERED);
+        let data_problem = data::problem().map(|problem| {
+            // "items.toml, line 12: unknown field..."; the texts come with the language.
+            let labels = [(); 3].map(|_| renderer.create_label("", TextStyle::CENTERED));
+            (problem, labels)
+        });
 
         let mut menu = Self {
             kit,
@@ -281,6 +298,7 @@ impl MainMenu {
             starting_game: false,
             game_loading: false,
             loading_label,
+            data_problem,
         };
         menu.resize(viewport);
         menu.refresh_saves();
@@ -812,6 +830,25 @@ impl MainMenu {
                 let (text, _) = update_button_text(&self.update_state, language);
                 self.update_button.set_text(renderer, &text);
                 self.update_button.draw(frame, &self.kit, self.scale);
+                if let Some((_, labels)) = self.data_problem {
+                    let margin = (DATA_PROBLEM_MARGIN * self.scale).round();
+                    let left = (PANEL_WIDTH * self.scale).round() + margin;
+                    let across = (width - margin - left).max(0.0);
+                    let [top, h] = DATA_PROBLEM_PLATE.map(|side| (side * self.scale).round());
+                    let plate = Rect::new(left, top, across, h);
+                    widgets::push_flat(
+                        &mut frame.group_sprites,
+                        &self.kit,
+                        plate,
+                        palette::OVERLAY,
+                    );
+                    for (label, line) in labels.into_iter().zip(DATA_PROBLEM_LINES) {
+                        let [y, h, size] = line.map(|side| (side * self.scale).round());
+                        let line = Rect::new(left, top + y, across, h);
+                        let color = palette::TEXT_PENDING;
+                        widgets::push_label(frame, label, line, size, color, false);
+                    }
+                }
                 if self.exit_dialog_open {
                     self.exit_dialog.draw(frame, &self.kit);
                 }
@@ -874,6 +911,12 @@ impl MainMenu {
         self.update_dialog.relabel(renderer, language);
         self.new_game_dialog.relabel(renderer, language);
         renderer.set_label_text(self.loading_label, language.tr(LOADING));
+        if let Some((problem, [title, place, what])) = self.data_problem {
+            let (at, wrong) = problem.split_once(": ").unwrap_or((problem, ""));
+            renderer.set_label_text(title, language.tr(DATA_PROBLEM));
+            renderer.set_label_text(place, at);
+            renderer.set_label_text(what, wrong);
+        }
         self.shown_language = Some(language);
         tracing::info!(?language, "interface language set");
     }
@@ -1189,6 +1232,7 @@ mod tests {
         for text in [
             "New game",
             NEW_GAME_MESSAGE,
+            DATA_PROBLEM,
             "Against the computer",
             "Two players",
         ] {

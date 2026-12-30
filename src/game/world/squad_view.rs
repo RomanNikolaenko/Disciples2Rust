@@ -1,20 +1,29 @@
 //! The squad screen: a figure's squad over the dimmed map, laid out as the battle screen
 //! shows the player's side: the back line on the left, the front line on the right,
-//! lanes top to bottom. A click on a fighter picks it up and a click on another place
-//! puts it there, whoever stood there taking its old place (a large creature moves its
-//! whole lane, see [`Squad::swap`]); a click on the same fighter, or off the grids, puts
-//! it back down. Each card shows the fighter's level and how full its experience bar is
-//! (see [`super::experience`]). The skills the leader has learned are listed under its
-//! leadership (see [`super::skills`]).
+//! lanes top to bottom. Fighters are dragged as in Gallean (see `licenses/GALLEAN.md`):
+//! as one leaves its card in the pointer's hand, every place it may go to lights up; let
+//! go over one, it stands there and whoever stood there takes its old place (a large
+//! creature moves its whole lane, see [`Squad::swap`]); let go elsewhere, it stays where
+//! it was. The right button, and only that, tells of a fighter (see
+//! [`super::fighter_window`]).
+//!
+//! A hero that stands in no garrison has a window of its own round its squad (see
+//! [`super::hero_window`]), with all its items: those it wears and those in its bag (see
+//! [`super::bag`]). They are dragged the same way, or moved with a double click: onto the
+//! hero to be worn, into the bag to be taken off, a healing potion onto a wounded fighter
+//! (see [`super::squad_moves`]).
 //!
 //! In the capital or a city of the player's (its hero standing on its tile) the screen
 //! shows the garrison on the left and the squad on the right, and fighters move between
 //! them the same way (see [`squad::transfer`]): the leader stays with its squad, the
 //! squad takes no more than its leadership and the garrison no more than its places; a
-//! refused move says why in the hint. In a city, what its level gives shows over the
-//! garrison, and "Upgrade" under it raises the level for the gold it costs (see
-//! [`super::economy::City`]). In the capital "Buildings" stands there instead and opens
-//! its buildings (see [`super::buildings_view`]).
+//! refused move says why in the hint. Each card there shows the fighter's level and how
+//! full its experience bar is (see [`super::experience`]); the skills the leader has
+//! learned are listed under its leadership (see [`super::skills`]). In a city, what its
+//! level gives shows over the garrison, and "Upgrade" under it raises the level for the
+//! gold it costs (see [`super::economy::City`]). In the capital "Buildings" stands there
+//! instead and opens its buildings (see [`super::buildings_view`]). A double
+//! click on the hero there opens its own window over the screen; "Close" leads back.
 //!
 //! The capital's screen also opens with nobody standing there ("Capital" on the map):
 //! the garrison on the left, and an empty hero's card on the right instead of a squad.
@@ -25,54 +34,76 @@
 //! UI coordinates are 1920x1080 reference pixels on the centered canvas (see
 //! [`widgets::canvas_origin`]).
 
-use super::battle_view::draw_frame;
+use std::time::Instant;
+
+use super::bag::{self, Bag, Spot};
+use super::battle::Side;
+use super::clash::{self, Party};
+use super::economy::CAPITAL_GUARD;
 use super::experience::{self, Rank};
-use super::figure::{Figure, FigureKind};
-use super::hire::{NO_LEADERSHIP, NO_PLACE};
+use super::fighter_window::{About, FighterWindow};
+use super::figure::{Figure, FigureKind, NAME_LETTERS};
+use super::hero_window::{self, HeroWindow, Plate};
+use super::items;
 use super::skill_view::known_skills;
-use super::squad::{self, Cell, Garrison, Grid, LANES, Line, Member, Squad, SquadError};
+#[cfg(doc)]
+use super::squad::{self, Squad};
+use super::squad::{Cell, Garrison, Grid, LANES, Line, Member};
+use super::squad_moves::{self, Held, Onto};
+use crate::engine::render::scene_renderer::SceneFrame;
 use crate::engine::render::ui_renderer::{
     LabelId, SpriteMaterial, TextAlign, TextStyle, TextureSetId, UiFrame, UiRenderer,
 };
+use crate::engine::ui::drag::{DoubleClick, Drag};
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, HitShape, HitTarget, topmost_hit};
+use crate::engine::ui::text_field::{TextField, TextKey};
 use crate::game::locale::Language;
+use crate::game::menus::gothic::{self, Face, Portrait, fitted};
 use crate::game::menus::widgets::{
-    self, FULL_UV, STONE_BUTTON_GAP, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin,
-    canvas_scaled, palette, push_flat, push_image,
+    self, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette, push_flat,
 };
 
 /// Places in a grid. Pointer ids from `base`: the squad's places (in [`Cell::all`]
-/// order), the garrison's, then "Close", "Upgrade", "Buildings", the empty hero's card
-/// and "Equipment".
+/// order), the garrison's, then "Close", "Upgrade", "Buildings", the empty hero's card,
+/// the hero's items, the whole screen while the window over it is open, and the hero's
+/// name in its window.
 const PLACES: usize = 2 * LANES;
 const CLOSE: usize = 2 * PLACES;
 const UPGRADE: usize = CLOSE + 1;
 const BUILDINGS: usize = UPGRADE + 1;
 const HERO: usize = BUILDINGS + 1;
-const GEAR: usize = HERO + 1;
+const ITEMS: usize = HERO + 1;
+const WINDOW: usize = ITEMS + bag::IDS;
+const NAME: usize = WINDOW + 1;
+/// Where the fighters' names begin among the texts shown (see [`SquadView`]'s `shown`).
+const NAMES_FROM: usize = 6;
 /// How many pointer ids the screen takes from its base.
-pub const IDS: usize = GEAR + 1;
+pub const IDS: usize = NAME + 1;
 
-const TITLE: &str = "SQUAD";
 const CAPITAL_TITLE: &str = "CAPITAL";
 const CITY_TITLE: &str = "CITY";
 const UPGRADE_TEXT: &str = "Upgrade";
 const BUILDINGS_TEXT: &str = "Buildings";
 const TOP_LEVEL: &str = "The city is at its highest level";
 const LINE_NAMES: [&str; 2] = ["Back line", "Front line"];
-const HINT: &str = "Click a fighter, then the place to move it to";
-const HINT_PICKED: &str = "Click the place to move it to";
-/// In the capital, where an empty place hires.
-const CAPITAL_HINT: &str = "Click a fighter to move it, or an empty place to hire one";
-const LEADER_STAYS: &str = "The hero stays with the squad";
+const HINT: &str =
+    "Drag fighters · double-click the hero to see its items · right-click anyone to learn of them";
+/// In the hero's window, where there is less room.
+const HERO_HINT: &str = "Drag fighters and items";
+/// There, while the hero's name is pointed at, and while it is typed.
+const NAME_HINT: &str = "Click to give the hero a name";
+const NAMING_HINT: &str = "Enter: keep it · Esc: leave it";
+/// In the capital, where an empty place hires: with a hero there, and without.
+const CAPITAL_HERO_HINT: &str = "Drag fighters · click an empty place to hire one · double-click the hero to see its items · right-click anyone to learn of them";
+const CAPITAL_HINT: &str =
+    "Drag fighters · click an empty place to hire one · right-click anyone to learn of them";
 /// Over the right side of a capital nobody stands in, and on its empty hero's card.
 const NO_HERO: &str = "No hero in the capital";
 const HIRE_HERO: &str = "Hire a hero";
 const CLOSE_TEXT: &str = "Close";
 /// The hint of a squad or garrison a spy scouted: only to look at.
 const WATCHING_HINT: &str = "What your spy saw";
-const GEAR_TEXT: &str = "Equipment";
 
 // Reference layout, centered on x = 960.
 const CENTER_X: f32 = 960.0;
@@ -85,32 +116,39 @@ const LEADER_ROW: [f32; 3] = [160.0, 36.0, 26.0];
 /// The leader's skills, under its line.
 const SKILLS_ROW: [f32; 3] = [198.0, 26.0, 17.0];
 const LINE_ROW: [f32; 3] = [234.0, 30.0, 20.0];
-/// A card (a portrait's shape, 7:8), the gaps between the lines and between lanes, and
-/// the grid's top.
-const CARD: [f32; 2] = [168.0, 192.0];
-const CARD_GAP: [f32; 2] = [16.0, 14.0];
+/// A card (its picture's shape; two and the gap between them make a large one's), the
+/// gaps between the lines and between lanes, and the grid's top.
+const CARD: [f32; 2] = [133.5, 192.0];
+const CARD_GAP: [f32; 2] = [12.5, 14.0];
 const GRID_TOP: f32 = 274.0;
-/// The band at a card's bottom: its height, the name's and the health's text sizes.
-const BAND: f32 = 50.0;
-const NAME_SIZE: f32 = 16.0;
-const HEALTH_SIZE: f32 = 15.0;
-/// The band at a card's top: its height, the level's text size, and the experience bar
-/// along its bottom edge with its colors.
-const RANK_BAND: f32 = 24.0;
-const RANK_SIZE: f32 = 13.0;
-const RANK_BAR: f32 = 3.0;
+/// The band at a portrait's foot (reference px of the card's picture): the name's height
+/// in it, and its own with the level and the experience's bar under that; the name's
+/// and the level's text sizes, and the bar with its colors.
+const NAME_BAND: f32 = 20.0;
+const RANK_BAND: f32 = 36.0;
+const NAME_SIZE: f32 = 14.0;
+const RANK_SIZE: f32 = 11.5;
+const RANK_BAR: f32 = 2.5;
 const RANK_FILL: [u8; 4] = [222, 168, 76, 255];
-const RANK_EMPTY: [u8; 4] = [44, 33, 20, 255];
+const RANK_EMPTY: [u8; 4] = [44, 40, 40, 255];
+const BAND_FILL: [u8; 4] = [4, 4, 6, 222];
 const HINT_ROW: [f32; 3] = [896.0, 30.0, 20.0];
 const CLOSE_TOP: f32 = 950.0;
 /// The price of the next level, under "Upgrade".
 const PRICE_ROW: [f32; 3] = [1020.0, 28.0, 18.0];
 
-const CARD_FILL: [u8; 4] = [16, 13, 11, 235];
-const CARD_EMPTY: [u8; 4] = [10, 8, 7, 170];
-const CARD_EMPTY_BORDER: [u8; 4] = [60, 45, 27, 255];
-const CARD_HOVER_BORDER: [u8; 4] = [190, 140, 86, 255];
-const NO_PORTRAIT: [u8; 4] = [44, 36, 30, 255];
+/// Seconds from one showing of the caret to the next.
+const CARET_BLINK: f32 = 1.0;
+
+/// How far the pointer goes with something before it is dragged (reference px).
+const DRAG_FROM: f32 = 5.0;
+
+/// How a card's frame lights up: the fighter dragged, where what is dragged may go, the
+/// one of those it is over, and whatever is pointed at.
+const LIGHT_PICKED: [u8; 4] = [250, 190, 90, 255];
+const LIGHT_OPEN: [u8; 4] = [116, 142, 92, 255];
+const LIGHT_AIMED: [u8; 4] = [206, 240, 160, 255];
+const LIGHT_HOVER: [u8; 4] = [150, 176, 190, 255];
 /// The hint when a move is refused.
 const REFUSED: [u8; 4] = [226, 120, 96, 255];
 
@@ -127,8 +165,8 @@ pub enum SquadEvent {
     Hire(Grid, Cell),
     /// Hire a hero into the capital nobody stands in.
     HireHero,
-    /// Open the hero's equipment.
-    Gear,
+    /// The hero's window opened over the garrison's screen, or closed: lay it out again.
+    Turned,
 }
 
 /// Where the garrison beside the squad stands, and what the screen tells of it.
@@ -164,8 +202,19 @@ pub struct SquadView {
     figure: Option<usize>,
     /// The garrison shown beside the squad: the capital's or a city's.
     keep: Option<Keep>,
-    /// The place of the fighter picked up, if one is.
-    picked: Option<(Grid, Cell)>,
+    /// The hero's own window is open over the garrison's screen.
+    hero_open: bool,
+    /// What the pointer holds, and where that may be dropped (found as it begins to be
+    /// dragged).
+    drag: Drag<Held>,
+    open_to: Vec<Onto>,
+    /// The last click on an item or a fighter.
+    clicks: DoubleClick<Held>,
+    /// The place of the fighter the window over the screen tells of.
+    told_of: Option<(Grid, Cell)>,
+    /// The hero's name while it is typed, and when a key last changed it (see `time`).
+    naming: Option<TextField>,
+    typed_at: f32,
     /// Why the last move was refused (an English text), until the next click.
     refused: Option<&'static str>,
     /// Someone else's squad or garrison a spy scouted: shown, never changed (only
@@ -173,7 +222,13 @@ pub struct SquadView {
     watching: bool,
     base: usize,
     language: Language,
-    title: LabelId,
+    hero_window: HeroWindow,
+    bag: Bag,
+    /// What of a row the wheel has turned so far.
+    wheel: f32,
+    fighter_window: FighterWindow,
+    /// The seconds the embers round the hero's window have flown.
+    time: f32,
     capital_title: LabelId,
     city_title: LabelId,
     leader: LabelId,
@@ -199,7 +254,6 @@ pub struct SquadView {
     close: StoneButton,
     upgrade: StoneButton,
     buildings: StoneButton,
-    gear: StoneButton,
     scale: f32,
     origin: [f32; 2],
     viewport: [f32; 2],
@@ -219,21 +273,29 @@ impl SquadView {
         upgrade.relabel(renderer, language);
         let buildings = StoneButton::new(renderer, BUILDINGS_TEXT, true);
         buildings.relabel(renderer, language);
-        let gear = StoneButton::new(renderer, GEAR_TEXT, true);
-        gear.relabel(renderer, language);
         let mut line_names =
-            || LINE_NAMES.map(|name| renderer.create_label(language.tr(name), centered));
+            || LINE_NAMES.map(|name| gothic::label(renderer, language.tr(name), centered));
         let lines = [line_names(), line_names()];
         Self {
             open: false,
             figure: None,
             keep: None,
-            picked: None,
+            hero_open: false,
+            drag: Drag::default(),
+            open_to: Vec::new(),
+            clicks: DoubleClick::default(),
+            told_of: None,
+            naming: None,
+            typed_at: 0.0,
             refused: None,
             watching: false,
             base,
             language,
-            title: renderer.create_label(language.tr(TITLE), bold),
+            hero_window: HeroWindow::new(renderer, language),
+            bag: Bag::new(renderer, language),
+            wheel: 0.0,
+            fighter_window: FighterWindow::new(renderer, language),
+            time: 0.0,
             capital_title: renderer.create_label(language.tr(CAPITAL_TITLE), bold),
             city_title: renderer.create_label(language.tr(CITY_TITLE), bold),
             leader: renderer.create_label("", centered),
@@ -244,14 +306,13 @@ impl SquadView {
             hire_hero: renderer.create_label(language.tr(HIRE_HERO), bold),
             lines,
             hint: renderer.create_label("", centered),
-            names: [(); 2 * PLACES].map(|_| renderer.create_label("", bold)),
-            healths: [(); 2 * PLACES].map(|_| renderer.create_label("", centered)),
-            ranks: [(); 2 * PLACES].map(|_| renderer.create_label("", centered)),
-            shown: vec![String::new(); 6 + 6 * PLACES],
+            names: [(); 2 * PLACES].map(|_| gothic::label(renderer, "", bold)),
+            healths: [(); 2 * PLACES].map(|_| gothic::label(renderer, "", bold)),
+            ranks: [(); 2 * PLACES].map(|_| gothic::label(renderer, "", centered)),
+            shown: vec![String::new(); NAMES_FROM + 6 * PLACES],
             close,
             upgrade,
             buildings,
-            gear,
             scale: 1.0,
             origin: [0.0; 2],
             viewport: [0.0; 2],
@@ -276,17 +337,56 @@ impl SquadView {
         self.watching = false;
         self.figure = figure;
         self.set_keep(keep);
-        self.picked = None;
-        self.refused = None;
+        self.settle();
+        self.bag.open();
         self.close.reset_animation();
         self.upgrade.reset_animation();
         self.buildings.reset_animation();
-        self.gear.reset_animation();
+    }
+
+    /// Nothing dragged, clicked, refused nor told of: as it opens and closes.
+    fn settle(&mut self) {
+        self.hero_open = false;
+        self.put_back();
+        self.clicks.forget();
+        self.told_of = None;
+        self.refused = None;
+        self.naming = None;
+        self.wheel = 0.0;
+    }
+
+    /// Whether the hero's name is being typed.
+    pub fn is_naming(&self) -> bool {
+        self.naming.is_some()
+    }
+
+    /// Whether the pointer's id `hovered` is the hero's name.
+    pub fn is_name(&self, hovered: Option<usize>) -> bool {
+        hovered == Some(self.base + NAME)
+    }
+
+    /// The line the hero's name is typed in, for what is typed now.
+    pub fn typed(&mut self) -> Option<&mut TextField> {
+        self.typed_at = self.time;
+        self.naming.as_mut()
+    }
+
+    /// The name typed is `figure`'s from now on.
+    pub fn finish_naming(&mut self, figure: Option<&mut Figure>) {
+        if let Some((field, figure)) = self.naming.take().zip(figure) {
+            figure.rename(field.text(), self.language);
+            tracing::info!(name = figure.own_name(), "the hero is named");
+        }
+    }
+
+    /// Whether the caret shows now: at each key, then on and off.
+    fn caret_shows(&self) -> bool {
+        (self.time - self.typed_at).rem_euclid(CARET_BLINK) < CARET_BLINK / 2.0
     }
 
     /// Opens, only to look at, the squad of someone else's `figure` or (with none) the
     /// garrison of `keep`, as a spy scouted it: no moves, no hiring, no upgrade, no
-    /// equipment. Lay the screen out again after it.
+    /// items. Lay the screen out again after it.
     pub fn open_watched(&mut self, figure: Option<usize>, keep: Option<Keep>) {
         self.open(figure, keep);
         self.watching = true;
@@ -312,20 +412,40 @@ impl SquadView {
         );
     }
 
+    /// The keep whose garrison is on the screen: not while the hero's window is open over
+    /// it.
+    fn shown_keep(&self) -> Option<Keep> {
+        self.keep.filter(|_| !self.hero_open)
+    }
+
+    /// The hero's window shows: a hero's squad with no garrison beside it.
+    pub fn in_hero_window(&self) -> bool {
+        self.shown_keep().is_none() && self.figure.is_some()
+    }
+
     fn in_city(&self) -> bool {
-        matches!(self.keep, Some(Keep::City { .. }))
+        matches!(self.shown_keep(), Some(Keep::City { .. }))
     }
 
     fn in_capital(&self) -> bool {
-        matches!(self.keep, Some(Keep::Capital { .. }))
+        matches!(self.shown_keep(), Some(Keep::Capital { .. }))
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.watching = false;
         self.figure = None;
-        self.picked = None;
-        self.refused = None;
+        self.settle();
+    }
+
+    /// Esc: the name stays as it was before it was typed, what is dragged goes back, the window that tells of a fighter closes, or the
+    /// hero's own over a garrison's screen does; whether any of them did (lay the screen
+    /// out again after it).
+    pub fn step_back(&mut self) -> bool {
+        self.naming.take().is_some()
+            || self.put_back()
+            || self.told_of.take().is_some()
+            || (self.open && std::mem::take(&mut self.hero_open))
     }
 
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2], kit: &UiKit) {
@@ -334,24 +454,23 @@ impl SquadView {
         self.origin = canvas_origin(scale, viewport);
         let [w, h] = STONE_BUTTON_SIZE;
         // In a city "Upgrade" stands under the garrison, in the capital "Buildings", and
-        // "Close" under the squad, beside "Equipment" when a hero is shown.
-        let squad_x = if self.keep.is_some() {
+        // "Close" under the squad; what a spy saw has it in the middle.
+        let close_x = if self.shown_keep().is_some() && !self.watching {
             SQUAD_X
         } else {
             CENTER_X
         };
-        // What a spy saw has only "Close", under it in the middle.
-        let close_x = if self.watching {
-            CENTER_X
-        } else if self.figure.is_some() {
-            squad_x + (w + STONE_BUTTON_GAP) / 2.0
+        let close = if self.in_hero_window() {
+            // In the window's own corner.
+            let [w, h] = hero_window::BUTTON;
+            let [left, up] = hero_window::CORNER;
+            let [x, y] = [hero_window::BUTTON_LEFT, hero_window::BUTTON_TOP];
+            self.at(left + x, up + y, w, h)
         } else {
-            squad_x
+            self.at(close_x - w / 2.0, CLOSE_TOP, w, h)
         };
-        let rect = self.at(close_x - w / 2.0, CLOSE_TOP, w, h);
-        self.close.place(rect, &kit.button);
-        let rect = self.at(close_x - w - STONE_BUTTON_GAP - w / 2.0, CLOSE_TOP, w, h);
-        self.gear.place(rect, &kit.button);
+        self.close.place(close, &kit.button);
+        self.bag.layout(scale, self.origin);
         let rect = self.at(GARRISON_X - w / 2.0, CLOSE_TOP, w, h);
         self.upgrade.place(rect, &kit.button);
         self.buildings.place(rect, &kit.button);
@@ -359,11 +478,15 @@ impl SquadView {
 
     /// The squad's places (when shown), the garrison's (when shown), then "Close" and,
     /// in a city, "Upgrade" or, in the capital, "Buildings" (and the empty hero's card
-    /// when nobody stands there), from the id base given to [`Self::new`].
+    /// when nobody stands there), or in the hero's window its items, from the id base
+    /// given to [`Self::new`]. While something is dragged there is nothing to click.
     pub fn hit_test(&self, x: f32, y: f32, kit: &UiKit) -> Hit {
-        let close = self.close.hit_target(self.base + CLOSE, &kit.button);
-        if self.watching {
-            return topmost_hit([close], x, y);
+        // Any click closes the window over the screen.
+        if self.told_of.is_some() {
+            return Hit::Interactive(self.base + WINDOW);
+        }
+        if self.drag.dragged().is_some() {
+            return Hit::Nothing;
         }
         let cells = self.grids().into_iter().flat_map(|grid| {
             Cell::all().map(|cell| HitTarget {
@@ -372,6 +495,11 @@ impl SquadView {
                 interactive: true,
             })
         });
+        let close = self.close.hit_target(self.base + CLOSE, &kit.button);
+        let common = cells.chain([close]);
+        if self.watching {
+            return topmost_hit(common, x, y);
+        }
         let upgrade = self
             .in_city()
             .then(|| self.upgrade.hit_target(self.base + UPGRADE, &kit.button));
@@ -384,20 +512,50 @@ impl SquadView {
             shape: HitShape::Rectangle(self.hero_rect()),
             interactive: true,
         });
-        let gear = self
-            .figure
-            .is_some()
-            .then(|| self.gear.hit_target(self.base + GEAR, &kit.button));
+        let items = self
+            .in_hero_window()
+            .then(|| self.bag.hit_targets(self.base + ITEMS));
+        let name = self.in_hero_window().then(|| HitTarget {
+            id: self.base + NAME,
+            shape: HitShape::Rectangle(hero_window::plate_rect(self.scale, self.origin)),
+            interactive: true,
+        });
         topmost_hit(
-            cells
-                .chain([close])
+            common
                 .chain(upgrade)
                 .chain(buildings)
                 .chain(hero)
-                .chain(gear),
+                .chain(name)
+                .chain(items.into_iter().flatten()),
             x,
             y,
         )
+    }
+
+    /// What is under the hero's window when `figure`'s is shown (see
+    /// [`HeroWindow::draw_chamber`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_chamber(
+        &self,
+        frame: &mut UiFrame,
+        scene: &mut SceneFrame,
+        kit: &UiKit,
+        figure: &mut Figure,
+        front: TextureSetId,
+        material: SpriteMaterial,
+    ) {
+        HeroWindow::draw_chamber(
+            frame,
+            scene,
+            kit,
+            figure,
+            front,
+            material,
+            self.time,
+            self.scale,
+            self.origin,
+            self.viewport,
+        );
     }
 
     /// The capital with nobody standing in it: its screen offers a hero.
@@ -405,106 +563,244 @@ impl SquadView {
         self.in_capital() && self.figure.is_none() && !self.watching
     }
 
-    /// A click on `id` (from [`Self::hit_test`]), `None` for a click off the grids;
-    /// `squad` is the figure's when one is shown, `garrison` the keep's when it shows.
+    /// What is at the screen position (`x`, `y`) for something to be dropped on.
+    fn onto_at(&self, x: f32, y: f32) -> Option<Onto> {
+        let place = self.grids().into_iter().find_map(|grid| {
+            let mut cells = Cell::all().into_iter();
+            let cell = cells.find(|&cell| self.card_rect(grid, cell).contains(x, y))?;
+            Some(Onto::Place(grid, cell))
+        });
+        if place.is_some() || !self.in_hero_window() || self.watching {
+            return place;
+        }
+        match self.bag.landing(x, y) {
+            Some(Spot::Worn(place)) => Some(Onto::Worn(place)),
+            Some(Spot::Bag(index)) => Some(Onto::Bag(index)),
+            _ => {
+                let Rect {
+                    x: left,
+                    y: top,
+                    w,
+                    h,
+                } = gothic::HERO_STAGE;
+                let [across, down] = hero_window::CORNER;
+                let stage = self.at(across + left, down + top, w, h);
+                stage.contains(x, y).then_some(Onto::Hero)
+            }
+        }
+    }
+
+    /// The pointer went down at (`x`, `y`): it holds the fighter or the item there, if
+    /// any, to drag it.
+    pub fn press(
+        &mut self,
+        [x, y]: [f32; 2],
+        figure: Option<&Figure>,
+        garrison: Option<&Garrison>,
+    ) {
+        if self.watching || self.told_of.is_some() {
+            return;
+        }
+        let held = self.onto_at(x, y).and_then(|onto| match onto {
+            Onto::Place(grid, cell) => {
+                who_at(figure, garrison, grid, cell).map(|_| Held::Fighter(grid, cell))
+            }
+            Onto::Worn(place) => held_item(Spot::Worn(place), figure?),
+            Onto::Bag(index) => held_item(Spot::Bag(index), figure?),
+            Onto::Hero => None,
+        });
+        if let Some(held) = held {
+            self.drag.hold(held, [x, y]);
+        }
+    }
+
+    /// The pointer moved to `at`. Once it has gone some way with what it holds, that is
+    /// dragged, and every place it may be dropped on lights up. Whether that began now.
+    pub fn pointer_moved(
+        &mut self,
+        at: [f32; 2],
+        figure: Option<&Figure>,
+        garrison: Option<&Garrison>,
+    ) -> bool {
+        let Some(held) = self.drag.moved(at, DRAG_FROM * self.scale) else {
+            return false;
+        };
+        self.refused = None;
+        self.clicks.forget();
+        let garrison = garrison.filter(|_| self.shown_keep().is_some());
+        let places = (self.grids().into_iter())
+            .flat_map(|grid| Cell::all().map(|cell| Onto::Place(grid, cell)));
+        let items = (0..items::PLACES.len())
+            .map(Onto::Worn)
+            .chain([Onto::Bag(usize::MAX)])
+            .filter(|_| self.in_hero_window());
+        self.open_to = places
+            .chain(items)
+            .filter(|&onto| squad_moves::would(held, onto, figure, garrison))
+            .collect();
+        true
+    }
+
+    /// The pointer came up at (`x`, `y`): what was dragged is dropped there, or goes back
+    /// if it may not be (the hint then says why). Whether anything was dragged; if not,
+    /// it was a click.
+    pub fn release(
+        &mut self,
+        [x, y]: [f32; 2],
+        figure: Option<&mut Figure>,
+        garrison: Option<&mut Garrison>,
+    ) -> bool {
+        self.open_to.clear();
+        let Some(held) = self.drag.release() else {
+            return false;
+        };
+        let garrison = garrison.filter(|_| self.shown_keep().is_some());
+        if let Some(onto) = self.onto_at(x, y) {
+            self.refused = squad_moves::drop_onto(held, onto, figure, garrison).err();
+        }
+        true
+    }
+
+    /// What is held or dragged goes back to its place; whether anything was dragged.
+    pub fn put_back(&mut self) -> bool {
+        self.open_to.clear();
+        self.drag.release().is_some()
+    }
+
+    /// The wheel turned by `notches` (up: positive) over the hero's window: its bag
+    /// scrolls.
+    pub fn scroll(&mut self, notches: f32, figure: Option<&Figure>) {
+        let Some(figure) = figure.filter(|_| self.in_hero_window() && !self.watching) else {
+            return;
+        };
+        if self.told_of.is_some() || !notches.is_finite() {
+            return;
+        }
+        self.wheel += notches;
+        let rows = self.wheel.trunc();
+        self.wheel -= rows;
+        self.bag.scroll(-rows as i32, figure.gear.bag().len());
+    }
+
+    /// A click on `id` (from [`Self::hit_test`]) at the time `now`, `None` for a click
+    /// off everything; `garrison` is the keep's when it shows.
     pub fn click(
         &mut self,
         id: Option<usize>,
-        squad: Option<&mut Squad>,
-        garrison: Option<&mut Garrison>,
+        now: Instant,
+        figure: Option<&mut Figure>,
+        garrison: Option<&Garrison>,
     ) -> Option<SquadEvent> {
         self.refused = None;
-        let Some(local) = id.and_then(|id| id.checked_sub(self.base)) else {
-            self.picked = None;
+        if self.told_of.take().is_some() {
             return None;
-        };
+        }
+        let local = id.and_then(|id| id.checked_sub(self.base))?;
         if local == CLOSE {
-            return Some(SquadEvent::Close);
+            let over = std::mem::take(&mut self.hero_open);
+            return Some(if over {
+                SquadEvent::Turned
+            } else {
+                SquadEvent::Close
+            });
+        }
+        if let Some((grid, cell)) = place_of(local) {
+            let garrison = garrison.filter(|_| self.shown_keep().is_some());
+            let Some(who) = who_at(figure.as_deref(), garrison, grid, cell) else {
+                self.clicks.forget();
+                // An empty place of the capital hires.
+                let hires = self.in_capital() && !self.watching;
+                return hires.then_some(SquadEvent::Hire(grid, cell));
+            };
+            // Beside a garrison a double click on the hero shows its items. (The window
+            // that tells of a fighter is the right button's: see [`Self::look_at`].)
+            let twice = self.clicks.click(Held::Fighter(grid, cell), now);
+            if !twice || who != Who::Leader || self.in_hero_window() || self.watching {
+                return None;
+            }
+            self.hero_open = true;
+            self.bag.open();
+            return Some(SquadEvent::Turned);
         }
         if self.watching {
             return None;
         }
-        if local == UPGRADE {
-            self.picked = None;
-            return (self.in_city() && self.upgrade.enabled).then_some(SquadEvent::Upgrade);
+        match local {
+            UPGRADE => (self.in_city() && self.upgrade.enabled).then_some(SquadEvent::Upgrade),
+            BUILDINGS => self.in_capital().then_some(SquadEvent::Buildings),
+            HERO => self.hero_wanted().then_some(SquadEvent::HireHero),
+            NAME => {
+                // All of it selected, to type another; the next click puts the caret in it.
+                if let Some(field) = self.typed() {
+                    field.press(TextKey::End);
+                } else {
+                    let called = figure?.called(self.language);
+                    self.naming = Some(TextField::new(called, NAME_LETTERS));
+                }
+                None
+            }
+            _ => {
+                let spot = local.checked_sub(ITEMS).and_then(|id| self.bag.spot(id))?;
+                self.click_item(spot, now, figure?);
+                None
+            }
         }
-        if local == BUILDINGS {
-            self.picked = None;
-            return self.in_capital().then_some(SquadEvent::Buildings);
-        }
-        if local == HERO {
-            self.picked = None;
-            return self.hero_wanted().then_some(SquadEvent::HireHero);
-        }
-        if local == GEAR {
-            self.picked = None;
-            return self.figure.is_some().then_some(SquadEvent::Gear);
-        }
-        let (grid, cell) = place_of(local)?;
-        let garrison = garrison.filter(|_| self.keep.is_some());
-        let shown = match grid {
-            Grid::Squad => squad.is_some(),
-            Grid::Garrison => garrison.is_some(),
+    }
+
+    /// A click on the hero's items: the second one on an item puts it on, takes it off,
+    /// or gives the hero the potion.
+    fn click_item(&mut self, spot: Spot, now: Instant, figure: &mut Figure) {
+        let rows = match spot {
+            Spot::Earlier => -1,
+            Spot::Later => 1,
+            Spot::Worn(_) | Spot::Bag(_) => 0,
         };
-        if !shown {
-            return None;
+        self.bag.scroll(rows, figure.gear.bag().len());
+        let Some(held) = held_item(spot, figure) else {
+            self.clicks.forget();
+            return;
+        };
+        if !self.clicks.click(held, now) {
+            return;
         }
-        let at =
-            |squad: Option<&Squad>, garrison: Option<&Garrison>, grid: Grid, cell: Cell| match grid
-            {
-                Grid::Squad => squad?.at(cell).map(|member| match member {
-                    Member::Leader => Who::Leader,
-                    Member::Unit(index) => Who::Unit(Grid::Squad, index),
-                }),
-                Grid::Garrison => garrison?
-                    .at(cell)
-                    .map(|index| Who::Unit(Grid::Garrison, index)),
-            };
-        let there = at(squad.as_deref(), garrison.as_deref(), grid, cell);
-        match self.picked.take() {
-            // An empty place of the capital hires.
-            None if there.is_none() && self.in_capital() => {
-                return Some(SquadEvent::Hire(grid, cell));
-            }
-            None => {
-                if there.is_some() {
-                    self.picked = Some((grid, cell));
-                }
-            }
-            // The same fighter again (a large one has two places): put it down.
-            Some((from_grid, from))
-                if from_grid == grid
-                    && at(squad.as_deref(), garrison.as_deref(), grid, from) == there => {}
-            Some(from) => {
-                let moved = match (squad, garrison) {
-                    (Some(squad), Some(garrison)) => {
-                        squad::transfer(squad, garrison, from, (grid, cell))
-                    }
-                    (Some(squad), None) => Ok(squad.swap(from.1, cell)),
-                    // The capital's garrison alone: its fighters trade places.
-                    (None, Some(garrison)) => Ok(garrison.swap(from.1, cell)),
-                    (None, None) => Ok(false),
-                };
-                match moved {
-                    Ok(true) => tracing::info!(
-                        from = ?from.0,
-                        from_cell = %from.1.name(),
-                        to = ?grid,
-                        to_cell = %cell.name(),
-                        "fighter moved"
-                    ),
-                    Ok(false) => {}
-                    Err(SquadError::LeaderStays) => self.refused = Some(LEADER_STAYS),
-                    Err(SquadError::Leadership { .. }) => self.refused = Some(NO_LEADERSHIP),
-                    Err(SquadError::Places { .. }) => self.refused = Some(NO_PLACE),
-                    Err(error) => tracing::warn!("a move failed: {error}"),
-                }
-            }
+        let onto = if matches!(held, Held::Worn(_)) {
+            Onto::Bag(usize::MAX)
+        } else {
+            Onto::Hero
+        };
+        self.refused = match squad_moves::drop_onto(held, onto, Some(figure), None) {
+            // The hero is whole: the potion may be for another.
+            Err(items::WHOLE) if !figure.squad.units().is_empty() => Some(bag::HEAL_HOW),
+            done => done.err(),
+        };
+    }
+
+    /// The right button went down at (`x`, `y`): the window tells of the fighter there,
+    /// or closes. Whether anything changed.
+    pub fn look_at(
+        &mut self,
+        [x, y]: [f32; 2],
+        figure: Option<&Figure>,
+        garrison: Option<&Garrison>,
+    ) -> bool {
+        if self.drag.dragged().is_some() {
+            return false;
         }
-        None
+        let before = self.told_of.take();
+        if before.is_none()
+            && let Some(Onto::Place(grid, cell)) = self.onto_at(x, y)
+        {
+            let there = who_at(figure, garrison, grid, cell);
+            self.told_of = there.map(|_| (grid, cell));
+        }
+        self.told_of != before
     }
 
     pub fn animate(&mut self, hovered: Option<usize>, pressed: Option<usize>, dt: f32) {
+        if dt.is_finite() {
+            self.time += dt.max(0.0);
+        }
+        self.fighter_window.animate(self.told_of.is_some(), dt);
         let close = Some(self.base + CLOSE);
         self.close.animate(hovered == close, pressed == close, dt);
         let upgrade = Some(self.base + UPGRADE);
@@ -513,12 +809,11 @@ impl SquadView {
         let buildings = Some(self.base + BUILDINGS);
         self.buildings
             .animate(hovered == buildings, pressed == buildings, dt);
-        let gear = Some(self.base + GEAR);
-        self.gear.animate(hovered == gear, pressed == gear, dt);
     }
 
     /// Draws the squad of `figure` over the map, beside `garrison` when it shows (with
-    /// no figure, the capital's garrison alone); `hovered` is the pointer's id.
+    /// no figure, the capital's garrison alone); `hovered` is the pointer's id, and
+    /// `pointer` where it is or was last seen.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -527,36 +822,172 @@ impl SquadView {
         kit: &UiKit,
         figure: Option<&Figure>,
         garrison: Option<&Garrison>,
-        portraits: &[(&'static FigureKind, TextureSetId)],
+        portraits: &[(&'static FigureKind, Portrait)],
         hovered: Option<usize>,
+        pointer: Option<[f32; 2]>,
     ) {
-        let garrison = garrison.filter(|_| self.keep.is_some());
+        let garrison = garrison.filter(|_| self.shown_keep().is_some());
+        if let Some(figure) = figure {
+            self.bag.scroll(0, figure.gear.bag().len());
+        }
+        let pointed = self.pointed(hovered, pointer);
+        self.draw_screen(
+            renderer, frame, kit, figure, garrison, portraits, hovered, pointed,
+        );
+        if let (Some(held), Some(at)) = (self.drag.dragged(), pointer) {
+            self.draw_dragged(frame, kit, held, at, figure, garrison, portraits);
+        } else if let (Some(Onto::Worn(_) | Onto::Bag(_)), Some(figure)) = (pointed, figure) {
+            let spot = pointed.and_then(spot_of);
+            let gear = &figure.gear;
+            if let Some(spot) = spot.filter(|_| self.told_of.is_none()) {
+                self.bag.tell(renderer, frame, kit, gear, spot);
+            }
+        }
+        self.draw_told(renderer, frame, kit, figure, garrison, portraits);
+    }
+
+    /// What the pointer is on: what a drop would go to while something is dragged, what
+    /// it would click otherwise.
+    fn pointed(&self, hovered: Option<usize>, pointer: Option<[f32; 2]>) -> Option<Onto> {
+        if self.drag.dragged().is_some() {
+            return pointer.and_then(|[x, y]| self.onto_at(x, y));
+        }
+        let local = hovered?.checked_sub(self.base)?;
+        if let Some((grid, cell)) = place_of(local) {
+            return Some(Onto::Place(grid, cell));
+        }
+        match self.bag.spot(local.checked_sub(ITEMS)?)? {
+            Spot::Worn(place) => Some(Onto::Worn(place)),
+            Spot::Bag(index) => Some(Onto::Bag(index)),
+            Spot::Earlier | Spot::Later => None,
+        }
+    }
+
+    /// The fighter's card or the item `held`, in the pointer's hand at (`x`, `y`), over
+    /// everything.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dragged(
+        &self,
+        frame: &mut UiFrame,
+        kit: &UiKit,
+        held: Held,
+        [x, y]: [f32; 2],
+        figure: Option<&Figure>,
+        garrison: Option<&Garrison>,
+        portraits: &[(&'static FigureKind, Portrait)],
+    ) {
+        let item = |spot| figure.and_then(|figure| item_at(spot, figure));
+        let item = match held {
+            Held::Worn(place) => item(Spot::Worn(place)),
+            Held::Carried(index) => item(Spot::Bag(index)),
+            Held::Fighter(grid, cell) => {
+                let Some(card) = card_at(figure, garrison, grid, cell) else {
+                    return;
+                };
+                let Rect { w, h, .. } = self.member_rect(grid, card.large, cell);
+                let rect = Rect::new((x - w / 2.0).round(), (y - h / 2.0).round(), w, h);
+                // (Cards are drawn into the group layer: the overlay stands in for it.)
+                std::mem::swap(&mut frame.group_sprites, &mut frame.overlay_sprites);
+                let face = card.face(portraits);
+                gothic::push_card(frame, kit, rect, card.large, face, Some(LIGHT_PICKED));
+                std::mem::swap(&mut frame.group_sprites, &mut frame.overlay_sprites);
+                return;
+            }
+        };
+        if let Some(item) = item {
+            self.bag.draw_dragged(frame, kit, item, [x, y]);
+        }
+    }
+
+    /// The window that tells of a fighter, if it is open.
+    fn draw_told(
+        &mut self,
+        renderer: &mut UiRenderer,
+        frame: &mut UiFrame,
+        kit: &UiKit,
+        figure: Option<&Figure>,
+        garrison: Option<&Garrison>,
+        portraits: &[(&'static FigureKind, Portrait)],
+    ) {
+        let Some((grid, cell)) = self.told_of else {
+            return;
+        };
+        let guard = match self.shown_keep() {
+            Some(Keep::City { guard, .. }) => guard,
+            Some(Keep::Capital { .. }) => CAPITAL_GUARD,
+            None => 0,
+        };
+        let party = match grid {
+            Grid::Squad => figure.map(Party::Hero),
+            Grid::Garrison => garrison.map(|garrison| Party::Garrison { garrison, guard }),
+        };
+        let side = if self.watching {
+            Side::Enemy
+        } else {
+            Side::Player
+        };
+        let card = card_at(figure, garrison, grid, cell);
+        let (Some(party), Some(card)) = (party, card) else {
+            self.told_of = None;
+            return;
+        };
+        let unit = match card.who {
+            Who::Leader => None,
+            Who::Unit(_, index) => Some(index),
+        };
+        let line = clash::line_up(party, side);
+        let Some((fighter, _)) = line.iter().find(|(_, at)| *at == unit) else {
+            return;
+        };
+        let about = About {
+            kind: card.kind,
+            name: card.name(figure, self.language),
+            rank: card.rank,
+            fighter,
+            health: card.health,
+            lasts: String::new(),
+            portrait: picture_of(portraits, card.kind),
+        };
+        let size = self.viewport.map(|side| side / self.scale.max(1e-3));
+        self.fighter_window
+            .draw(renderer, frame, kit, &about, size, self.scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_screen(
+        &mut self,
+        renderer: &mut UiRenderer,
+        frame: &mut UiFrame,
+        kit: &UiKit,
+        figure: Option<&Figure>,
+        garrison: Option<&Garrison>,
+        portraits: &[(&'static FigureKind, Portrait)],
+        hovered: Option<usize>,
+        pointed: Option<Onto>,
+    ) {
         let scale = self.scale;
         let language = self.language;
-        push_flat(
-            &mut frame.group_sprites,
-            kit,
-            Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
-            palette::OVERLAY,
-        );
-
+        let in_hero_window = self.in_hero_window();
         // Texts: set again only when they change.
         let leader = figure.map_or_else(
             || language.tr(NO_HERO).to_owned(),
             |figure| {
                 format!(
                     "{} · {}",
-                    language.tr(figure.kind().name),
+                    figure.called(language),
                     language.leadership(figure.squad.used(), figure.squad.leadership())
                 )
             },
         );
-        let hint = language.tr(match (self.refused, self.picked) {
+        let hint = language.tr(match self.refused {
             _ if self.watching => WATCHING_HINT,
-            (Some(refused), _) => refused,
-            (None, Some(_)) => HINT_PICKED,
-            (None, None) if self.in_capital() => CAPITAL_HINT,
-            (None, None) => HINT,
+            _ if self.naming.is_some() => NAMING_HINT,
+            Some(refused) => refused,
+            None if hovered == Some(self.base + NAME) => NAME_HINT,
+            None if in_hero_window => HERO_HINT,
+            None if self.in_capital() && figure.is_some() => CAPITAL_HERO_HINT,
+            None if self.in_capital() => CAPITAL_HINT,
+            None => HINT,
         });
         let skills = figure.map_or(String::new(), |figure| {
             known_skills(&figure.skills, language)
@@ -564,7 +995,7 @@ impl SquadView {
         let places = garrison.map_or(String::new(), |garrison| {
             language.garrison(garrison.used(), garrison.places())
         });
-        let (perks, price) = match self.keep {
+        let (perks, price) = match self.shown_keep() {
             Some(Keep::Capital { heal }) => (language.city_perks(None, 0, heal, 0), String::new()),
             Some(Keep::City {
                 level,
@@ -593,7 +1024,7 @@ impl SquadView {
                 };
                 if card.shown_from(cell) {
                     let index = place_id(grid, cell);
-                    names[index] = language.tr(card.kind.name).to_owned();
+                    names[index] = card.name(figure, language).to_owned();
                     healths[index] = format!("{} / {}", card.health, card.max_health);
                     ranks[index] = language.rank(
                         card.rank.level,
@@ -625,32 +1056,63 @@ impl SquadView {
             }
         }
 
+        if let Some(figure) = figure.filter(|_| in_hero_window) {
+            self.hero_window.draw(
+                renderer,
+                frame,
+                kit,
+                figure,
+                picture_of(portraits, figure.kind()),
+                Plate {
+                    typed: self
+                        .naming
+                        .as_ref()
+                        .map(|field| (field, self.caret_shows())),
+                    open: !self.watching,
+                    pointed: hovered == Some(self.base + NAME),
+                },
+                (hint, self.refused.is_some()),
+                scale,
+                self.origin,
+            );
+            if !self.watching {
+                let away = match self.drag.dragged() {
+                    Some(Held::Worn(place)) => Some(Spot::Worn(place)),
+                    Some(Held::Carried(index)) => Some(Spot::Bag(index)),
+                    _ => None,
+                };
+                let pointed = pointed.and_then(spot_of);
+                self.bag
+                    .draw(frame, kit, &figure.gear, pointed, away, |spot| match spot {
+                        Spot::Worn(place) => self.open_to.contains(&Onto::Worn(place)),
+                        Spot::Bag(_) => self.open_to.contains(&Onto::Bag(usize::MAX)),
+                        Spot::Earlier | Spot::Later => false,
+                    });
+            }
+        }
         let text_size = |size: f32| (size * scale).round();
         let row = |[top, h, _]: [f32; 3]| self.at(CENTER_X - 600.0, top, 1200.0, h);
         // A row over one grid (as wide as the gap to the other allows).
-        let over = |grid: Grid, [top, h, _]: [f32; 3]| {
-            if self.keep.is_some() {
-                let middle = self.grid_x(grid);
-                self.at(middle - 270.0, top, 540.0, h)
-            } else {
-                row([top, h, 0.0])
-            }
+        let over =
+            |grid: Grid, [top, h, _]: [f32; 3]| self.at(self.grid_x(grid) - 270.0, top, 540.0, h);
+        let title = match self.shown_keep() {
+            Some(Keep::Capital { .. }) => Some(self.capital_title),
+            Some(Keep::City { .. }) => Some(self.city_title),
+            None => None,
         };
-        let title = match self.keep {
-            Some(Keep::Capital { .. }) => self.capital_title,
-            Some(Keep::City { .. }) => self.city_title,
-            None => self.title,
-        };
-        widgets::push_label(
-            frame,
-            title,
-            row(TITLE_ROW),
-            text_size(TITLE_ROW[2]),
-            palette::TEXT,
-            true,
-        );
+        if let Some(title) = title {
+            widgets::push_label(
+                frame,
+                title,
+                row(TITLE_ROW),
+                text_size(TITLE_ROW[2]),
+                palette::TEXT,
+                true,
+            );
+        }
         // A garrison a spy saw stands alone: no word of a hero.
-        if figure.is_some() || !self.watching {
+        let beside = self.shown_keep().is_some();
+        if beside && (figure.is_some() || !self.watching) {
             widgets::push_label(
                 frame,
                 self.leader,
@@ -660,24 +1122,19 @@ impl SquadView {
                 true,
             );
         }
-        if figure.is_some_and(|figure| !figure.skills.is_empty()) {
-            let skills_row = if self.keep.is_some() {
-                // Wider than the grid: the list may be long.
-                let [top, h, _] = SKILLS_ROW;
-                self.at(SQUAD_X - 340.0, top, 680.0, h)
-            } else {
-                row(SKILLS_ROW)
-            };
+        if beside && figure.is_some_and(|figure| !figure.skills.is_empty()) {
+            // Wider than the grid: the list may be long.
+            let [top, h, _] = SKILLS_ROW;
             widgets::push_label(
                 frame,
                 self.skills,
-                skills_row,
+                self.at(SQUAD_X - 340.0, top, 680.0, h),
                 text_size(SKILLS_ROW[2]),
                 palette::TEXT,
                 true,
             );
         }
-        if self.keep.is_some() {
+        if beside {
             widgets::push_label(
                 frame,
                 self.garrison_name,
@@ -701,57 +1158,73 @@ impl SquadView {
                 .zip(self.lines[grid_slot(grid)])
             {
                 let card = self.card_rect(grid, Cell { line, lane: 0 });
-                let [top, h, size] = LINE_ROW;
+                let [top, h, size] = self.line_row();
                 let y = self.at(0.0, top, 0.0, h);
                 let rect = Rect::new(card.x - 40.0 * scale, y.y, card.w + 80.0 * scale, y.h);
-                widgets::push_label(frame, label, rect, text_size(size), palette::TEXT, true);
+                let color = if in_hero_window {
+                    gothic::GOLD
+                } else {
+                    palette::TEXT
+                };
+                widgets::push_label(frame, label, rect, text_size(size), color, true);
             }
         }
 
-        let hovered_place = hovered
-            .and_then(|id| id.checked_sub(self.base))
-            .and_then(place_of);
-        let who = |(grid, cell): (Grid, Cell)| who_at(figure, garrison, grid, cell);
-        let hovered_who = hovered_place.and_then(who);
-        let picked_who = self.picked.and_then(who);
+        let who = |onto: Onto| match onto {
+            Onto::Place(grid, cell) => who_at(figure, garrison, grid, cell),
+            _ => None,
+        };
+        let dragging = self.drag.dragged().is_some();
+        let picked = match self.drag.dragged() {
+            Some(Held::Fighter(grid, cell)) => who(Onto::Place(grid, cell)),
+            _ => None,
+        };
+        let pointed_who = pointed.and_then(who);
+        // Who stands in the places something may be dropped on.
+        let open: Vec<Who> = self.open_to.iter().copied().filter_map(who).collect();
         for grid in self.grids() {
             for cell in Cell::all() {
                 let Some(card) = card_at(figure, garrison, grid, cell) else {
-                    // An empty place lights up where a click does something: to put
-                    // a fighter down, or in the capital to hire one.
-                    let lit = !self.watching && (self.picked.is_some() || self.in_capital());
-                    let border = if lit && hovered_place == Some((grid, cell)) {
-                        CARD_HOVER_BORDER
-                    } else {
-                        CARD_EMPTY_BORDER
+                    // An empty place lights up where a click or a drop does something: in
+                    // the capital it hires.
+                    let place = Onto::Place(grid, cell);
+                    let here = pointed == Some(place);
+                    let light = match (dragging, self.open_to.contains(&place)) {
+                        (true, true) => Some(if here { LIGHT_AIMED } else { LIGHT_OPEN }),
+                        (true, false) => None,
+                        _ => (here && self.in_capital() && !self.watching).then_some(LIGHT_HOVER),
                     };
                     let rect = self.card_rect(grid, cell);
-                    draw_frame(frame, kit, rect, scale, border, CARD_EMPTY);
+                    gothic::push_card(frame, kit, rect, false, Face::Empty, light);
                     continue;
                 };
                 if !card.shown_from(cell) {
                     continue;
                 }
                 let rect = self.member_rect(grid, card.large, cell);
-                let border = if picked_who == Some(card.who) {
-                    palette::HEADING
-                } else if hovered_who == Some(card.who) {
-                    CARD_HOVER_BORDER
+                let here = pointed_who == Some(card.who);
+                let light = if picked == Some(card.who) {
+                    Some(LIGHT_PICKED)
+                } else if open.contains(&card.who) {
+                    Some(if here { LIGHT_AIMED } else { LIGHT_OPEN })
                 } else {
-                    palette::ROW_LINE
+                    (here && !dragging).then_some(LIGHT_HOVER)
                 };
-                draw_frame(frame, kit, rect, scale, border, CARD_FILL);
-                self.draw_card(frame, kit, rect, place_id(grid, cell), &card, portraits);
+                self.draw_card(
+                    frame,
+                    kit,
+                    rect,
+                    place_id(grid, cell),
+                    &card,
+                    portraits,
+                    light,
+                );
             }
         }
         if self.hero_wanted() {
             let rect = self.hero_rect();
-            let border = if hovered == Some(self.base + HERO) {
-                CARD_HOVER_BORDER
-            } else {
-                CARD_EMPTY_BORDER
-            };
-            draw_frame(frame, kit, rect, scale, border, CARD_EMPTY);
+            let light = (hovered == Some(self.base + HERO)).then_some(LIGHT_HOVER);
+            gothic::push_card(frame, kit, rect, false, Face::Empty, light);
             widgets::push_label(
                 frame,
                 self.hire_hero,
@@ -762,6 +1235,11 @@ impl SquadView {
             );
         }
 
+        if in_hero_window {
+            let scale = scale * hero_window::BUTTON_TEXT;
+            self.close.draw(frame, &kit.button, scale);
+            return;
+        }
         widgets::push_label(
             frame,
             self.hint,
@@ -792,14 +1270,12 @@ impl SquadView {
         if self.in_capital() {
             self.buildings.draw(frame, &kit.button, scale);
         }
-        if self.figure.is_some() {
-            self.gear.draw(frame, &kit.button, scale);
-        }
     }
 
-    /// A fighter's portrait (its shape kept, centered in a large creature's wide card),
-    /// the band with its level and experience bar at the top, and the band with its name
-    /// and health at the bottom; `index` is its place's label index.
+    /// A fighter's card: its portrait behind the frame, a band with its name (and beside
+    /// a garrison, where no vellum tells of it, its level and experience bar) and its
+    /// health; `index` is its place's label index.
+    #[allow(clippy::too_many_arguments)]
     fn draw_card(
         &self,
         frame: &mut UiFrame,
@@ -807,52 +1283,27 @@ impl SquadView {
         rect: Rect,
         index: usize,
         card: &Card,
-        portraits: &[(&'static FigureKind, TextureSetId)],
+        portraits: &[(&'static FigureKind, Portrait)],
+        light: Option<[u8; 4]>,
     ) {
-        let kind = card.kind;
-        let scale = self.scale;
-        let inset = (3.0 * scale).round();
-        let inner = Rect::new(
-            rect.x + inset,
-            rect.y + inset,
-            rect.w - 2.0 * inset,
-            rect.h - 2.0 * inset,
-        );
-        let width = (inner.h * CARD[0] / CARD[1]).min(inner.w).round();
-        let picture = Rect::new(
-            (inner.x + (inner.w - width) / 2.0).round(),
-            inner.y,
-            width,
-            inner.h,
-        );
-        let portrait = portraits
-            .iter()
-            .find(|(known, _)| std::ptr::eq(*known, kind))
-            .map(|(_, texture)| *texture);
-        match portrait {
-            Some(texture) => push_image(
-                &mut frame.group_sprites,
-                texture,
-                picture,
-                FULL_UV,
-                SpriteMaterial::PLAIN,
-            ),
-            None => push_flat(&mut frame.group_sprites, kit, picture, NO_PORTRAIT),
+        let k = rect.h / gothic::CARD[1];
+        let face = card.face(portraits);
+        gothic::push_card(frame, kit, rect, card.large, face, light);
+        gothic::push_card_health(frame, self.healths[index], rect);
+        // (In the hero's window the cards are small: a click tells the rest.)
+        if self.in_hero_window() {
+            return;
         }
-        let band = (BAND * scale).round();
-        let band_rect = Rect::new(inner.x, inner.y + inner.h - band, inner.w, band);
-        push_flat(&mut frame.group_sprites, kit, band_rect, [0, 0, 0, 180]);
-        let half = (band / 2.0).round();
+
+        let band = gothic::card_band(rect, RANK_BAND);
+        push_flat(&mut frame.group_sprites, kit, band, BAND_FILL);
+        let name = Rect::new(band.x, band.y, band.w, (NAME_BAND * k).round());
+        let text = &self.shown[NAMES_FROM + index];
         widgets::push_label(
             frame,
             self.names[index],
-            Rect::new(
-                band_rect.x,
-                band_rect.y + (2.0 * scale).round(),
-                band_rect.w,
-                half,
-            ),
-            (NAME_SIZE * scale).round(),
+            name,
+            fitted((NAME_SIZE * k).round(), text, name.w - 8.0 * k),
             if card.who == Who::Leader {
                 palette::HEADING
             } else {
@@ -860,22 +1311,10 @@ impl SquadView {
             },
             true,
         );
-        widgets::push_label(
-            frame,
-            self.healths[index],
-            Rect::new(band_rect.x, band_rect.y + half, band_rect.w, band - half),
-            (HEALTH_SIZE * scale).round(),
-            palette::TEXT,
-            true,
-        );
-
-        let rank_band = (RANK_BAND * scale).round();
-        let rank_rect = Rect::new(inner.x, inner.y, inner.w, rank_band);
-        push_flat(&mut frame.group_sprites, kit, rank_rect, [0, 0, 0, 170]);
-        let bar = (RANK_BAR * scale).round().max(1.0);
-        let bar_rect = Rect::new(inner.x, inner.y + rank_band - bar, inner.w, bar);
+        let bar = (RANK_BAR * k).round().max(1.0);
+        let bar_rect = Rect::new(band.x, band.y + band.h - bar, band.w, bar);
         push_flat(&mut frame.group_sprites, kit, bar_rect, RANK_EMPTY);
-        let needed = experience::needed(kind, card.rank.level);
+        let needed = experience::needed(card.kind, card.rank.level);
         let share = (card.rank.experience as f32 / needed as f32).clamp(0.0, 1.0);
         push_flat(
             &mut frame.group_sprites,
@@ -886,9 +1325,9 @@ impl SquadView {
         widgets::push_label(
             frame,
             self.ranks[index],
-            Rect::new(rank_rect.x, rank_rect.y, rank_rect.w, rank_band - bar),
-            (RANK_SIZE * scale).round(),
-            palette::TEXT,
+            Rect::new(band.x, name.y + name.h, band.w, band.h - name.h - bar),
+            (RANK_SIZE * k).round(),
+            gothic::SILVER,
             true,
         );
     }
@@ -896,7 +1335,7 @@ impl SquadView {
     /// The grids shown: the squad's (when a figure's is), and the garrison's with it.
     fn grids(&self) -> Vec<Grid> {
         let squad = self.figure.map(|_| Grid::Squad);
-        let garrison = self.keep.map(|_| Grid::Garrison);
+        let garrison = self.shown_keep().map(|_| Grid::Garrison);
         squad.into_iter().chain(garrison).collect()
     }
 
@@ -909,8 +1348,12 @@ impl SquadView {
 
     /// The middle of `grid` (reference x).
     fn grid_x(&self, grid: Grid) -> f32 {
-        match (self.keep.is_some(), grid) {
-            (false, _) => CENTER_X,
+        match (self.shown_keep().is_some(), grid) {
+            (false, _) => {
+                let [w, _] = hero_window::CARD;
+                let middle = hero_window::GRID[0] + w + hero_window::CARD_GAP[0] / 2.0;
+                hero_window::CORNER[0] + middle
+            }
             // A garrison a spy saw stands alone, in the middle.
             (true, Grid::Garrison) if self.watching && self.figure.is_none() => CENTER_X,
             (true, Grid::Squad) => SQUAD_X,
@@ -920,15 +1363,31 @@ impl SquadView {
 
     /// The card of one place of `grid` (the back line on the left).
     fn card_rect(&self, grid: Grid, cell: Cell) -> Rect {
-        let [w, h] = CARD;
-        let [line_gap, lane_gap] = CARD_GAP;
+        let ([w, h], [line_gap, lane_gap], top) = if self.in_hero_window() {
+            (
+                hero_window::CARD,
+                hero_window::CARD_GAP,
+                hero_window::CORNER[1] + hero_window::GRID[1],
+            )
+        } else {
+            (CARD, CARD_GAP, GRID_TOP)
+        };
         let left = self.grid_x(grid) - w - line_gap / 2.0;
         let x = match cell.line {
             Line::Back => left,
             Line::Front => left + w + line_gap,
         };
-        let y = GRID_TOP + cell.lane as f32 * (h + lane_gap);
-        self.at(x, y, w, h)
+        self.at(x, top + cell.lane as f32 * (h + lane_gap), w, h)
+    }
+
+    /// The lines' names over a grid: top, height and text size.
+    fn line_row(&self) -> [f32; 3] {
+        if self.in_hero_window() {
+            let [top, h, size] = hero_window::LINE_ROW;
+            [hero_window::CORNER[1] + top, h, size]
+        } else {
+            LINE_ROW
+        }
     }
 
     /// A fighter's card: its place's, or its whole lane's for a large creature.
@@ -980,6 +1439,44 @@ fn grid_slot(grid: Grid) -> usize {
     }
 }
 
+/// What `pictures` holds of `kind`, if anything.
+pub(super) fn picture_of<T: Copy>(
+    pictures: &[(&'static FigureKind, T)],
+    kind: &'static FigureKind,
+) -> Option<T> {
+    pictures
+        .iter()
+        .find(|(known, _)| std::ptr::eq(*known, kind))
+        .map(|(_, picture)| *picture)
+}
+
+/// The item of `figure` at `spot`.
+fn item_at(spot: Spot, figure: &Figure) -> Option<&'static items::Item> {
+    match spot {
+        Spot::Worn(place) => figure.gear.worn().get(place).copied().flatten(),
+        Spot::Bag(index) => figure.gear.bag().get(index).copied(),
+        Spot::Earlier | Spot::Later => None,
+    }
+}
+
+/// The same as what the pointer may hold.
+fn held_item(spot: Spot, figure: &Figure) -> Option<Held> {
+    item_at(spot, figure)?;
+    match spot {
+        Spot::Worn(place) => Some(Held::Worn(place)),
+        Spot::Bag(index) => Some(Held::Carried(index)),
+        Spot::Earlier | Spot::Later => None,
+    }
+}
+
+fn spot_of(onto: Onto) -> Option<Spot> {
+    match onto {
+        Onto::Worn(place) => Some(Spot::Worn(place)),
+        Onto::Bag(index) => Some(Spot::Bag(index)),
+        Onto::Place(..) | Onto::Hero => None,
+    }
+}
+
 /// Whoever stands in a place, as its card shows it.
 struct Card {
     who: Who,
@@ -991,6 +1488,22 @@ struct Card {
 }
 
 impl Card {
+    /// What it is called: the hero, that of `figure`, may have a name of its own.
+    fn name<'a>(&self, figure: Option<&'a Figure>, language: Language) -> &'a str {
+        match figure {
+            Some(figure) if self.who == Who::Leader => figure.called(language),
+            _ => language.tr(self.kind.name),
+        }
+    }
+
+    fn face(&self, portraits: &[(&'static FigureKind, Portrait)]) -> Face {
+        Face::Fighter {
+            portrait: picture_of(portraits, self.kind),
+            fallen: self.health == 0,
+            health: self.health as f32 / self.max_health.max(1) as f32,
+        }
+    }
+
     /// Whether `cell` is where its card is drawn from: its own place, or the front one
     /// of a large creature's lane.
     fn shown_from(&self, cell: Cell) -> bool {
@@ -1056,20 +1569,20 @@ mod tests {
     #[test]
     fn texts_are_translated() {
         for text in [
-            TITLE,
             CAPITAL_TITLE,
             CITY_TITLE,
             UPGRADE_TEXT,
             BUILDINGS_TEXT,
             TOP_LEVEL,
             HINT,
-            HINT_PICKED,
+            HERO_HINT,
+            NAME_HINT,
+            NAMING_HINT,
+            CAPITAL_HERO_HINT,
             CAPITAL_HINT,
-            LEADER_STAYS,
             NO_HERO,
             HIRE_HERO,
             CLOSE_TEXT,
-            GEAR_TEXT,
             WATCHING_HINT,
         ]
         .into_iter()

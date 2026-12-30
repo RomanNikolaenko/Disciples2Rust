@@ -1,9 +1,17 @@
-# An empty plain (48x48): the map "New game" opens. One character per tile, rows top to bottom:
-#   ~ water   . plains   f forest   h hills   ^ mountains
+# A plain (48x48): the map "New game" opens. Read by src/game/world/map_file.rs.
+#
+# A map is a folder in assets/maps with a file like this one, and the file says only what
+# makes this map differ from others. What the lands look like and what grows on them is in
+# assets/data/lands.toml, the models that can stand on them in assets/data/props.toml.
+version = 2
+
+# Another number lays out what grows by itself another way: other patches of grass, other
+# places for the rocks.
+seed = 3
+
+# The terrain: one letter a tile, rows from the north to the south.
+#   . plains   ~ water   f forest   h hills   ^ mountains
 #   = road   b bridge   w fields   # village
-# After editing, repaint the placeholder art with
-# `cargo run --release --example generate_placeholder_assets`.
-version = 1
 tiles = [
     "................................................",
     "................................................",
@@ -53,4 +61,124 @@ tiles = [
     "................................................",
     "................................................",
     "................................................",
+]
+
+# The land of each tile, in the same rows and columns:
+#   g green   b burning   d dead   s snowy   n neutral   a autumn
+# Change letters to give a piece of the map another ground: the borders, the plants and the
+# rocks follow it, and the rest of the map stays as it was.
+lands = [
+    "ssssssssssssssssgggggggggggggggaaaaaaaaaaaaaaaaa",
+    "ssssssssssssssssggggggggggggggggaaaaaaaaaaaaaaaa",
+    "ssssssssssssssssggggggggggggggggaaaaaaaaaaaaaaaa",
+    "sssssssssssssssggggggggggggggggaaaaaaaaaaaaaaaaa",
+    "sssssssssssssssgggggggggggggggaaaaaaaaaaaaaaaaaa",
+    "sssssssssssssssgggggggggggggggaaaaaaaaaaaaaaaaaa",
+    "sssssssssssssssggggggggggggggggaaaaaaaaaaaaaaaaa",
+    "sssssssssssssssggggggggggggggggaaaaaaaaaaaaaaaaa",
+    "ssssssssssssssgggggggggggggggggaaaaaaaaaaaaaaaaa",
+    "ssssssssssssssggggggggggggggggggaaaaaaaaaaaaaaaa",
+    "sssssssssssssssgggggggggggggggggaaaaaaaaaaaaaaaa",
+    "sssssssssssssssgggggggggggggggggaaaaaaaaaaaaaaaa",
+    "sssssssssssssssgggggggggggggggggaaaaaaaaaaaaaaaa",
+    "ssssssssssssssggggggggggggggggggaaaaaaaaaaaaaaaa",
+    "ssssssssssssssggggggggggggggggggaaaaaaaaaaaaaaaa",
+    "sssssssssssssssgggggggggggggggggggaaaaaaaaaaaaaa",
+    "sssssssssssssssgggggggggggggggggggaaaaaaaaaaaaaa",
+    "ssssssssssssssssgggggggggggggggggaaaaaaaaaaaaaaa",
+    "ssssssssssssssssggggggggggggggggggaaaaaaaaaaaaaa",
+    "ssssssssssssssssgggggggggggggggggaaaaaaaaaaaaaaa",
+    "ssssssssssssssssgggggggggggggggggaaaaaaaaaaaaaaa",
+    "sssssssssssssssgggggggggggggggggggaaaaaaaaaaaaaa",
+    "sssssssssssssssgggggggnnnnnnnngggggaaaaaaaaaaaaa",
+    "dsssssssssdddddgnggggnnnnnnnnnnggggaaaaaaaaaaabb",
+    "ddssssssdddddddnngnnnnnnnnnnnnnnbgggaaaaaaaaabbb",
+    "dddssdsdddddddddnnnnnnnnnnnnnnnbbbbaaaaaaaaabbbb",
+    "dddddddddddddddnnnnnnnnnnnnnnnnbbbbbbbabbbaabbbb",
+    "dddddddddddddddnnnnnnnnnnnnnnnnnnbbbbbbbbbbbbbbb",
+    "dddddddddddddddnnnnnnnnnnnnnnnnnnbbbbbbbbbbbbbbb",
+    "dddddddddddddddnnnnnnnnnnnnnnnnnnbbbbbbbbbbbbbbb",
+    "dddddddddddddddnnnnnnnnnnnnnnnnnbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddnnnnnnnnnnnnnnnbbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddnnnnnnnnnnnnnnnbbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddnnnnnnnnnnnnnnnbbbbbbbbbbbbbbbbb",
+    "dddddddddddddddnnnnnnnnnnnnnnnnbbbbbbbbbbbbbbbbb",
+    "dddddddddddddddnnnnnnnnnnnnnnnnnbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddnnnnnnnnnnnnnnnnbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddnnnnnnnnnnnnnnnnbbbbbbbbbbbbbbbb",
+    "dddddddddddddddddnnnnnnnnnnnnnnnbbbbbbbbbbbbbbbb",
+    "dddddddddddddddddnnnnnnnnnnnnnnnbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddddnnnnnnnnnnnnnnbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddddnnnnnnnnnnnnnbbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddddnnnnnnnnnnnnbbbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddddnnnnnnnnnnnnnbbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddddnnnnnnnnnnnnnnbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddddnnnnnnnnnnnnnnbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddddnnnnnnnnnnnnnnbbbbbbbbbbbbbbbb",
+    "ddddddddddddddddddnnnnnnnnnnnnnnbbbbbbbbbbbbbbbb",
+]
+
+# Tiles where nothing grows by itself, such as `bare = [[24, 24], [25, 24]]`.
+bare = []
+
+# The map is flat. (Hills can be raised from landscape height maps with [heights] and
+# [[heights.hills]], see src/game/world/relief.rs.)
+
+# Props placed by hand, besides what grows by itself: a `kind` by its key in
+# assets/data/props.toml with its base `at` a map point (tiles; a tile's middle is its corner
+# + 0.5), turned `turn` degrees, scaled by `size` on top of the prop's own. It dresses as the
+# land under it: "rock_1" is mossy in the green land and bare in the snow. Named with a look
+# ("bare_rock_1"), it keeps it on any land. For example:
+#
+#   [[props]]
+#   kind = "rock_1"
+#   at = [24.5, 20.5]
+#   turn = 30
+#   size = 0.8
+
+# What stands on the map: two Archliches at the end of this file, to look at the windows
+# with, and nothing else yet. The first units and places were cleared away for new ones
+# (2026-12-27); tests/data/plain_places.toml still shows a full map laid out.
+# Every place and figure stands `at` a tile of its own, on open ground:
+#
+# - [[figures]]: a `kind` by its key in assets/data/units.toml. `player = true` for one
+#   the player commands, `neutral = true` for a guard that never leaves its tile, neither
+#   for the rival's. It stands at `cell` of its squad ("front middle" when not given) and
+#   leads the units in `squad`, each a `kind` at a `cell`: the line, "front" or "back",
+#   and the lane, "top", "middle" or "bottom"; a large creature fills its lane in both
+#   lines. A leader leads 3 to start with, itself included; a large creature counts 2.
+#   `items` are the items it has, by key (assets/data/items.toml).
+# - [capital]: the player's, with the `garrison` it keeps at the start, placed as a squad.
+# - [[sites]]: `kind` is gold_mine, dawn_source or ash_source.
+# - [[cities]]: `level` 1 to 5 (1 when not given), and the `garrison` that guards it (a
+#   city has its level + 1 places).
+# - [[treasures]] hold `gold` and `mana` (by kind: dawn, ash), [[bags]] `items`; a neutral
+#   standing on one guards it.
+# - [[merchants]] sell `wares`, items by key, one of each listed.
+# - [[towers]], the wizards', sell `spells` by key (assets/data/spells.toml), six at most.
+# - [[camps]] hire out `mercenaries`, six at most, each a `kind` at a `level` (1 when not
+#   given), all of them again each new week.
+# - [[training_camps]] have only their tile.
+# - [[markets]] trade `mana`: per `kind`, the gold it costs to `buy` a unit, the gold paid
+#   to `sell` one (never more than `buy`) and the `stock` it has each week.
+# - [[ruins]] keep `gold` and `items`, and a `guard` placed as a squad.
+#
+# The rules of each are in docs/design.md.
+
+[[figures]]
+kind = "archlich"
+at = [23, 25]
+player = true
+cell = "front middle"
+squad = [
+    { kind = "dracolich", cell = "front bottom" },
+]
+
+[[figures]]
+kind = "archlich"
+at = [26, 24]
+neutral = true
+cell = "front middle"
+squad = [
+    { kind = "abyssal_harvester", cell = "front top" },
 ]

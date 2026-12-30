@@ -10,7 +10,7 @@ use glam::{Mat2, Vec2};
 use super::fog::Fog;
 use super::marks::{self, Marks};
 use crate::engine::assets::RgbaImage;
-use crate::engine::render::GpuContext;
+use crate::engine::render::Gpu;
 use crate::engine::render::texture::{create_texture, write_texture};
 use crate::engine::render::ui_renderer::{
     Sprite, SpriteMaterial, SpriteShape, TextureSetId, UiFrame, UiRenderer,
@@ -37,8 +37,6 @@ const VIEW_LINE: f32 = 1.6;
 const OUTLINE: [u8; 4] = [12, 9, 7, 255];
 /// How much wider than its mark the outline is, reference px.
 const OUTLINE_WIDTH: f32 = 2.4;
-/// The share of its color the ground keeps under the fog of war.
-const UNSEEN: f32 = 0.2;
 
 /// What a mark stands for: its shape and size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,14 +84,14 @@ impl Minimap {
     /// The minimap of a `map` tiles large whose ground looks like `ground`; dark until
     /// [`Self::show`].
     pub fn new(
-        gpu: &GpuContext,
+        gpu: Gpu<'_>,
         renderer: &mut UiRenderer,
         map: [usize; 2],
         ground: RgbaImage,
     ) -> Self {
         let texture = create_texture(
-            gpu.device(),
-            gpu.queue(),
+            gpu.device,
+            gpu.queue,
             "minimap",
             [ground.width, ground.height],
             wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -101,10 +99,10 @@ impl Minimap {
             &ground.pixels,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let picture = renderer.create_view_texture(gpu.device(), "minimap", &view);
+        let picture = renderer.create_view_texture(gpu.device, "minimap", &view);
         let plate = plate_image();
         let plate =
-            renderer.create_texture_set(gpu.device(), gpu.queue(), "minimap plate", &plate, None);
+            renderer.create_texture_set(gpu.device, gpu.queue, "minimap plate", &plate, None);
         Self {
             ground,
             texture,
@@ -142,9 +140,11 @@ impl Minimap {
         write_texture(queue, &self.texture, 4, &pixels);
     }
 
-    /// From map steps to screen px on the plate.
+    /// From map steps to screen px on the plate. It turns with `camera` but keeps the usual
+    /// tilt, which the plate is made for: seen from beside, the map would be a line.
     fn axes(&self, camera: &IsoCamera) -> Mat2 {
-        camera.ground_axes() * (self.half.x * 2.0 / self.map.length().max(1.0))
+        IsoCamera::ground_axes_at(camera.yaw(), PITCH)
+            * (self.half.x * 2.0 / self.map.length().max(1.0))
     }
 
     fn to_screen(&self, axes: Mat2, point: Vec2) -> Vec2 {
@@ -228,7 +228,10 @@ impl Minimap {
     fn view_frame(&self, axes: Mat2, camera: &IsoCamera) -> Rect {
         let middle = self.to_screen(axes, camera.center());
         let to_plate = self.half.x * 2.0 / self.map.length().max(1.0) / camera.zoom().max(1e-3);
-        let size = (camera.viewport() * to_plate).round().max(Vec2::splat(4.0));
+        // The lower the camera, the more of the ground its height spans.
+        let tall = PITCH.sin() / camera.pitch().sin();
+        let size = camera.viewport() * Vec2::new(1.0, tall) * to_plate;
+        let size = size.round().max(Vec2::splat(4.0));
         let corner = (middle - size / 2.0).round();
         Rect::new(corner.x, corner.y, size.x, size.y)
     }
@@ -290,7 +293,7 @@ fn plate_image() -> RgbaImage {
     }
 }
 
-/// `ground` (a picture of a `map` tiles large) darkened where `seen` says no, softly
+/// `ground` (a picture of a `map` tiles large) black where `seen` says no, softly
 /// between tiles' middles.
 fn under_fog(ground: &RgbaImage, map: Vec2, seen: impl Fn((usize, usize)) -> bool) -> Vec<u8> {
     let (width, height) = (ground.width as usize, ground.height as usize);
@@ -310,7 +313,7 @@ fn under_fog(ground: &RgbaImage, map: Vec2, seen: impl Fn((usize, usize)) -> boo
             left + (right - left) * part.x
         };
         let [upper, lower] = [row(low.y), row(low.y + 1.0)];
-        let kept = UNSEEN + (1.0 - UNSEEN) * (upper + (lower - upper) * part.y);
+        let kept = upper + (lower - upper) * part.y;
         for channel in &mut pixel[..3] {
             *channel = (f32::from(*channel) * kept).round() as u8;
         }
@@ -325,13 +328,13 @@ mod tests {
     const MAP: Vec2 = Vec2::new(48.0, 48.0);
 
     #[test]
-    fn unseen_ground_is_dark_and_the_fogs_edge_is_soft() {
+    fn unseen_ground_is_black_and_the_fogs_edge_is_soft() {
         let ground = RgbaImage::solid(16, 8, [200, 100, 50, 255]);
         let map = Vec2::new(4.0, 2.0);
         let pixels = under_fog(&ground, map, |(x, _)| x < 2);
         let red = |x: usize| pixels[(4 * 16 + x) * 4];
-        assert_eq!((red(0), red(15)), (200, 40));
-        assert!(red(7) < 200 && red(8) < red(7) && red(8) > 40);
+        assert_eq!((red(0), red(15)), (200, 0));
+        assert!(red(7) < 200 && red(8) < red(7) && red(8) > 0);
         assert!(pixels.chunks(4).all(|pixel| pixel[3] == 255));
         assert_eq!(under_fog(&ground, map, |_| true), ground.pixels);
     }
@@ -352,7 +355,7 @@ mod tests {
 
     /// The geometry without a GPU: the plate's scale and the camera's turn.
     fn axes(camera: &IsoCamera) -> Mat2 {
-        camera.ground_axes() * (HALF_WIDTH * 2.0 / MAP.length())
+        IsoCamera::ground_axes_at(camera.yaw(), PITCH) * (HALF_WIDTH * 2.0 / MAP.length())
     }
 
     #[test]

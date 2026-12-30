@@ -9,18 +9,24 @@
 //! [`widgets::canvas_origin`]).
 
 use super::battle_view::draw_frame;
-use super::buildings::{self, Building, Buildings, Opens, Standing, TREE};
+use super::buildings::{self, Building, Buildings, Opens, Standing, tree};
 use crate::engine::render::ui_renderer::{LabelId, TextAlign, TextStyle, UiFrame, UiRenderer};
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, topmost_hit};
 use crate::game::locale::Language;
 use crate::game::menus::widgets::{
-    self, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette, push_flat,
+    self, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette,
 };
 
-/// Pointer ids from the base: "Back", then each building's "Build" in [`TREE`] order.
+/// Pointer ids from the base: "Back", then each building's "Build" in [`tree`] order.
 const BACK: usize = 0;
 const FIRST_BUILD: usize = 1;
+/// How many cards fit side by side (buildings as far down the tree), and how many rows
+/// of them above "Back".
+const MOST_IN_ROW: usize = ((1920.0 + CARD_GAP[0]) / (CARD[0] + CARD_GAP[0])) as usize;
+const MOST_ROWS: usize = ((BACK_TOP - CARDS_TOP) / ROW_STEP) as usize;
+/// How many pointer ids the window takes from its base.
+pub const IDS: usize = FIRST_BUILD + MOST_IN_ROW * MOST_ROWS;
 
 const TITLE: &str = "BUILDINGS";
 const HINT: &str = "A building opens a branch of fighters or a level of spells";
@@ -50,6 +56,8 @@ const STATE_ROW: [f32; 3] = [114.0, 30.0, 19.0];
 /// Between a card and its "Build".
 const BUILD_GAP: f32 = 14.0;
 const BACK_TOP: f32 = 950.0;
+/// From one row of cards to the next.
+const ROW_STEP: f32 = CARD[1] + BUILD_GAP + STONE_BUTTON_SIZE[1] + CARD_GAP[1];
 
 const CARD_FILL: [u8; 4] = [16, 13, 11, 235];
 const BUILT_BORDER: [u8; 4] = [222, 168, 76, 255];
@@ -69,7 +77,7 @@ pub struct BuildingsView {
     title: LabelId,
     gold: LabelId,
     hint: LabelId,
-    /// Per building of [`TREE`]: its name, its branch and its price or state.
+    /// Per building of [`tree`]: its name, its branch and its price or state.
     names: Vec<LabelId>,
     branches: Vec<LabelId>,
     states: Vec<LabelId>,
@@ -81,11 +89,10 @@ pub struct BuildingsView {
     back: StoneButton,
     scale: f32,
     origin: [f32; 2],
-    viewport: [f32; 2],
 }
 
 impl BuildingsView {
-    /// Pointer ids run from `base`, 1 + [`TREE`]'s length of them (see
+    /// Pointer ids run from `base`, 1 + [`tree`]'s length of them (see
     /// [`Self::hit_test`]).
     pub fn new(renderer: &mut UiRenderer, language: Language, base: usize) -> Self {
         let centered = TextStyle::CENTERED;
@@ -93,7 +100,7 @@ impl BuildingsView {
             bold: true,
             align: TextAlign::Center,
         };
-        let count = TREE.len();
+        let count = tree().len();
         let back = StoneButton::new(renderer, BACK_TEXT, true);
         back.relabel(renderer, language);
         let builds = (0..count)
@@ -125,7 +132,6 @@ impl BuildingsView {
             back,
             scale: 1.0,
             origin: [0.0; 2],
-            viewport: [0.0; 2],
         }
     }
 
@@ -150,7 +156,7 @@ impl BuildingsView {
     /// treasury: "Build" is open for those that can go up.
     pub fn refresh(&mut self, built: &Buildings, gold: u32) {
         for ((standing, button), building) in
-            self.standings.iter_mut().zip(&mut self.builds).zip(TREE)
+            self.standings.iter_mut().zip(&mut self.builds).zip(tree())
         {
             *standing = built.standing(building, gold);
             button.enabled = *standing == Standing::Ready;
@@ -159,7 +165,6 @@ impl BuildingsView {
 
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2], kit: &UiKit) {
         self.scale = scale;
-        self.viewport = viewport;
         self.origin = canvas_origin(scale, viewport);
         let [w, h] = STONE_BUTTON_SIZE;
         let rect = self.at(CENTER_X - w / 2.0, BACK_TOP, w, h);
@@ -193,7 +198,7 @@ impl BuildingsView {
             return Some(BuildingsEvent::Back);
         }
         let index = local.checked_sub(FIRST_BUILD)?;
-        let building = TREE.get(index)?;
+        let building = tree().get(index)?;
         self.builds[index]
             .enabled
             .then_some(BuildingsEvent::Build(building))
@@ -212,18 +217,12 @@ impl BuildingsView {
     pub fn draw(&mut self, renderer: &mut UiRenderer, frame: &mut UiFrame, kit: &UiKit, gold: u32) {
         let scale = self.scale;
         let language = self.language;
-        push_flat(
-            &mut frame.group_sprites,
-            kit,
-            Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
-            palette::OVERLAY,
-        );
 
         // Texts: set again only when they change.
         let mut texts = vec![format!("{}: {gold}", language.tr(GOLD))];
-        let mut branches = Vec::with_capacity(TREE.len());
-        let mut states = Vec::with_capacity(TREE.len());
-        for (building, standing) in TREE.iter().zip(&self.standings) {
+        let mut branches = Vec::with_capacity(tree().len());
+        let mut states = Vec::with_capacity(tree().len());
+        for (building, standing) in tree().iter().zip(&self.standings) {
             texts.push(language.tr(building.name).to_owned());
             branches.push(opens_text(building, language));
             states.push(state_text(building, *standing, language));
@@ -291,22 +290,31 @@ impl BuildingsView {
     /// The top left of building `index`'s card (reference px): a row for each step down
     /// the tree, the cards of a row centered.
     fn card_spot(&self, index: usize) -> [f32; 2] {
-        let depth = buildings::depth(TREE[index]);
+        let depth = buildings::depth(tree()[index]);
         let in_row = |other: &Building| buildings::depth(other) == depth;
-        let count = TREE.iter().filter(|other| in_row(other)).count().max(1) as f32;
-        let place = TREE[..index].iter().filter(|other| in_row(other)).count() as f32;
-        let [w, h] = CARD;
+        let count = tree().iter().filter(|other| in_row(other)).count().max(1) as f32;
+        let place = tree()[..index].iter().filter(|other| in_row(other)).count() as f32;
+        let w = CARD[0];
         let row_width = count * w + (count - 1.0) * CARD_GAP[0];
-        let step = h + BUILD_GAP + STONE_BUTTON_SIZE[1] + CARD_GAP[1];
         [
             CENTER_X - row_width / 2.0 + place * (w + CARD_GAP[0]),
-            CARDS_TOP + depth as f32 * step,
+            CARDS_TOP + depth as f32 * ROW_STEP,
         ]
     }
 
     fn at(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
         canvas_scaled(self.scale, self.origin, x, y, w, h)
     }
+}
+
+/// Whether the window has room for the card of `building`, one of `tree`.
+pub fn has_room(tree: &[&'static Building], building: &Building) -> bool {
+    let depth = buildings::depth(building);
+    let row = tree
+        .iter()
+        .filter(|other| buildings::depth(other) == depth)
+        .count();
+    depth < MOST_ROWS && row <= MOST_IN_ROW
 }
 
 /// What a building opens: "Aegis Knight → Gilded Aegis", "Spells of level 2".
@@ -335,7 +343,7 @@ fn state_text(building: &Building, standing: Standing, language: Language) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::world::buildings::GILDED_HALL;
+    use crate::game::world::samples::{GILDED_HALL, MAGE_TOWER};
 
     #[test]
     fn every_text_is_translated() {
@@ -348,7 +356,6 @@ mod tests {
 
     #[test]
     fn a_card_tells_what_the_building_opens() {
-        use crate::game::world::buildings::MAGE_TOWER;
         assert_eq!(
             opens_text(&GILDED_HALL, Language::English),
             "Aegis Knight → Gilded Aegis"

@@ -1,7 +1,7 @@
 # What stood on `maps/plain` until it was cleared for new units and places (2026-12-27).
-# The game does not read this file: the tests of src/game/world/scenery.rs lay it over
-# the shipped map's ground and relief, to check the rules of placing on a full map. The
-# kinds it names live in src/game/world/sample_kinds.rs, for tests only.
+# The game does not read this file: the tests of src/game/world/map_file.rs lay it over
+# the shipped map's terrain and lands, to check the rules of placing on a full map. The
+# kinds it names are in units.toml beside this file, for tests only.
 
 # The player's Order of Dawn: the paladin
 # leading two knights.
@@ -224,5 +224,5 @@ guard = [
 
 # A tuft placed by hand, on the tile the camera starts on.
 [[props]]
-kind = "tall grass"
+kind = "tall_grass"
 at = [24.5, 24.5]

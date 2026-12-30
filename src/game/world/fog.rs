@@ -2,7 +2,7 @@
 //!
 //! The map starts hidden; the land around each of the player's figures is revealed as
 //! they stand and walk ([`SIGHT_RADIUS`] tiles round), and stays revealed. Hidden tiles
-//! are drawn dark, enemies on them are not shown, and the player's figures do not plan
+//! are drawn black, enemies on them are not shown, and the player's figures do not plan
 //! ways through them. The radius is a placeholder until the game's rules settle it.
 
 /// How far a figure sees: tiles whose middles lie within this many tiles of its own.

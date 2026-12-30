@@ -1,15 +1,8 @@
-//! Terrain of a world map, loaded from `assets/maps/<name>/map.toml`.
-//!
-//! The file lists one row of characters per line of tiles, top to bottom:
+//! Terrain of a world map, the `tiles` of its file (see `super::map_file`): one row of
+//! characters per line of tiles, top to bottom:
 //! `~` water, `.` plains, `f` forest, `h` hills, `^` mountains, `=` road, `b` bridge,
 //! `w` fields, `#` village. World coordinates are in tiles: tile `(x, y)` covers
 //! `x..x + 1` across and `y..y + 1` down.
-
-use std::path::{Path, PathBuf};
-
-use serde::Deserialize;
-
-const MAP_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Terrain {
@@ -71,28 +64,6 @@ impl Terrain {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum MapError {
-    #[error("cannot read map {path}: {source}")]
-    Read {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-    #[error("map {path} is not valid TOML: {source}")]
-    Parse {
-        path: PathBuf,
-        source: toml::de::Error,
-    },
-    #[error("map {path}: {problem}")]
-    Invalid { path: PathBuf, problem: String },
-}
-
-#[derive(Deserialize)]
-struct MapFile {
-    version: u32,
-    tiles: Vec<String>,
-}
-
 /// A rectangular grid of terrain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TerrainMap {
@@ -103,52 +74,26 @@ pub struct TerrainMap {
 }
 
 impl TerrainMap {
-    pub fn load(path: &Path) -> Result<Self, MapError> {
-        let text = std::fs::read_to_string(path).map_err(|source| MapError::Read {
-            path: path.to_owned(),
-            source,
-        })?;
-        Self::parse(&text).map_err(|error| match error {
-            ParseError::Toml(source) => MapError::Parse {
-                path: path.to_owned(),
-                source,
-            },
-            ParseError::Invalid(problem) => MapError::Invalid {
-                path: path.to_owned(),
-                problem,
-            },
-        })
-    }
-
-    fn parse(text: &str) -> Result<Self, ParseError> {
-        let file: MapFile = toml::from_str(text).map_err(ParseError::Toml)?;
-        if file.version != MAP_VERSION {
-            return Err(ParseError::Invalid(format!(
-                "unsupported version {} (expected {MAP_VERSION})",
-                file.version
-            )));
-        }
-        let width = file.tiles.first().map_or(0, |row| row.chars().count());
+    /// A map from its rows of letters, the north one first (see the module's note).
+    pub fn from_letters(rows: &[String]) -> Result<Self, String> {
+        let width = rows.first().map_or(0, |row| row.chars().count());
         if width == 0 {
-            return Err(ParseError::Invalid("the map has no tiles".into()));
+            return Err("the map has no tiles".into());
         }
-        let mut tiles = Vec::with_capacity(width * file.tiles.len());
-        for (y, row) in file.tiles.iter().enumerate() {
+        let mut tiles = Vec::with_capacity(width * rows.len());
+        for (y, row) in rows.iter().enumerate() {
             if row.chars().count() != width {
-                return Err(ParseError::Invalid(format!(
-                    "row {y} is not {width} tiles wide"
-                )));
+                return Err(format!("row {y} is not {width} tiles wide"));
             }
             for (x, c) in row.chars().enumerate() {
-                let terrain = Terrain::from_char(c).ok_or_else(|| {
-                    ParseError::Invalid(format!("unknown tile {c:?} at column {x}, row {y}"))
-                })?;
+                let terrain = Terrain::from_char(c)
+                    .ok_or_else(|| format!("unknown tile {c:?} at column {x}, row {y}"))?;
                 tiles.push(terrain);
             }
         }
         Ok(Self {
             width,
-            height: file.tiles.len(),
+            height: rows.len(),
             tiles,
         })
     }
@@ -239,18 +184,11 @@ impl TerrainMap {
         tiles
     }
 
-    /// A map from rows of tile characters (as in `map.toml`), for tests.
+    /// [`Self::from_letters`] for tests, whose maps are right.
     #[cfg(test)]
     pub fn from_rows(rows: &[&str]) -> Self {
-        let tiles = rows
-            .iter()
-            .map(|row| format!("\"{row}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        match Self::parse(&format!("version = 1\ntiles = [{tiles}]")) {
-            Ok(map) => map,
-            Err(_) => panic!("broken test map {rows:?}"),
-        }
+        let rows: Vec<String> = rows.iter().map(|&row| row.to_owned()).collect();
+        Self::from_letters(&rows).unwrap_or_else(|problem| panic!("{problem}: {rows:?}"))
     }
 
     /// The tile containing world point (`x`, `y`) (tile units), if it is on the map.
@@ -263,25 +201,13 @@ impl TerrainMap {
     }
 }
 
-enum ParseError {
-    Toml(toml::de::Error),
-    Invalid(String),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn parse(text: &str) -> Result<TerrainMap, String> {
-        TerrainMap::parse(text).map_err(|error| match error {
-            ParseError::Toml(error) => error.to_string(),
-            ParseError::Invalid(problem) => problem,
-        })
-    }
-
     #[test]
     fn reads_a_grid_of_terrain() {
-        let map = parse("version = 1\ntiles = [\"~.f=\", \"h^b#\", \"ww..\"]").unwrap();
+        let map = TerrainMap::from_rows(&["~.f=", "h^b#", "ww.."]);
         assert_eq!((map.width(), map.height()), (4, 3));
         assert_eq!(map.get(3, 0), Some(Terrain::Road));
         assert_eq!(map.get(2, 1), Some(Terrain::Bridge));
@@ -296,27 +222,15 @@ mod tests {
 
     #[test]
     fn rejects_broken_maps() {
-        assert!(
-            parse("version = 2\ntiles = [\"..\"]")
-                .unwrap_err()
-                .contains("version")
-        );
-        assert!(
-            parse("version = 1\ntiles = []")
-                .unwrap_err()
-                .contains("no tiles")
-        );
-        assert!(
-            parse("version = 1\ntiles = [\"...\", \"..\"]")
-                .unwrap_err()
-                .contains("row 1")
-        );
-        let unknown = parse("version = 1\ntiles = [\".x\"]").unwrap_err();
-        assert!(
-            unknown.contains("'x'") && unknown.contains("column 1"),
-            "{unknown}"
-        );
-        assert!(parse("tiles = ").is_err());
+        for (rows, told) in [
+            (&[][..], "no tiles"),
+            (&["...", ".."], "row 1"),
+            (&[".x"], "'x' at column 1"),
+        ] {
+            let rows: Vec<String> = rows.iter().map(|&row: &&str| row.to_owned()).collect();
+            let problem = TerrainMap::from_letters(&rows).unwrap_err();
+            assert!(problem.contains(told), "{problem}");
+        }
     }
 
     #[test]
@@ -346,7 +260,7 @@ mod tests {
 
     #[test]
     fn world_points_map_to_tiles() {
-        let map = parse("version = 1\ntiles = [\"...\", \"...\"]").unwrap();
+        let map = TerrainMap::from_rows(&["...", "..."]);
         assert_eq!(map.tile_at(0.0, 0.0), Some((0, 0)));
         assert_eq!(map.tile_at(2.99, 1.5), Some((2, 1)));
         assert_eq!(map.tile_at(3.0, 0.5), None);
@@ -356,11 +270,7 @@ mod tests {
 
     #[test]
     fn finds_the_nearest_tile_of_a_kind() {
-        let map = parse(
-            "version = 1
-tiles = [\"~~~.\", \"~f~~\", \".~~~\"]",
-        )
-        .unwrap();
+        let map = TerrainMap::from_rows(&["~~~.", "~f~~", ".~~~"]);
         assert_eq!(map.nearest((1, 1), Terrain::Forest), Some((1, 1)));
         // Of the two plains, (0, 2) is nearer to the forest than (3, 0).
         assert_eq!(map.nearest((1, 1), Terrain::Plains), Some((0, 2)));
@@ -368,18 +278,6 @@ tiles = [\"~~~.\", \"~f~~\", \".~~~\"]",
         assert_eq!(map.nearest((0, 0), Terrain::Mountains), None);
         assert_eq!(map.by_distance((3, 1), Terrain::Plains), [(3, 0), (0, 2)]);
         assert!(map.by_distance((0, 0), Terrain::Hills).is_empty());
-    }
-
-    /// The map "New game" opens: an empty plain, 48x48.
-    #[test]
-    fn the_plain_map_loads() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/maps/plain/map.toml");
-        let map = TerrainMap::load(&path).unwrap();
-        assert_eq!((map.width(), map.height()), (48, 48));
-        let plains = (0..48)
-            .flat_map(|y| (0..48).map(move |x| (x, y)))
-            .all(|(x, y)| map.get(x, y) == Some(Terrain::Plains));
-        assert!(plains);
     }
 
     #[test]

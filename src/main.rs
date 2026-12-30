@@ -11,6 +11,7 @@ const DEFAULT_LOG_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
 
 fn main() -> anyhow::Result<()> {
     init_logging();
+    game::world::data::load(&engine::assets::assets_dir().join("data"));
 
     let event_loop = EventLoop::new().context("failed to create the event loop")?;
     let mut app = app::App::new();

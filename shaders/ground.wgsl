@@ -26,10 +26,9 @@
 // instead of fading through each other. Each normal is turned back with its sample.
 // Where layers meet, the higher surface wins too (weight plus height).
 //
-// Close by: a surface's texture runs out of detail, so from there on two fine textures
-// (blades of grass, and grain; the two layers of `normals` after the surfaces') lighten
-// and darken it and tilt its normal, blades where the normal map's blue says grass grows
-// (on snow, which it tells too, they are left out).
+// Close by: a surface's texture runs out of detail, so from there on a fine texture (grain,
+// the layer of `normals` after the surfaces') lightens and darkens it and tilts its
+// normal, but where the normal map's blue says grass grows.
 // Grass has no depth of its own, only the mounds it grows on: walls as thin as a blade,
 // raised out of a height map, look like wax.
 //
@@ -47,17 +46,17 @@
 // photos into streaks; laid along the line of sight, they slid over the slopes as the
 // camera turned. Each plane's normal map tilts the surface's own normal (whiteout
 // blend), so slopes are lit by the sun. The weight and shade maps stay on the surface.
-// The hovered tile's frame is drawn here too: the flat square at the height of the
-// tile's middle where it shows along the line of sight, over whatever ground shows
-// there, so its shape never changes on a slope.
+// Round marks (under the selected figure, on the hovered tile) are painted here too,
+// straight down onto the ground: they follow the slopes, and what stands on them hides
+// them (see `marks_paint`).
 //
 // Cache: the ground's look (`fs_main`) costs far more than the rest of the 3D layer
 // (on a small integrated GPU, kept busy every frame, it ran hot and slowed down), yet
 // stays the same while the camera and the lands do. So it is drawn into the ground's
 // cache only when they change, and each frame the ground's mesh is drawn with
 // `fs_cover`, which takes its look from the cache and adds what does change over it
-// (the breathing lava, the wind's snow and the mist, see `alive`; the hovered tile's frame,
-// the reach, the ring, the faded rim, the fog of war, see `overlay`).
+// (the breathing lava, the wind's snow and the mist, see `alive`; the reach, the round
+// marks, the faded rim, the fog of war, see `overlay`).
 // A pan of the (orthographic) camera moves the whole picture by whole pixels (the
 // camera snaps to them), so `fs_shift` moves the cache's picture into its other page
 // and `fs_main` draws only the bands at the edge that it does not reach. While anything
@@ -66,7 +65,7 @@
 // alike at any zoom. Meanwhile the next is drawn a band of rows a frame, and takes its
 // place once whole. It is drawn for the camera the frame is heading for, not for the one
 // it is at. Where the sharp picture does not reach yet, as the camera zooms out or turns,
-// one of the ground around the view shows, drawn at rest: twice as much of it each way in as
+// one of the ground around the view shows, drawn at rest and as a pan goes on: twice as much of it each way in as
 // many pixels, so as sharp as the screen when the camera has zoomed out that far.
 //
 // Spaces: each plane has its (u, v) along two world axes and its up along the third:
@@ -89,6 +88,12 @@ const CORNER_BLEND: f32 = 0.05;
 const CORNER_SLOPE: f32 = 0.18;
 // The height (0..1) of a layer's surface that lies at the mesh's own height.
 const REST: f32 = 0.5;
+// The longest step sideways a height that the ground is followed into its depth by (the
+// usual camera's is 1.4).
+const LOW_SIGHT: f32 = 3.0;
+// How many times longer than wide the ground under a pixel is at most before it is followed
+// into its depth more coarsely: a little over the usual camera's 1.72.
+const LOW_PIXEL: f32 = 1.75;
 // Most steps along the line of sight and towards the sun, the pixels a step spans (where
 // between two of them the surface is met is told by their heights, so finer ones cost much
 // and show nothing more), how dark a shadow is, and how sharp its edge.
@@ -97,8 +102,8 @@ const SHADOW_STEPS: f32 = 7.0;
 const STEP_PIXELS: f32 = 3.0;
 const SHADOW_DEPTH: f32 = 0.8;
 const SHADOW_SHARPNESS: f32 = 7.0;
-// The fine textures fade in between these many pixels a tile; how much they tilt the
-// normals, and the tiles one repeat of the grain covers.
+// The fine texture fades in between these many pixels a tile; how much it tilts the
+// normals, and the tiles one repeat of it covers.
 const FINE_FROM: f32 = 90.0;
 const FINE_FULL: f32 = 260.0;
 const FINE_SLOPE: f32 = 0.8;
@@ -116,6 +121,7 @@ const THIRD_FADE: f32 = 0.15;
 // three alike (1/√3), and how sharply the two planes blend.
 const PLANE_FLOOR: f32 = 0.57735027;
 const PLANE_SHARPNESS: f32 = 2.0;
+const TAU: f32 = 6.2831853;
 // No local arrays below: indexed by a variable, some drivers keep them in slow memory.
 
 struct Frame {
@@ -127,79 +133,24 @@ struct Frame {
     // x, y: the map's size along world x and z; z: fade width; w: 1 to darken what the
     // sight map has not seen.
     map: vec4<f32>,
-    // A square frame on the ground: x, y its corner (world x, z), z its side, w its line
-    // width; square_color: rgb (linear, unlit), a 1 when shown.
-    square: vec4<f32>,
-    square_color: vec4<f32>,
     // x, y: the line of sight's world (x, z) step per unit of height, towards the eye
-    // (see Spaces above); z: the height of the square's plane; w: 1 to show the reach.
+    // (see Spaces above); w: 1 to show the reach.
     sight: vec4<f32>,
     // The wind (see shaders/props.wgsl); the ground does not sway.
     wind: vec4<f32>,
-    // A ring painted on the ground (see ring_paint): x, y its middle (world x, z), z its
-    // outer radius, w its turn (radians); ring_color: its gold (linear, unlit), a 1 when
-    // shown.
-    ring: vec4<f32>,
-    ring_color: vec4<f32>,
-}
-
-// The ring: marks per turn on its band, and points outwards and inwards; the band's
-// dark red, and how much of the ground shows through it.
-const TAU: f32 = 6.2831853;
-const RING_RUNES: f32 = 16.0;
-const RING_POINTS: f32 = 8.0;
-const RING_BAND_COLOR: vec3<f32> = vec3<f32>(0.30, 0.03, 0.02);
-const RING_BAND_COVER: f32 = 0.85;
-
-struct RingPaint {
-    gold: f32,
-    band: f32,
-}
-
-// 1 between `lo` and `hi`, easing over `aa` at each side.
-fn between(x: f32, lo: f32, hi: f32, aa: f32) -> f32 {
-    return smoothstep(lo - aa, lo + aa, x) * (1.0 - smoothstep(hi - aa, hi + aa, x));
-}
-
-// The ring's gold and band cover at `offset` (world x, z) from its middle; `pixel` is a
-// screen pixel's size there, for smooth edges. Measured in radii, polar about the
-// middle: rims at 0.72-0.76 and 0.88-0.92 around a band of runes (a stroke across it in
-// each of RING_RUNES cells, with a tick near alternate ends), RING_POINTS points from
-// the outer rim to 1.04, and as many from the inner rim in to 0.56. The outer part turns
-// by `angle`, the inner points the other way, a little faster.
-fn ring_paint(offset: vec2<f32>, radius: f32, angle: f32, pixel: f32) -> RingPaint {
-    let r = length(offset) / radius;
-    if (r > 1.1 || r < 0.5) {
-        return RingPaint(0.0, 0.0);
-    }
-    let aa = pixel / radius;
-    let theta = atan2(offset.y, offset.x);
-    let outer = fract((theta + angle) / TAU);
-    let inner = fract((theta - angle * 1.5) / TAU);
-    let band = between(r, 0.74, 0.90, aa);
-    let rims = between(r, 0.72, 0.76, aa) + between(r, 0.88, 0.92, aa);
-    // A pixel along the circle, in cells of each kind.
-    let rune_aa = aa * RING_RUNES / (TAU * r);
-    let point_aa = aa * RING_POINTS / (TAU * r);
-    let cell = fract(outer * RING_RUNES);
-    let index = floor(outer * RING_RUNES);
-    let stroke = between(cell, 0.44, 0.56, rune_aa) * between(r, 0.775, 0.865, aa);
-    let tick_at = select(0.845, 0.795, index % 2.0 < 1.0);
-    let tick = between(cell, 0.3, 0.7, rune_aa) * between(r, tick_at - 0.012, tick_at + 0.012, aa);
-    let p = abs(fract(outer * RING_POINTS) - 0.5);
-    let out_half = 0.2 * (1.0 - clamp((r - 0.9) / 0.14, 0.0, 1.0));
-    let points = (1.0 - smoothstep(out_half - point_aa, out_half + point_aa, p))
-        * between(r, 0.9, 1.04, aa);
-    let q = abs(fract(inner * RING_POINTS) - 0.5);
-    let in_half = 0.14 * (1.0 - clamp((0.74 - r) / 0.18, 0.0, 1.0));
-    let inner_points = (1.0 - smoothstep(in_half - point_aa, in_half + point_aa, q))
-        * between(r, 0.56, 0.74, aa);
-    return RingPaint(clamp(rims + stroke + tick + points + inner_points, 0.0, 1.0), band);
+    // The round marks painted on the ground (see marks_paint), three entries each: its
+    // middle (world x, z), its radius (0: not shown) and its turn (radians); its colors
+    // within and at its rim (linear, unlit; a: how much they cover).
+    marks: array<vec4<f32>, 9>,
+    // The snowstorm (see shaders/snowfall.wgsl): x, y its middle (world x, z), z its radius,
+    // w its strength (0: none); storm_flight: y, its age, seconds.
+    storm: vec4<f32>,
+    storm_flight: vec4<f32>,
 }
 
 struct Detail {
     // x: layer count; y: brightness; z: relief (scales the normals' slopes); w: 1 with
-    // fine textures.
+    // a fine texture.
     params: vec4<f32>,
     // Layer i: x the world units one repeat covers; y its depth (world units from its
     // lowest place to its highest); z how far its tiling may turn it (0..1: any way);
@@ -209,40 +160,57 @@ struct Detail {
     // [i / 4][i % 4].
     drifts: array<vec4<f32>, 2>,
     mists: array<vec4<f32>, 2>,
-    // Layer i: x the world units one repeat of the fine blades covers on its grass (0:
-    // none), y how strongly the fine grain shows on the rest of it.
-    fines: array<vec4<f32>, 8>,
+    // How strongly the fine grain shows on layer i, but for its grass: [i / 4][i % 4].
+    grains: array<vec4<f32>, 2>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var sight: texture_2d<f32>;
 @group(0) @binding(2) var sight_sampler: sampler;
+// The round marks' picture. r: how much of a mark's color shows, g: how much of the
+// shade under it, b: which of its colors (0 the one within, 1 the one at its rim).
+@group(0) @binding(3) var mark_picture: texture_2d<f32>;
 
-// What the player has not seen keeps this much of its light (see `sight` below).
-const UNSEEN_LIGHT: f32 = 0.1;
+// What the player has not seen is black. What they have is clear to its tiles' edges, or
+// nearly (a tile's edge lies where `sight` is a half), and the dark closes in past them.
+const SEEN_CLEAR: f32 = 0.45;
 
 // How much of its light a point keeps under the fog of war: the sight map's first byte
-// of each tile, sampled between tile middles; the edge eases in over about a tile. Sampled at
+// of each tile, sampled between tile middles; the edge eases in over about half a tile. Sampled at
 // level 0, as the map has no mips, so it may run in non-uniform control flow too.
 fn sight_light(at: vec2<f32>) -> f32 {
     if (frame.map.w < 0.5 || frame.map.x <= 0.0 || frame.map.y <= 0.0) {
         return 1.0;
     }
     let seen = textureSampleLevel(sight, sight_sampler, at / frame.map.xy, 0.0).r;
-    return mix(UNSEEN_LIGHT, 1.0, smoothstep(0.0, 1.0, seen));
+    return smoothstep(0.0, SEEN_CLEAR, seen);
 }
 
 // What is within the selected figure's reach this turn: the sight map's second byte of
-// each tile. A faint light over it, stronger towards its edge (over `REACH_FEATHER` tiles), a
-// line `REACH_LINE` tiles wide along the edge and a dark one outside it. The colors are
-// linear and unlit.
-const REACH_COLOR: vec3<f32> = vec3<f32>(1.0, 0.72, 0.30);
-const REACH_SHADE: vec3<f32> = vec3<f32>(0.03, 0.02, 0.01);
-const REACH_FILL: f32 = 0.03;
-const REACH_GLOW: f32 = 0.14;
-const REACH_FEATHER: f32 = 0.6;
-const REACH_LINE: f32 = 0.05;
-const REACH_EDGE: f32 = 0.7;
+// each tile. A faint light over it, stronger towards its edge, which lies a little inside
+// the tiles, uneven and here and there white-hot, a dark line outside it. The look is
+// Gallean's (WorldReach.sksl; Apache-2.0, see licenses/GALLEAN.md), whose lengths were set
+// for a map of REACH_UNIT pixels a tile. The colors are linear and unlit; a: how much of
+// the ground each covers.
+const REACH_FILL: vec4<f32> = vec4<f32>(0.174, 0.434, 1.0, 0.02);
+const REACH_FEATHER: vec4<f32> = vec4<f32>(0.262, 0.552, 1.0, 0.025);
+const REACH_EDGE: vec4<f32> = vec4<f32>(0.402, 0.672, 1.0, 0.59);
+const REACH_OUTLINE: vec4<f32> = vec4<f32>(0.009, 0.021, 0.058, 0.55);
+const REACH_UNIT: f32 = 28.6;
+const REACH_INSET: f32 = 0.16;
+const REACH_CORNER: f32 = 0.45;
+const REACH_FEATHER_STEPS: f32 = 6.0;
+const REACH_FEATHER_STEP: f32 = 1.5;
+const REACH_FEATHER_GAINS: vec2<f32> = vec2<f32>(0.35, 1.0);
+const REACH_EDGE_WIDTH: f32 = 1.25;
+const REACH_OUTLINE_WIDTH: f32 = 1.0;
+// The unevenness: how many of its features a tile, the least of the edge it leaves, where
+// the heat starts, how white and how much stronger it makes the edge.
+const REACH_GRAIN: f32 = 2.0;
+const REACH_MIN: f32 = 0.2;
+const REACH_HEAT_START: f32 = 0.55;
+const REACH_WHITE: f32 = 0.75;
+const REACH_HEAT_BOOST: f32 = 0.8;
 
 fn within_reach(tile: vec2<i32>) -> bool {
     let size = vec2<i32>(textureDimensions(sight));
@@ -252,38 +220,79 @@ fn within_reach(tile: vec2<i32>) -> bool {
     return textureLoad(sight, tile, 0).g > 0.5;
 }
 
-// How far (tiles, up to 1) `at` lies from the edge of what is within reach: x inside it,
-// y outside it; the other is 0.
-fn reach_depth(at: vec2<f32>) -> vec2<f32> {
-    let tile = vec2<i32>(floor(at));
-    let inside = within_reach(tile);
-    let local = at - floor(at);
-    var nearest = 1.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            if (within_reach(tile + vec2<i32>(dx, dy)) != inside) {
-                // To that tile's square, from this one's unit square.
-                let step = vec2<f32>(f32(dx), f32(dy));
-                let gap = max(max(step - local, local - step - 1.0), vec2<f32>(0.0));
-                nearest = min(nearest, length(gap));
-            }
-        }
+// How far (tiles) a point within reach lies from the edge of it: `offset` from the middle
+// of its `tile` towards the corner on `side`.
+fn reach_depth(tile: vec2<i32>, side: vec2<i32>, offset: vec2<f32>) -> f32 {
+    let across = within_reach(tile + vec2<i32>(side.x, 0));
+    let down = within_reach(tile + vec2<i32>(0, side.y));
+    if (!across && !down) {
+        let corner = offset - (0.5 - REACH_CORNER);
+        let past = length(max(corner, vec2<f32>(0.0)));
+        return REACH_CORNER - past - min(max(corner.x, corner.y), 0.0);
     }
-    return select(vec2<f32>(0.0, nearest), vec2<f32>(nearest, 0.0), inside);
+    if (!across) {
+        return 0.5 - offset.x;
+    }
+    if (!down) {
+        return 0.5 - offset.y;
+    }
+    return select(length(0.5 - offset), 1000.0, within_reach(tile + side));
 }
 
 // The ground's look `shaded` at `at` (world x, z) with the reach over it; `pixel` is a
 // pixel's size there.
 fn reach_paint(shaded: vec3<f32>, at: vec2<f32>, pixel: f32) -> vec3<f32> {
-    let depth = reach_depth(at);
-    if (depth.x > 0.0) {
-        let glow = REACH_FILL + REACH_GLOW * (1.0 - smoothstep(0.0, REACH_FEATHER, depth.x));
-        let line = 1.0 - smoothstep(REACH_LINE, REACH_LINE + pixel, depth.x);
-        return mix(shaded, REACH_COLOR, max(glow, line * REACH_EDGE));
+    let tile = vec2<i32>(floor(at));
+    if (!within_reach(tile)) {
+        return shaded;
     }
-    let shade = 1.0 - smoothstep(REACH_LINE, REACH_LINE + pixel, depth.y);
-    // Only next to the edge: farther off no tile within reach was found.
-    return mix(shaded, REACH_SHADE, shade * f32(depth.y < 1.0) * REACH_EDGE);
+    let local = fract(at) - 0.5;
+    let side = select(vec2<i32>(-1), vec2<i32>(1), local >= vec2<f32>(0.0));
+    let depth = (reach_depth(tile, side, abs(local)) - REACH_INSET) * REACH_UNIT;
+    let width = max(pixel * REACH_UNIT, 1e-3);
+    let cover = saturate((depth + REACH_OUTLINE_WIDTH) / width);
+    if (cover <= 0.0) {
+        return shaded;
+    }
+    let p = at * REACH_GRAIN;
+    let grain = (value_noise(p, 97u) + 0.5 * value_noise(p * 2.03, 99u)) / 1.5;
+    let strength = mix(REACH_MIN, 1.0, smoothstep(0.3, 0.65, grain));
+    let heat = smoothstep(REACH_HEAT_START, 1.0, grain);
+    let steps = REACH_FEATHER_STEPS * mix(REACH_FEATHER_GAINS.x, REACH_FEATHER_GAINS.y, grain);
+    let layers = clamp(steps - depth / REACH_FEATHER_STEP, 0.0, steps);
+    let edge = min(REACH_EDGE.a * strength * (1.0 + heat * REACH_HEAT_BOOST), 1.0)
+        * saturate((REACH_EDGE_WIDTH - depth) / width + 0.5);
+    var seen = mix(shaded, REACH_FILL.rgb, REACH_FILL.a);
+    seen = mix(seen, REACH_FEATHER.rgb, 1.0 - pow(1.0 - REACH_FEATHER.a, layers));
+    seen = mix(seen, mix(REACH_EDGE.rgb, vec3<f32>(1.0), heat * REACH_WHITE), edge);
+    seen = mix(seen, REACH_OUTLINE.rgb, REACH_OUTLINE.a * saturate(0.5 - depth / width));
+    return mix(shaded, seen, cover);
+}
+
+const MARKS: u32 = 3u;
+// How dark the shade under a mark is.
+const MARK_SHADE: f32 = 0.47;
+
+// The ground's look `shaded` at `at` (world x, z) with the round marks over it; `pixel` is a
+// pixel's size there.
+fn marks_paint(shaded: vec3<f32>, at: vec2<f32>, pixel: f32) -> vec3<f32> {
+    var seen = shaded;
+    for (var index = 0u; index < MARKS; index++) {
+        let place = frame.marks[index * 3u];
+        let offset = (at - place.xy) / max(place.z, 1e-3);
+        if (place.z <= 0.0 || dot(offset, offset) >= 1.0) {
+            continue;
+        }
+        let turn = vec2<f32>(cos(place.w), sin(place.w));
+        let turned = vec2<f32>(dot(offset, turn), turn.x * offset.y - turn.y * offset.x);
+        let across = f32(textureDimensions(mark_picture).x) * 0.5 / place.z;
+        let level = max(log2(pixel * across), 0.0);
+        let paint = textureSampleLevel(mark_picture, sight_sampler, turned * 0.5 + 0.5, level);
+        let color = mix(frame.marks[index * 3u + 1u], frame.marks[index * 3u + 2u], paint.b);
+        seen *= 1.0 - paint.g * MARK_SHADE;
+        seen = mix(seen, color.rgb, paint.r * color.a);
+    }
+    return seen;
 }
 @group(1) @binding(0) var paint: texture_2d<f32>;
 @group(1) @binding(1) var paint_sampler: sampler;
@@ -548,6 +557,9 @@ fn sample_layer(
     let tiles = tiling(layer, uv);
     var sun = 1.0;
     let pixel = max(min(length(dx), length(dy)), 1e-6);
+    // Seen from beside, a pixel spans a long strip of the ground; steps as short as the strip
+    // is wide would cost several times as much and show nothing more.
+    let strip = pixel * max(max(length(dx), length(dy)) / pixel / LOW_PIXEL, 1.0);
     let light = transpose(mat3x3<f32>(
         frame.light_from_world[0].xyz,
         frame.light_from_world[1].xyz,
@@ -556,16 +568,18 @@ fn sample_layer(
     let sunward = light.xz / max(light.y, 0.2);
     if (deep && depth > 0.0) {
         let texels = f32(textureDimensions(normals).x);
-        let lod = max(log2(pixel / size * texels), 0.0);
-        let eye = frame.sight.xy * depth;
+        let lod = max(log2(strip / size * texels), 0.0);
+        // Seen from beside, the line of sight would run a tile and more through the layer, in
+        // steps too long to meet anything: from LOW_SIGHT on it goes down as if from there.
+        let eye = frame.sight.xy * depth * min(LOW_SIGHT / max(length(frame.sight.xy), 1e-3), 1.0);
         let to_sun = sunward * depth;
-        let across = length(eye) / pixel;
+        let across = length(eye) / strip;
         // Under a pixel of depth there is nothing to see.
         if (across > 1.0) {
             let steps = clamp(ceil(across / STEP_PIXELS), 2.0, MARCH_STEPS);
             let hit = march(layer, tiles, uv, lod, eye / size, steps);
             uv += hit.xy;
-            let toward = clamp(ceil(length(to_sun) / pixel / STEP_PIXELS), 2.0, SHADOW_STEPS);
+            let toward = clamp(ceil(length(to_sun) / strip / STEP_PIXELS), 2.0, SHADOW_STEPS);
             sun = sunlit(layer, tiles, uv, hit.z, lod, to_sun / size, toward);
         }
     }
@@ -591,24 +605,17 @@ fn sample_layer(
     let close = smoothstep(FINE_FROM, FINE_FULL, 1.0 / pixel) * detail.params.w;
     if (close > 0.0) {
         let spot = uv * size;
-        let first = i32(detail.params.x);
-        let fine = detail.fines[layer];
-        var blades = vec3<f32>(0.5);
-        if (fine.x > 0.0) {
-            let gx = dx / fine.x;
-            let gy = dy / fine.x;
-            blades = textureSampleGrad(normals, surface_sampler, spot / fine.x, first, gx, gy).rgb;
-        }
         let grain = textureSampleGrad(
             normals,
             surface_sampler,
             spot / GRAIN_SPAN,
-            first + 1,
+            i32(detail.params.x),
             dx / GRAIN_SPAN,
             dy / GRAIN_SPAN,
         ).rgb;
         let much = close * (1.0 - shine);
-        let seen = mix(vec3<f32>(0.5), grain, fine.y * (1.0 - normal.z)) + (blades - 0.5) * normal.z;
+        let strong = detail.grains[layer / 4][layer % 4] * (1.0 - normal.z);
+        let seen = mix(vec3<f32>(0.5), grain, strong);
         color = vec4<f32>(color.rgb * mix(1.0, seen.r * 2.0, much), color.a);
         slope += (seen.gb - 0.5) * vec2<f32>(2.0, -2.0) * FINE_SLOPE * much;
     }
@@ -802,18 +809,29 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 
 // The ground's own life: how wide (tiles) the spots of lava are that brighten and dim
-// each in their own time, and how many seconds a change takes; the wind's gusts over the
+// each in their own time, and how many seconds a change takes; how fast it flows (tiles a
+// second), the dark skin that drifts on it (tiles across) and the surges of heat that run
+// through it (tiles from one to the next); the wind's gusts over the
 // snow (tiles across, and tiles a second) and the wisps in them (tiles along and across);
+// the windy spells they come in (see `windy_spell`);
 // the banks of mist (tiles across), their drift (tiles a second) and the seconds in which
 // they form and dissolve.
-const LAVA_SPOT: f32 = 0.9;
-const LAVA_TIME: f32 = 2.6;
+const LAVA_SPOT: f32 = 1.6;
+const LAVA_TIME: f32 = 3.4;
+const LAVA_FLOW: f32 = 0.16;
+const LAVA_SKIN: f32 = 0.15;
+const LAVA_SURGE: f32 = 2.4;
 const GUST_SPAN: f32 = 7.0;
 const GUST_SPEED: f32 = 2.2;
 const WISP: vec2<f32> = vec2<f32>(2.2, 0.34);
 const SNOW_POWDER: vec3<f32> = vec3<f32>(0.74, 0.77, 0.82);
 const POWDER_COVER: f32 = 0.6;
 const POWDER_SHADE: f32 = 0.22;
+const SPELL_SIZE: vec2<f32> = vec2<f32>(24.0, 16.0);
+const SPELL_SPEED: f32 = 1.1;
+// What a snowstorm leaves of the ground's light: a cold shade, on which the white flakes
+// show (shaders/props.wgsl has the same).
+const STORM_SHADE: vec3<f32> = vec3<f32>(0.60, 0.655, 0.72);
 const MIST_SPAN: f32 = 3.4;
 const MIST_SPEED: f32 = 0.16;
 const MIST_TIME: f32 = 7.0;
@@ -828,6 +846,51 @@ fn moving_noise(p: vec2<f32>, t: f32, seed: u32) -> f32 {
     return mix(from_noise, to_noise, f * f * (3.0 - 2.0 * f));
 }
 
+/// How much of a windy spell (0..1) is over map point `at` at time `t`: the same ones that
+/// bend the grass in shaders/props.wgsl (with seed 0 its noise and this one agree).
+fn windy_spell(at: vec2<f32>, t: f32) -> f32 {
+    let along = dot(at, frame.wind.xy) - t * SPELL_SPEED;
+    let across = dot(at, vec2<f32>(-frame.wind.y, frame.wind.x));
+    return smoothstep(0.5, 0.7, value_noise(vec2<f32>(along, across) / SPELL_SIZE, 0u));
+}
+
+/// How much of the snowstorm (0..1) is over map point `at`: all of it in its middle,
+/// nothing at its ragged rim. shaders/props.wgsl has the same.
+fn storm_over(at: vec2<f32>) -> f32 {
+    if (frame.storm.w <= 0.0) {
+        return 0.0;
+    }
+    let step = at - frame.storm.xy;
+    let away = length(step) / frame.storm.z;
+    if (away > 1.2) {
+        return 0.0;
+    }
+    let drifted = step - frame.wind.xy * (frame.storm_flight.y * 0.9);
+    let torn = value_noise(drifted / 2.1 + vec2<f32>(512.0), 97u) - 0.5;
+    return frame.storm.w * (1.0 - smoothstep(0.1, 1.05, away + torn * 0.35));
+}
+
+/// How hot the lava at `at` is at time `t` (1: as painted). It flows: crusts of dark skin
+/// drift along the cracks, now and then a surge of heat runs through them, and whole
+/// stretches slowly brighten and die down, each in their own time.
+fn lava_heat(at: vec2<f32>, t: f32) -> f32 {
+    // Each stretch flows its own way; the way bends so slowly that nothing tears.
+    let bend = vec2<f32>(value_noise(at / 3.1, 75u), value_noise(at / 3.1, 76u)) - 0.5;
+    let run = at + bend * 1.6;
+    let way = vec2<f32>(0.8, 0.6);
+    let gone = way * (t * LAVA_FLOW);
+    let skin = value_noise((run - gone) / LAVA_SKIN, 77u) * 0.62
+        + value_noise((run - gone * 1.7) / (LAVA_SKIN * 0.45), 78u) * 0.38;
+    let spot = moving_noise(at / LAVA_SPOT, t / LAVA_TIME, 71u);
+    let calm = 0.45 + 0.70 * smoothstep(0.2, 0.75, spot);
+    // A surge: a bright front with a long fading tail, let through only here and there.
+    let along = dot(run, way) / LAVA_SURGE - t * (LAVA_FLOW * 4.5 / LAVA_SURGE);
+    let phase = fract(along + value_noise(at / 1.3, 79u) * 0.8);
+    let front = smoothstep(0.55, 0.93, phase) * (1.0 - smoothstep(0.93, 1.0, phase));
+    let open = smoothstep(0.5, 0.7, moving_noise(at / 4.5, t / 9.0, 80u));
+    return max(calm * (0.30 + 0.95 * smoothstep(0.30, 0.60, skin)) + 0.9 * front * open, 0.1);
+}
+
 /// The ground's look `ground` at `at` (world x, z), `shine` of it shining by itself, with
 /// what moves on it: the lava's breath, snow on the wind and mist. Each is local and
 /// comes and goes: never the whole land at once.
@@ -835,22 +898,28 @@ fn alive(ground: vec3<f32>, at: vec2<f32>, shine: f32) -> vec3<f32> {
     var seen = ground;
     let t = frame.wind.z;
     if (shine > 0.01) {
-        let spot = moving_noise(at / LAVA_SPOT, t / LAVA_TIME, 71u);
-        let ripple = moving_noise(at / (LAVA_SPOT * 0.22), t / (LAVA_TIME * 0.35), 73u);
-        // What cools grows redder as well as darker.
-        let heat = 0.45 + 0.85 * smoothstep(0.2, 0.8, spot) + 0.35 * (ripple - 0.5);
-        seen *= mix(vec3<f32>(1.0), pow(vec3<f32>(heat), vec3<f32>(1.0, 1.35, 1.7)), shine);
+        let heat = lava_heat(at, t);
+        // What cools grows redder as well as darker, what heats up yellower.
+        seen *= mix(vec3<f32>(1.0), pow(vec3<f32>(heat), vec3<f32>(0.8, 1.5, 1.9)), shine);
     }
     let map_uv = at / max(frame.map.xy, vec2<f32>(1.0));
     let low = textureSampleLevel(weights, map_sampler, map_uv, 0, 0.0);
     let high = textureSampleLevel(weights, map_sampler, map_uv, 1, 0.0);
+    let storm = storm_over(at);
+    if (storm > 0.0) {
+        seen *= mix(vec3<f32>(1.0), STORM_SHADE, storm);
+    }
     let drift = dot(low, detail.drifts[0]) + dot(high, detail.drifts[1]);
     if (drift > 0.01) {
         // Along the wind and across it, the wisps snaking a little.
         let along = dot(at, frame.wind.xy);
         let across = dot(at, vec2<f32>(-frame.wind.y, frame.wind.x));
         let blown = along - t * GUST_SPEED;
-        let gust = smoothstep(0.55, 0.85, value_noise(vec2<f32>(blown, across) / GUST_SPAN, 81u));
+        let gust = max(
+            windy_spell(at, t)
+                * smoothstep(0.55, 0.85, value_noise(vec2<f32>(blown, across) / GUST_SPAN, 81u)),
+            storm * 0.9,
+        );
         let snake = (value_noise(vec2<f32>(blown * 0.6, across * 0.5), 83u) - 0.5) * 0.9;
         let wisp = value_noise(vec2<f32>(along - t * GUST_SPEED * 1.7, across + snake) / WISP, 85u);
         let fine = value_noise(vec2<f32>(along - t * GUST_SPEED * 2.1, across + snake) / (WISP * 0.45), 87u);
@@ -865,39 +934,25 @@ fn alive(ground: vec3<f32>, at: vec2<f32>, shine: f32) -> vec3<f32> {
         let bank = moving_noise(p / MIST_SPAN, t / MIST_TIME, 91u) * 0.62
             + moving_noise(p / (MIST_SPAN * 0.42), t / (MIST_TIME * 0.7), 93u) * 0.26
             + moving_noise(p / (MIST_SPAN * 0.17), t / (MIST_TIME * 0.5), 95u) * 0.12;
-        seen = mix(seen, MIST_COLOR, clamp(smoothstep(0.46, 0.78, bank) * mist, 0.0, 1.0));
+        // It parts round what stands on the ground: over their shadows things would float.
+        let clear = textureSampleLevel(shade, map_sampler, map_uv, 0.0).r;
+        let lies = smoothstep(0.46, 0.78, bank) * mist * clear * clear;
+        seen = mix(seen, MIST_COLOR, clamp(lies, 0.0, 1.0));
     }
     return seen;
 }
 
-/// What the game shows over the ground's look `ground` at `world`: the
-/// hovered tile's frame, what is within reach, the ring under the selected figure, the
-/// faded rim of the map and the fog of war. Calls derivatives: uniform control flow only.
+/// What the game shows over the ground's look `ground` at `world`: what is within reach,
+/// the round marks, the faded rim of the map and the fog of war. Calls derivatives: uniform
+/// control flow only.
 fn overlay(ground: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     var shaded = ground;
-    // The frame: lines along the square's inside edges, a pixel of smoothing; this
-    // pixel's point on the square's plane along the line of sight (the plain point).
-    let plain = world.xz - frame.sight.xy * world.y;
-    let pixel = max(length(dpdx(plain)), length(dpdy(plain)));
-    let local = plain + frame.sight.xy * frame.sight.z - frame.square.xy;
-    let side = frame.square.z;
-    let within = all(local >= vec2<f32>(0.0)) && all(local <= vec2<f32>(side));
-    let edge = min(min(local.x, local.y), min(side - local.x, side - local.y));
-    let line = (1.0 - smoothstep(frame.square.w, frame.square.w + pixel, edge))
-        * f32(within) * frame.square_color.a;
-    shaded = mix(shaded, frame.square_color.rgb, line);
-
-    // The ring under the selected figure, painted straight down onto the ground (it
-    // follows the slopes; what stands on it hides it).
-    let ground_pixel = max(length(dpdx(world.xz)), length(dpdy(world.xz)));
+    let across = length(dpdx(world.xz));
+    let down = length(dpdy(world.xz));
     if (frame.sight.w > 0.5) {
-        shaded = reach_paint(shaded, world.xz, ground_pixel);
+        shaded = reach_paint(shaded, world.xz, max(across, down));
     }
-    if (frame.ring_color.a > 0.0) {
-        let paint = ring_paint(world.xz - frame.ring.xy, frame.ring.z, frame.ring.w, ground_pixel);
-        shaded = mix(shaded, RING_BAND_COLOR, paint.band * RING_BAND_COVER);
-        shaded = mix(shaded, frame.ring_color.rgb, paint.gold);
-    }
+    shaded = marks_paint(shaded, world.xz, sqrt(across * down));
 
     var fade = 1.0;
     if (frame.map.x > 0.0 && frame.map.z > 0.0) {
@@ -910,9 +965,8 @@ fn overlay(ground: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     return shaded * fade * sight_light(world.xz);
 }
 
-// The ground's cache: the sharp page, as `fs_main` left it, its color resolved from all the
-// samples (alpha: see SHINE_ALPHA), and the one around it. Group 1 bindings 7 to
-// 10, clear of the ground pipeline's own group 1.
+// The ground's cache: the sharp page, as `fs_main` left it (alpha: see SHINE_ALPHA), and
+// the one around it. Group 1 bindings 7 to 10, clear of the ground pipeline's own group 1.
 @group(1) @binding(7) var cached_color: texture_2d<f32>;
 
 struct Page {
@@ -972,6 +1026,13 @@ fn fs_cover(input: VertexOutput) -> @location(0) vec4<f32> {
     let shine = clamp((1.0 - cached.a) / SHINE_ALPHA, 0.0, 1.0);
     let ground = alive(cached.rgb, input.world.xz, shine);
     return vec4<f32>(overlay(ground, input.world), 1.0);
+}
+
+// The ground's mesh among what stands on it, which is drawn apart: nothing of its own to see,
+// but it hides what is under it.
+@fragment
+fn fs_hides() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
 }
 
 // A triangle over the whole target.

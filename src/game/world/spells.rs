@@ -13,18 +13,22 @@
 //! capital's buildings, as many a turn as the gold pays for. A neutral spell is cast
 //! with the mana of the faction that knows it.
 //!
-//! The spells, their names and numbers are starting values (*defaults*).
+//! The spells, their names and numbers are in `assets/data/spells.toml` (see
+//! [`super::data`]): starting values (*defaults*).
+
+use serde::Deserialize;
 
 use super::buildings::{self, Building, Buildings};
+use super::data;
 use super::economy::{Mana, Treasury};
 use super::squad::Squad;
 
-/// The highest level of spells (tests hold the book and the buildings to it).
-#[cfg(test)]
+/// The highest level of spells: the data files are held to it.
 pub const TOP_LEVEL: u32 = 2;
 
 /// What a spell does once cast on the map.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SpellEffect {
     /// This much damage to each fighter of an enemy squad.
     Strike(u32),
@@ -168,109 +172,16 @@ pub fn aim_at(effect: SpellEffect, seen: bool, standing: Option<bool>) -> Result
     }
 }
 
-pub static SUNLANCE: Spell = Spell {
-    key: "sunlance",
-    name: "Sunlance",
-    level: 1,
-    mana: Some(Mana::Dawn),
-    learn: 20,
-    cast: 10,
-    effect: SpellEffect::Strike(25),
-    price: 150,
-};
-
-pub static HEALING_LIGHT: Spell = Spell {
-    key: "healing_light",
-    name: "Healing Light",
-    level: 1,
-    mana: Some(Mana::Dawn),
-    learn: 20,
-    cast: 10,
-    effect: SpellEffect::Mend(40),
-    price: 150,
-};
-
-pub static MORNING_CLARITY: Spell = Spell {
-    key: "morning_clarity",
-    name: "Morning Clarity",
-    level: 1,
-    mana: Some(Mana::Dawn),
-    learn: 15,
-    cast: 5,
-    effect: SpellEffect::Reveal(5),
-    price: 100,
-};
-
-pub static SHIELD_OF_FIRST_LIGHT: Spell = Spell {
-    key: "shield_of_first_light",
-    name: "Shield of First Light",
-    level: 2,
-    mana: Some(Mana::Dawn),
-    learn: 40,
-    cast: 20,
-    effect: SpellEffect::Ward(25),
-    price: 300,
-};
-
-pub static RADIANT_JUDGEMENT: Spell = Spell {
-    key: "radiant_judgement",
-    name: "Radiant Judgement",
-    level: 2,
-    mana: Some(Mana::Dawn),
-    learn: 50,
-    cast: 25,
-    effect: SpellEffect::Strike(50),
-    price: 400,
-};
-
-/// The Order of Dawn's spells, by level.
-pub static BOOK: [&Spell; 5] = [
-    &SUNLANCE,
-    &HEALING_LIGHT,
-    &MORNING_CLARITY,
-    &SHIELD_OF_FIRST_LIGHT,
-    &RADIANT_JUDGEMENT,
-];
-
-pub static HAWKS_EYE: Spell = Spell {
-    key: "hawks_eye",
-    name: "Hawk's Eye",
-    level: 1,
-    mana: None,
-    learn: 0,
-    cast: 10,
-    effect: SpellEffect::Reveal(8),
-    price: 200,
-};
-
-pub static GENTLE_RAIN: Spell = Spell {
-    key: "gentle_rain",
-    name: "Gentle Rain",
-    level: 2,
-    mana: None,
-    learn: 0,
-    cast: 20,
-    effect: SpellEffect::Mend(70),
-    price: 300,
-};
-
-pub static HAILSTORM: Spell = Spell {
-    key: "hailstorm",
-    name: "Hailstorm",
-    level: 2,
-    mana: None,
-    learn: 0,
-    cast: 20,
-    effect: SpellEffect::Strike(35),
-    price: 350,
-};
-
-/// The neutral spells, in no faction's book: only wizard's towers sell them.
-pub static NEUTRAL: [&Spell; 3] = [&HAWKS_EYE, &GENTLE_RAIN, &HAILSTORM];
-
-/// Every spell of the game: the book's, then the neutral ones.
+/// Every spell of the game: the faction's book, then the neutral ones, that are in no
+/// book (only wizard's towers sell them).
 pub fn every_spell() -> impl Iterator<Item = &'static Spell> {
-    BOOK.into_iter().chain(NEUTRAL)
+    let spells = &data::get().spells;
+    let of_book = |book: bool| {
+        spells
+            .iter()
+            .filter(move |spell| spell.mana.is_some() == book)
+    };
+    of_book(true).chain(of_book(false))
 }
 
 /// The spell saves and maps call `key`.
@@ -542,7 +453,7 @@ impl Spellbook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::world::buildings::MAGE_TOWER;
+    use crate::game::world::samples::*;
 
     fn dawn(amount: u32) -> Treasury {
         Treasury::of_mana(Mana::Dawn, amount)
@@ -778,43 +689,18 @@ mod tests {
     }
 
     #[test]
-    fn every_spell_is_named_translated_and_in_level_order() {
-        let mut level = 1;
-        for spell in BOOK {
+    fn every_spell_is_found_by_its_name_and_the_book_comes_first() {
+        let every: Vec<&Spell> = every_spell().collect();
+        for &spell in &every {
             assert_eq!(named(spell.key), Some(spell));
-            assert!(
-                crate::game::locale::is_translated(spell.name),
-                "{}",
-                spell.key
-            );
-            assert!(
-                (level..=TOP_LEVEL).contains(&spell.level),
-                "{} is out of order",
-                spell.key
-            );
-            level = spell.level;
-            assert!(spell.learn > 0 && spell.cast > 0, "{}", spell.key);
-            assert_eq!(spell.mana, Some(Mana::Dawn), "{}", spell.key);
-            assert!(spell.price > 0, "{}", spell.key);
             assert!(
                 spell.level == 1 || buildings::opening_spells(spell.level).is_some(),
                 "a building opens {}",
                 spell.key
             );
         }
-        assert_eq!(level, TOP_LEVEL, "the book reaches the top level");
-        for spell in NEUTRAL {
-            assert_eq!(named(spell.key), Some(spell));
-            assert!(
-                crate::game::locale::is_translated(spell.name),
-                "{}",
-                spell.key
-            );
-            assert!((1..=TOP_LEVEL).contains(&spell.level), "{}", spell.key);
-            assert_eq!((spell.mana, spell.learn), (None, 0), "{}", spell.key);
-            assert!(spell.cast > 0 && spell.price > 0, "{}", spell.key);
-            assert!(BOOK.iter().all(|other| other.key != spell.key));
-        }
+        assert!(every.is_sorted_by_key(|spell| spell.mana.is_none()));
+        assert_eq!(named("fireball"), None);
     }
 
     #[test]

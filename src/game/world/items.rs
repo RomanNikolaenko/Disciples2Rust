@@ -16,10 +16,13 @@
 //! Merchants on the map sell items for their price in gold and buy them for less (see
 //! `super::merchants`).
 //!
-//! The items and their numbers are starting values to tune (*defaults* in
-//! docs/design.md); the texts players read repeat them.
+//! The items and their numbers are in `assets/data/items.toml` (see [`super::data`]):
+//! starting values to tune (*defaults* in docs/design.md).
 
-use super::battle::{Effect, Fighter, Lasting};
+use serde::Deserialize;
+
+use super::battle::{Effect, Fighter};
+use super::data;
 use super::path;
 use super::skills::more;
 
@@ -30,8 +33,13 @@ pub const IN_BATTLE_ONLY: &str = "It is used in battle only";
 /// Refused healing a fighter that is whole.
 pub const WHOLE: &str = "Already at full health";
 
+/// How many supplies a hero takes into battle, each of its own kind (the owner,
+/// 2026-12-29: one there is in a single copy).
+pub const SOCKETS: usize = 2;
+
 /// What kind of place an item is worn in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Slot {
     Weapon,
     Armor,
@@ -48,11 +56,12 @@ impl Slot {
     }
 }
 
-/// The places a hero wears items in, in the order its equipment screen shows them.
+/// The places a hero wears items in.
 pub const PLACES: [Slot; 4] = [Slot::Weapon, Slot::Armor, Slot::Amulet, Slot::Amulet];
 
 /// What a worn item gives its hero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Boost {
     /// The hero's damage and healing, percent more.
     Strength(u32),
@@ -62,8 +71,8 @@ pub enum Boost {
     Armor(u32),
     /// The hero's initiative, percent more.
     Initiative(u32),
-    /// Movement points more each turn.
-    Moves(u32),
+    /// Straight steps over open ground more each turn.
+    Steps(u32),
     /// The squad's leadership, more.
     Leadership(u32),
 }
@@ -106,116 +115,37 @@ impl Item {
     }
 }
 
-/// How long a potion's might or ward lasts: its fighter's next this many turns.
-const POTION_TURNS: u32 = 3;
-
-pub static ITEMS: [Item; 15] = [
-    Item {
-        key: "tempered_sword",
-        name: "Tempered Sword",
-        price: 150,
-        kind: Use::Worn(Slot::Weapon, Boost::Strength(15)),
-    },
-    Item {
-        key: "dawnsteel_blade",
-        name: "Dawnsteel Blade",
-        price: 400,
-        kind: Use::Worn(Slot::Weapon, Boost::Strength(30)),
-    },
-    Item {
-        key: "riveted_hauberk",
-        name: "Riveted Hauberk",
-        price: 150,
-        kind: Use::Worn(Slot::Armor, Boost::Health(15)),
-    },
-    Item {
-        key: "bastion_plate",
-        name: "Bastion Plate",
-        price: 300,
-        kind: Use::Worn(Slot::Armor, Boost::Armor(15)),
-    },
-    Item {
-        key: "wayfarer_charm",
-        name: "Wayfarer's Charm",
-        price: 250,
-        kind: Use::Worn(Slot::Amulet, Boost::Moves(2 * path::STRAIGHT)),
-    },
-    Item {
-        key: "quickening_locket",
-        name: "Quickening Locket",
-        price: 200,
-        kind: Use::Worn(Slot::Amulet, Boost::Initiative(15)),
-    },
-    Item {
-        key: "seal_of_command",
-        name: "Seal of Command",
-        price: 350,
-        kind: Use::Worn(Slot::Amulet, Boost::Leadership(1)),
-    },
-    Item {
-        key: "warding_stone",
-        name: "Warding Stone",
-        price: 200,
-        kind: Use::Worn(Slot::Amulet, Boost::Armor(10)),
-    },
-    Item {
-        key: "healing_draught",
-        name: "Healing Draught",
-        price: 50,
-        kind: Use::Supply(Effect::Heal(50)),
-    },
-    Item {
-        key: "purifying_draught",
-        name: "Purifying Draught",
-        price: 40,
-        kind: Use::Supply(Effect::Cleanse),
-    },
-    Item {
-        key: "draught_of_might",
-        name: "Draught of Might",
-        price: 75,
-        kind: Use::Supply(Effect::Might(Lasting {
-            amount: 25,
-            turns: POTION_TURNS,
-        })),
-    },
-    Item {
-        key: "stoneskin_draught",
-        name: "Stoneskin Draught",
-        price: 75,
-        kind: Use::Supply(Effect::Ward(Lasting {
-            amount: 30,
-            turns: POTION_TURNS,
-        })),
-    },
-    Item {
-        key: "scroll_of_fire",
-        name: "Scroll of Fire",
-        price: 100,
-        kind: Use::Supply(Effect::Fire(45)),
-    },
-    Item {
-        key: "scroll_of_storm",
-        name: "Scroll of Storm",
-        price: 150,
-        kind: Use::Supply(Effect::Storm(25)),
-    },
-    Item {
-        key: "scroll_of_binding",
-        name: "Scroll of Binding",
-        price: 120,
-        kind: Use::Supply(Effect::Bind),
-    },
-];
+/// Every item, as its file lists them.
+pub fn all() -> &'static [Item] {
+    &data::get().items
+}
 
 /// The item maps and saves call `key`.
 pub fn named(key: &str) -> Option<&'static Item> {
-    ITEMS.iter().find(|item| item.key == key)
+    all().iter().find(|item| item.key == key)
 }
 
 /// The supply that does `effect` (no two do the same).
 pub fn supplying(effect: Effect) -> Option<&'static Item> {
-    ITEMS.iter().find(|item| item.kind == Use::Supply(effect))
+    all().iter().find(|item| item.kind == Use::Supply(effect))
+}
+
+/// What a player does with a hero's items, moving them about its window. A place is one of
+/// [`PLACES`], an index one of the bag's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Puts on the bag's item, wherever it goes best (see [`Gear::wear`]).
+    Wear(usize),
+    /// Puts on the bag's item in this place; the item worn there takes its place in the
+    /// bag.
+    WearAt { index: usize, place: usize },
+    /// Takes the item worn there off into the bag, before the one at `index` (past its
+    /// end: into the end).
+    TakeOff { place: usize, index: usize },
+    /// Moves a worn item to another place of its slot, the one worn there to its own.
+    Shift { from: usize, to: usize },
+    /// Moves the bag's item to where another lies, or to the bag's end.
+    Reorder { from: usize, to: usize },
 }
 
 /// What a hero wears and carries.
@@ -257,37 +187,78 @@ impl Gear {
         let place = self
             .free_place(slot)
             .or_else(|| PLACES.iter().position(|&place| place == slot))?;
-        match self.worn[place].replace(item) {
+        self.put_on(index, place);
+        Some(place)
+    }
+
+    /// The bag's item at `index` goes on at `place`; the item worn there takes its place
+    /// in the bag.
+    fn put_on(&mut self, index: usize, place: usize) {
+        match self.worn[place].replace(self.bag[index]) {
             Some(was) => self.bag[index] = was,
             None => {
                 self.bag.remove(index);
             }
         }
-        Some(place)
     }
 
-    /// Takes the item worn at `place` off into the bag's end; `false` if none is worn
-    /// there.
-    pub fn take_off(&mut self, place: usize) -> bool {
-        match self.worn.get_mut(place).and_then(Option::take) {
-            Some(item) => {
-                self.bag.push(item);
-                true
+    /// Does `change`, if it can be done with what there is; whether it changed anything.
+    pub fn change(&mut self, change: Change) -> bool {
+        match change {
+            Change::Wear(index) => self.wear(index).is_some(),
+            Change::WearAt { index, place } => {
+                let slot = self.bag.get(index).and_then(|item| item.slot());
+                let fits = slot.is_some() && slot.as_ref() == PLACES.get(place);
+                if fits {
+                    self.put_on(index, place);
+                }
+                fits
             }
-            None => false,
+            Change::TakeOff { place, index } => {
+                let taken = self.worn.get_mut(place).and_then(Option::take);
+                if let Some(item) = taken {
+                    self.bag.insert(index.min(self.bag.len()), item);
+                }
+                taken.is_some()
+            }
+            Change::Shift { from, to } => {
+                let fits = from != to
+                    && PLACES
+                        .get(from)
+                        .is_some_and(|slot| PLACES.get(to) == Some(slot))
+                    && self.worn[from].is_some();
+                if fits {
+                    self.worn.swap(from, to);
+                }
+                fits
+            }
+            Change::Reorder { from, to } => {
+                let to = to.min(self.bag.len().saturating_sub(1));
+                let moves = from < self.bag.len() && from != to;
+                if moves {
+                    let item = self.bag.remove(from);
+                    self.bag.insert(to, item);
+                }
+                moves
+            }
         }
     }
 
-    /// What the supplies in the bag do, in the bag's order: what its hero takes into
-    /// battle to use up.
+    /// What its hero takes into battle to use up (what each does): the first kinds of
+    /// supplies in the bag, one of each, as many as there are [`SOCKETS`] (so the player
+    /// chooses them by what lies first); potions before scrolls.
     pub fn supplies(&self) -> Vec<Effect> {
-        self.bag
-            .iter()
-            .filter_map(|item| match item.kind {
-                Use::Supply(effect) => Some(effect),
-                Use::Worn(..) => None,
-            })
-            .collect()
+        let mut taken: Vec<Effect> = Vec::new();
+        for item in &self.bag {
+            if let Use::Supply(effect) = item.kind
+                && !taken.contains(&effect)
+            {
+                taken.push(effect);
+            }
+        }
+        taken.truncate(SOCKETS);
+        taken.sort_by_key(|effect| effect.on_foes());
+        taken
     }
 
     /// Takes out of the bag the first supply that does `effect`, used up; `false` if
@@ -365,9 +336,10 @@ impl Gear {
         })
     }
 
+    /// In movement points.
     pub fn moves(&self) -> u32 {
         self.sum(|boost| match boost {
-            Boost::Moves(points) => Some(points),
+            Boost::Steps(steps) => Some(steps * path::STRAIGHT),
             _ => None,
         })
     }
@@ -385,9 +357,7 @@ impl Gear {
 pub fn strengthen(fighter: &mut Fighter, gear: &Gear) {
     let strength = gear.strength();
     fighter.damage = fighter.damage.map(|damage| more(damage, strength));
-    if let Some(super::battle::Aid::Heal(amount)) = fighter.aid {
-        fighter.aid = Some(super::battle::Aid::Heal(more(amount, strength)));
-    }
+    fighter.aid = (fighter.aid).map(|aid| aid.healing(|amount| more(amount, strength)));
     fighter.max_health = more(fighter.max_health, gear.health());
     fighter.initiative = more(fighter.initiative, gear.initiative());
     fighter.armor += gear.armor();
@@ -417,9 +387,9 @@ mod tests {
 
     #[test]
     fn items_are_named_once_and_found_by_name() {
-        for (index, known) in ITEMS.iter().enumerate() {
+        for (index, known) in all().iter().enumerate() {
             assert!(std::ptr::eq(item(known.key), known));
-            assert!(ITEMS[..index].iter().all(|other| other.key != known.key));
+            assert!(all()[..index].iter().all(|other| other.key != known.key));
             assert!(
                 crate::game::locale::is_translated(known.name),
                 "{}",
@@ -429,11 +399,11 @@ mod tests {
         for slot in [Slot::Weapon, Slot::Armor, Slot::Amulet] {
             assert!(crate::game::locale::is_translated(slot.name()));
             assert!(
-                ITEMS.iter().any(|item| item.slot() == Some(slot)),
+                all().iter().any(|item| item.slot() == Some(slot)),
                 "{slot:?}"
             );
         }
-        for known in &ITEMS {
+        for known in all() {
             assert!(crate::game::locale::is_translated(known.kind_name()));
             if let Use::Supply(effect) = known.kind {
                 assert!(std::ptr::eq(supplying(effect).expect("its supply"), known));
@@ -491,9 +461,10 @@ mod tests {
         assert_eq!(gear.bag(), [item("tempered_sword")]);
         assert_eq!(gear.wear(5), None);
         // Off into the bag's end; nothing more to take off there.
-        assert!(gear.take_off(1));
-        assert!(!gear.take_off(1));
-        assert!(!gear.take_off(9));
+        let off = |place| Change::TakeOff { place, index: 9 };
+        assert!(gear.change(off(1)));
+        assert!(!gear.change(off(1)));
+        assert!(!gear.change(off(9)));
         assert_eq!(
             gear.bag(),
             [item("tempered_sword"), item("riveted_hauberk")]
@@ -514,6 +485,44 @@ mod tests {
     }
 
     #[test]
+    fn items_go_where_they_are_dragged_if_they_fit_there() {
+        let [sword, stone, charm, seal] = [
+            "tempered_sword",
+            "warding_stone",
+            "wayfarer_charm",
+            "seal_of_command",
+        ]
+        .map(item);
+        let mut gear = Gear::default();
+        for item in [sword, stone, charm, seal] {
+            gear.carry(item);
+        }
+        let on = |index, place| Change::WearAt { index, place };
+        // A sword is no armor and no amulet, nor is there a fifth place or item.
+        for (index, place) in [(0, 1), (0, 2), (1, 0), (0, 4), (4, 0)] {
+            assert!(!gear.change(on(index, place)), "{index} at {place}");
+        }
+        // Into the second place though the first is free.
+        assert!(gear.change(on(1, 3)));
+        assert_eq!(gear.worn(), &[None, None, None, Some(stone)]);
+        assert_eq!(gear.bag(), [sword, charm, seal]);
+        // Onto another: that one comes to its place in the bag.
+        assert!(gear.change(on(1, 3)));
+        assert_eq!(gear.worn()[3], Some(charm));
+        assert_eq!(gear.bag(), [sword, stone, seal]);
+        // From one place to the other, and back over another.
+        assert!(!gear.change(Change::Shift { from: 3, to: 0 }));
+        assert!(!gear.change(Change::Shift { from: 2, to: 3 }), "none there");
+        assert!(gear.change(Change::Shift { from: 3, to: 2 }));
+        assert!(gear.change(on(2, 3)));
+        assert!(gear.change(Change::Shift { from: 2, to: 3 }));
+        assert_eq!(gear.worn(), &[None, None, Some(seal), Some(charm)]);
+        // Off into the middle of the bag.
+        assert!(gear.change(Change::TakeOff { place: 2, index: 1 }));
+        assert_eq!(gear.bag(), [sword, seal, stone]);
+    }
+
+    #[test]
     fn supplies_are_carried_never_worn_and_used_up_one_at_a_time() {
         let heal = Effect::Heal(50);
         let mut gear = Gear::default();
@@ -522,14 +531,33 @@ mod tests {
         }
         gear.carry(item("healing_draught"));
         assert_eq!(gear.worn()[2], Some(item("warding_stone")));
-        assert_eq!(gear.supplies(), [heal, Effect::Fire(45), heal]);
+        assert_eq!(gear.supplies(), [heal, Effect::Fire(45)], "one of each");
         assert_eq!(gear.wear(0), None, "a potion is not worn");
         assert_eq!(gear.armor(), 10, "a supply gives no boost");
         assert!(gear.use_up(heal));
-        assert_eq!(gear.supplies(), [Effect::Fire(45), heal]);
+        assert_eq!(gear.supplies(), [heal, Effect::Fire(45)], "the other one");
+        gear.carry(item("purifying_draught"));
+        assert_eq!(
+            gear.supplies(),
+            [heal, Effect::Fire(45)],
+            "the first two kinds"
+        );
+        // Which are the first the player chooses.
+        assert!(gear.change(Change::Reorder { from: 2, to: 0 }));
+        assert_eq!(gear.supplies(), [Effect::Cleanse, Effect::Fire(45)]);
+        assert!(gear.change(Change::Reorder { from: 1, to: 9 }));
+        assert_eq!(gear.bag().last(), Some(&item("scroll_of_fire")));
+        assert_eq!(gear.supplies(), [Effect::Cleanse, heal]);
+        assert!(gear.change(Change::Reorder { from: 2, to: 0 }));
+        assert!(gear.use_up(Effect::Cleanse));
         assert!(!gear.use_up(Effect::Bind));
         assert_eq!(gear.take(1), Some(item("healing_draught")));
         assert_eq!(gear.take(1), None);
+        assert!(
+            !gear.change(Change::Reorder { from: 0, to: 5 }),
+            "it is alone"
+        );
+        assert!(!gear.change(Change::Reorder { from: 3, to: 0 }));
         assert_eq!(gear.bag(), [item("scroll_of_fire")]);
         // Potions go to the user's own side, scrolls to the enemy.
         assert_eq!(item("healing_draught").kind_name(), "Potion");

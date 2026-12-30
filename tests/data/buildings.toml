@@ -1,0 +1,17 @@
+# The buildings of a capital in tests: the shipped Mage Tower, and one that opens a branch
+# of the tests' units (units.toml beside this file). What each line means is told in
+# assets/data/buildings.toml.
+
+[[building]]
+key = "gilded_hall"
+name = "Gilded Hall"
+uk = "Золочена зала"
+price = 400
+opens = { branch = "aegis_knight" }
+
+[[building]]
+key = "mage_tower"
+name = "Mage Tower"
+uk = "Вежа магії"
+price = 300
+opens = { spells = 2 }

@@ -1,0 +1,93 @@
+# Hero skills: a hero chooses one of three each time it gains a level.
+# The rules are in docs/design.md ("Hero skills"). Change a number, save the file and
+# start the game again: nothing has to be rebuilt.
+#
+#   key      the name saves use; never change it once a save has it
+#   name     the name players read, in English; `uk` the same in Ukrainian
+#   text     what it does, as players read it; `text_uk` the same in Ukrainian.
+#            {amount} stands for the number below, so the text never lies
+#   does     one of:  { hero_health = 15 }       the hero's whole health, percent more
+#                     { hero_strength = 15 }     the hero's blows and healing, percent more
+#                     { squad_initiative = 10 }  the whole squad's initiative, percent more
+#                     { squad_armor = 10 }       the whole squad takes percent less damage
+#                     { steps = 2 }              steps of movement more each turn
+#                     { squad_heals = 10 }       percent of its health the squad regains
+#                                                each turn
+#                     { experience = 20 }        percent more experience from battles
+#                     { gold = 25 }              percent more gold from victories
+
+# What a hero of the computer takes first, of the skills it is offered.
+computer_takes = [
+    "toughness",
+    "might",
+    "shield_wall",
+    "swiftness",
+    "mentor",
+    "respite",
+    "pathfinder",
+    "plunder",
+]
+
+[[skill]]
+key = "toughness"
+name = "Toughness"
+uk = "Витривалість"
+text = "The hero's health +{amount}%"
+text_uk = "Здоров'я героя +{amount}%"
+does = { hero_health = 15 }
+
+[[skill]]
+key = "might"
+name = "Might"
+uk = "Міць"
+text = "The hero's blows and healing +{amount}%"
+text_uk = "Удари й зцілення героя +{amount}%"
+does = { hero_strength = 15 }
+
+[[skill]]
+key = "swiftness"
+name = "Swiftness"
+uk = "Стрімкість"
+text = "The whole squad's initiative +{amount}%"
+text_uk = "Ініціатива всього загону +{amount}%"
+does = { squad_initiative = 10 }
+
+[[skill]]
+key = "shield_wall"
+name = "Shield Wall"
+uk = "Стіна щитів"
+text = "The squad takes {amount}% less damage"
+text_uk = "Загін отримує на {amount}% менше шкоди"
+does = { squad_armor = 10 }
+
+[[skill]]
+key = "pathfinder"
+name = "Pathfinder"
+uk = "Слідопит"
+text = "+{amount} steps of movement each day"
+text_uk = "+{amount} кроки руху щодня"
+does = { steps = 2 }
+
+[[skill]]
+key = "respite"
+name = "Respite"
+uk = "Перепочинок"
+text = "The squad heals {amount}% each day"
+text_uk = "Загін щодня відновлює {amount}% здоров'я"
+does = { squad_heals = 10 }
+
+[[skill]]
+key = "mentor"
+name = "Mentor"
+uk = "Наставник"
+text = "The squad gains {amount}% more experience"
+text_uk = "Загін здобуває на {amount}% більше досвіду"
+does = { experience = 20 }
+
+[[skill]]
+key = "plunder"
+name = "Plunder"
+uk = "Здобич"
+text = "Victories bring {amount}% more gold"
+text_uk = "Перемоги приносять на {amount}% більше золота"
+does = { gold = 25 }

@@ -1,0 +1,18 @@
+# The capital's buildings, bought with gold, at most one a turn.
+# The rules are in docs/design.md ("Capital buildings"). Change a number, save the file
+# and start the game again: nothing has to be rebuilt.
+#
+#   key     the name saves use; never change it once a save has it
+#   name    the name players read, in English; `uk` the same in Ukrainian
+#   price   in gold
+#   needs   the key of the building that has to stand first; leave it out if none does
+#   opens   one of:  { spells = 2 }               spells of this level may be learned
+#                    { branch = "aegis_knight" }  units of this key (see units.toml) may
+#                                                 grow into the next of their branch
+
+[[building]]
+key = "mage_tower"
+name = "Mage Tower"
+uk = "Вежа магії"
+price = 300
+opens = { spells = 2 }

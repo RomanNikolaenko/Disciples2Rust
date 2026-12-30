@@ -7,6 +7,10 @@
 //!
 //! Frame pacing: with V-Sync the present call paces frames; a frame rate limit (from
 //! Settings) additionally waits until the next frame deadline via `ControlFlow::WaitUntil`.
+//! Some drivers let go of a window with V-Sync now and then (AMD's Vulkan one on Windows, at
+//! times while other programs use the GPU): frames then come as fast as the GPU makes them,
+//! 57 to 88 a second on a 60 Hz screen. So with V-Sync the game itself never makes more of
+//! them than the monitor shows either (see [`frame_spacing`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,11 +19,13 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event::{
+    ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::monitor::{MonitorHandle, VideoModeHandle};
-use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::engine::assets::assets_dir;
 use crate::engine::render::scene_renderer::{
@@ -30,21 +36,27 @@ use crate::engine::render::ui_renderer::{
 };
 use crate::engine::render::{FrameStatus, GpuContext};
 use crate::engine::time::{FpsCounter, FrameClock, FrameStats, MAX_ANIMATION_STEP};
+use crate::engine::ui::cursor::Cursors;
 use crate::engine::ui::geometry::Rect;
+use crate::engine::ui::text_field::TextKey;
 use crate::game::locale::UI_FONTS;
 use crate::game::menus::main_menu::{MainMenu, MenuEvent};
+use crate::game::menus::pointer::{Pointer, Pointers};
+use crate::game::menus::widgets::WINDOW_GONE;
 use crate::game::save;
 use crate::game::settings::{
     AspectRatio, DisplayInfo, DisplayMode, DisplaySettings, MonitorInfo, Settings, VideoMode,
     settings_path,
 };
 use crate::game::update::{self, Updater};
-use crate::game::world::screen::{MapCursor, MapKey, PanKey, TurnKey, WorldEvent, WorldScreen};
+use crate::game::world::screen::{MapKey, PanKey, TurnKey, WorldEvent, WorldScreen};
 
 const WINDOW_TITLE: &str = "Disciples2Rust";
 /// Smallest supported window client area, matching [`MIN_RESOLUTION`] in the display
 /// settings: smaller screens are out of scope.
 const MIN_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
+/// The share of a monitor's refresh that [`frame_spacing`] keeps between two frames.
+const REFRESH_SHARE: f64 = 0.97;
 const FRAME_STATS_INTERVAL: Duration = Duration::from_secs(5);
 const FPS_COUNTER_WINDOW: Duration = Duration::from_millis(500);
 /// sRGB colors of the FPS counter and its shadow.
@@ -61,8 +73,8 @@ pub struct App {
     /// has been drawn: opening blocks the window for a few seconds.
     pending_game: Option<PendingGame>,
     menu: Option<MainMenu>,
-    /// The 3D layer, and the UI texture set that shows its image.
-    scene: Option<(SceneRenderer, TextureSetId)>,
+    /// The 3D layer, and the UI texture sets that show its images (see [`scene_views`]).
+    scene: Option<(SceneRenderer, [TextureSetId; 2])>,
     renderer: Option<UiRenderer>,
     gpu: Option<GpuContext>,
     window: Option<Arc<Window>>,
@@ -74,8 +86,9 @@ pub struct App {
     /// True while drawing is paused because the window has no drawable area.
     paused: bool,
     modifiers: ModifiersState,
-    /// The pointer's look now (see [`WorldScreen::cursor`]).
-    cursor: CursorIcon,
+    /// The mouse pointer: its pictures, and the cursors made of them.
+    pointers: Pointers,
+    cursors: Cursors<Pointer>,
     /// Whether the window has keyboard focus (the background FPS limit applies otherwise).
     focused: bool,
     fps_counter: FpsCounter,
@@ -90,6 +103,10 @@ pub struct App {
     /// Extra size the window frame adds over the client area, so a windowed window is
     /// never larger than its screen; see [`DisplayInfo::windowed_max`].
     window_frame: [u32; 2],
+    /// Refresh rate of the monitor the window is on, if known.
+    refresh_millihertz: Option<u32>,
+    /// When the next frame is due, while frames are spaced (see [`next_frame_due`]).
+    frame_due: Option<Instant>,
     fatal_error: Option<anyhow::Error>,
 }
 
@@ -114,7 +131,8 @@ impl App {
             stats: FrameStats::new(FRAME_STATS_INTERVAL),
             paused: false,
             modifiers: ModifiersState::default(),
-            cursor: CursorIcon::Default,
+            pointers: Pointers::load(&assets_dir().join("ui")),
+            cursors: Cursors::default(),
             focused: true,
             fps_counter: FpsCounter::new(FPS_COUNTER_WINDOW),
             fps: None,
@@ -123,6 +141,8 @@ impl App {
             settings_path,
             updater,
             window_frame: [0, 0],
+            refresh_millihertz: None,
+            frame_due: None,
             fatal_error: None,
         }
     }
@@ -198,7 +218,7 @@ impl App {
 
         self.init_rendering(event_loop, &window)?;
         // The menu starts fully transparent, so this first frame shows the background.
-        self.draw();
+        self.draw(Duration::ZERO);
         window.set_visible(true);
 
         event_loop.set_control_flow(ControlFlow::Wait);
@@ -235,7 +255,7 @@ impl App {
             &display_info(&window_monitors(window), self.window_frame),
         );
         let menu = MainMenu::new(
-            &gpu,
+            gpu.gpu(),
             &mut renderer,
             &assets_dir(),
             [size.width, size.height],
@@ -249,9 +269,10 @@ impl App {
         Ok(())
     }
 
-    /// Builds this frame's UI and renders it. `None` if rendering is not initialized.
-    fn draw(&mut self) -> Option<FrameStatus> {
-        let (Some(gpu), Some(renderer), Some(menu), Some((scene, scene_texture))) = (
+    /// Builds this frame's UI, `dt` after the one before, and renders it. `None` if
+    /// rendering is not initialized.
+    fn draw(&mut self, dt: Duration) -> Option<FrameStatus> {
+        let (Some(gpu), Some(renderer), Some(menu), Some((scene, scene_textures))) = (
             self.gpu.as_mut(),
             self.renderer.as_mut(),
             self.menu.as_mut(),
@@ -268,6 +289,7 @@ impl App {
             }
             None => menu.build_frame(renderer, &mut self.ui_frame),
         }
+        self.ui_frame.fade_closed(dt.as_secs_f32() / WINDOW_GONE);
         if self.settings.display.show_fps
             && let (Some(window), Some(fps)) = (&self.window, self.fps)
         {
@@ -291,13 +313,14 @@ impl App {
         }
         let frame = &self.ui_frame;
         let scene_frame = &self.scene_frame;
-        let scene_texture = *scene_texture;
+        let scene_textures = *scene_textures;
         Some(gpu.render_frame(|target, encoder| {
             // The 3D layer first: the UI passes sample its image.
             if !scene_frame.is_empty() {
                 if scene.ensure_target(target.device, [target.width, target.height]) {
-                    let view = scene.target_view();
-                    renderer.replace_view_texture(target.device, scene_texture, "3D layer", view);
+                    for (texture, view) in scene_textures.into_iter().zip(scene_views(scene)) {
+                        renderer.replace_view_texture(target.device, texture, "3D layer", view);
+                    }
                 }
                 scene.render(target, encoder, scene_frame);
             }
@@ -358,16 +381,9 @@ impl App {
             return;
         }
 
-        let cursor = self
-            .world
-            .as_ref()
-            .map_or(CursorIcon::Default, |world| cursor_icon(world.cursor()));
-        if cursor != self.cursor {
-            self.cursor = cursor;
-            window.set_cursor(cursor);
-        }
+        self.show_pointer(event_loop, &window, dt);
 
-        match self.draw() {
+        match self.draw(dt) {
             Some(FrameStatus::Presented | FrameStatus::Skipped) => {
                 if let Some(pending) = &mut self.pending_game {
                     pending.shown = true;
@@ -378,6 +394,33 @@ impl App {
             Some(FrameStatus::SurfaceUnavailable) => self.paused = true,
             None => {}
         }
+    }
+
+    /// The mouse pointer for what a click would do now (see [`WorldScreen::pointer`]);
+    /// while a game opens it waits.
+    fn show_pointer(&mut self, event_loop: &ActiveEventLoop, window: &Window, dt: Duration) {
+        let pointer = match &self.world {
+            _ if self.pending_game.is_some() => Pointer::Wait,
+            Some(world) => world.pointer(),
+            None => Pointer::Arrow,
+        };
+        let size = window.inner_size();
+        let scale = Pointers::scale(
+            [size.width as f32, size.height as f32],
+            self.settings.display.ui_scale_factor(),
+            window.scale_factor() as f32,
+        );
+        let pointers = &self.pointers;
+        self.cursors.show(
+            event_loop,
+            window,
+            pointer,
+            dt.as_secs_f32(),
+            scale,
+            |time| pointers.frame_at(pointer, time),
+            |frame| pointers.draw(pointer, frame, scale),
+            pointer.plain(),
+        );
     }
 
     /// Advances the menu and acts on what it reports. True when the game is quitting
@@ -436,7 +479,7 @@ impl App {
                 return;
             }
         };
-        let (Some(gpu), Some(renderer), Some(menu), Some(window), Some((scene, scene_texture))) = (
+        let (Some(gpu), Some(renderer), Some(menu), Some(window), Some((scene, scene_textures))) = (
             self.gpu.as_ref(),
             self.renderer.as_mut(),
             self.menu.as_mut(),
@@ -447,10 +490,10 @@ impl App {
         };
         let size = window.inner_size();
         match WorldScreen::new(
-            gpu,
+            gpu.gpu(),
             renderer,
             scene,
-            *scene_texture,
+            *scene_textures,
             menu.kit(),
             &assets_dir(),
             [size.width, size.height],
@@ -490,6 +533,7 @@ impl App {
             // Once windowed, re-measure the frame in case it was unknown before, and
             // give the Display tab the corrected maximum window size.
             self.refresh_window_frame();
+            self.note_refresh_rate();
             if let Some(window) = &self.window {
                 let info = display_info(&window_monitors(window), self.window_frame);
                 if let Some(menu) = self.menu.as_mut() {
@@ -566,10 +610,30 @@ impl App {
         }
     }
 
-    /// Requests the next redraw now, or at the frame-rate-limit deadline.
-    fn schedule_next_frame(&self, event_loop: &ActiveEventLoop, window: &Window, started: Instant) {
-        let fps = self.settings.display.frame_limit(self.focused);
-        match next_frame_deadline(started, fps) {
+    /// Looks up how often the window's monitor refreshes: to be called whenever the window may
+    /// have come to another monitor or the monitor to another mode.
+    fn note_refresh_rate(&mut self) {
+        let refresh = (self.window.as_ref())
+            .and_then(|window| window.current_monitor())
+            .and_then(|monitor| monitor.refresh_rate_millihertz());
+        if refresh != self.refresh_millihertz {
+            tracing::info!(millihertz = ?refresh, "monitor refresh rate");
+            self.refresh_millihertz = refresh;
+        }
+    }
+
+    /// Requests the next redraw now, or when the next frame is due.
+    fn schedule_next_frame(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: &Window,
+        started: Instant,
+    ) {
+        let display = &self.settings.display;
+        let refresh = self.refresh_millihertz.filter(|_| display.vsync);
+        let spacing = frame_spacing(display.frame_limit(self.focused), refresh);
+        self.frame_due = spacing.map(|spacing| next_frame_due(self.frame_due, started, spacing));
+        match self.frame_due {
             Some(deadline) if deadline > Instant::now() => {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             }
@@ -660,8 +724,10 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 tracing::debug!(?size, "window resized");
+                self.note_refresh_rate();
                 self.resized(size);
             }
+            WindowEvent::Moved(_) => self.note_refresh_rate(),
             // winit follows a scale change with `Resized` when the physical size changes.
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 tracing::info!(scale_factor, "window scale factor changed");
@@ -670,6 +736,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(focused) => {
                 tracing::debug!(focused, "window focus changed");
                 self.focused = focused;
+                self.note_refresh_rate();
                 if !focused && let Some(menu) = self.menu.as_mut() {
                     menu.focus_lost();
                 }
@@ -759,6 +826,16 @@ impl ApplicationHandler for App {
             } => {
                 // Synthetic presses replay keys held while focus was elsewhere.
                 if is_synthetic {
+                    return;
+                }
+                // While a name is typed the keys go into it (releases go on: a key held since
+                // before must not stay held).
+                let alt = self.modifiers.alt_key();
+                if event.state == ElementState::Pressed
+                    && !is_fullscreen_toggle(event.physical_key, event.state, event.repeat, alt)
+                    && let Some(world) = self.world.as_mut().filter(|world| world.is_typing())
+                {
+                    type_into(world, &event, self.modifiers);
                     return;
                 }
                 // Map panning and turning follow key presses and releases (held keys).
@@ -1104,7 +1181,8 @@ struct PendingGame {
 
 /// Top-right FPS counter on the overlay (not faded with the menu), with a soft shadow.
 /// It is part of the HUD, so it follows the UI Scale setting (`hud_scale`). Over the map
-/// (`in_world`) it stands in the middle of the top edge: the day has the corner.
+/// (`in_world`) it stands between the minimap and the middle of the top edge: the day has
+/// the corner, and the battle's sign and the hero's window have the middle.
 fn push_fps_counter(
     labels: &mut Vec<LabelDraw>,
     label: LabelId,
@@ -1114,7 +1192,7 @@ fn push_fps_counter(
 ) {
     let scale = (size.width as f32 / 1920.0).min(size.height as f32 / 1080.0) * hud_scale;
     let right = if in_world {
-        size.width as f32 / 2.0 + 40.0 * scale
+        (size.width as f32 * 0.32).round()
     } else {
         size.width as f32 - 20.0 * scale
     };
@@ -1140,9 +1218,28 @@ fn push_fps_counter(
     });
 }
 
-fn next_frame_deadline(started: Instant, fps: Option<u32>) -> Option<Instant> {
-    fps.filter(|&fps| fps > 0)
-        .map(|fps| started + Duration::from_secs_f64(1.0 / f64::from(fps)))
+/// The least time from the start of a frame to the start of the next: what the frame rate
+/// limit asks for and what the monitor shows (`refresh_millihertz`, with V-Sync only),
+/// whichever is longer.
+///
+/// The latter is a little shorter than a refresh, so that it never holds up frames the display
+/// itself paces, and a frame that came late can be caught up with.
+fn frame_spacing(fps: Option<u32>, refresh_millihertz: Option<u32>) -> Option<Duration> {
+    let limit = (fps.filter(|&fps| fps > 0)).map(|fps| 1.0 / f64::from(fps));
+    let refresh = (refresh_millihertz.filter(|&rate| rate > 0))
+        .map(|rate| 1000.0 / f64::from(rate) * REFRESH_SHARE);
+    (limit.into_iter().chain(refresh))
+        .reduce(f64::max)
+        .map(Duration::from_secs_f64)
+}
+
+/// When the frame after the one that began at `started` is due: `spacing` after that one was,
+/// so that waking up a little late each time does not add up. A frame that began before it was
+/// `due`, or a whole `spacing` later, starts the count anew.
+fn next_frame_due(due: Option<Instant>, started: Instant, spacing: Duration) -> Instant {
+    due.filter(|&due| due <= started && started - due < spacing)
+        .unwrap_or(started)
+        + spacing
 }
 
 /// What a key does in the menus (keyboard navigation).
@@ -1176,11 +1273,12 @@ fn menu_key(key: PhysicalKey, shift: bool) -> Option<MenuKey> {
 }
 
 /// The 3D layer with multisampling where the adapter supports it, and the UI texture
-/// set that shows its image (repointed whenever the layer's target is resized).
+/// sets that show its images (repointed whenever the layer's target is resized; see
+/// [`scene_views`]).
 fn create_scene_layer(
     gpu: &GpuContext,
     renderer: &mut UiRenderer,
-) -> (SceneRenderer, TextureSetId) {
+) -> (SceneRenderer, [TextureSetId; 2]) {
     let format = gpu.surface_format();
     let samples = if gpu.supports_multisampling(&[format, DEPTH_FORMAT], PREFERRED_SAMPLES) {
         PREFERRED_SAMPLES
@@ -1189,8 +1287,57 @@ fn create_scene_layer(
         1
     };
     let scene = SceneRenderer::new(gpu.device(), gpu.queue(), format, samples);
-    let texture = renderer.create_view_texture(gpu.device(), "3D layer", scene.target_view());
-    (scene, texture)
+    let textures = scene_views(&scene)
+        .map(|view| renderer.create_view_texture(gpu.device(), "3D layer", view));
+    (scene, textures)
+}
+
+/// The 3D layer's image, and that of what stands in front of it.
+fn scene_views(scene: &SceneRenderer) -> [&wgpu::TextureView; 2] {
+    [scene.target_view(), scene.front_view()]
+}
+
+/// Whether what a key types is text: not with Ctrl, Alt or the system's key held (but with
+/// AltGr, which is Ctrl and Alt).
+fn types_text(modifiers: ModifiersState) -> bool {
+    modifiers.control_key() == modifiers.alt_key() && !modifiers.super_key()
+}
+
+/// The key as one that changes a line of text (by its meaning, so that the number pad's
+/// arrows move and its digits type).
+fn text_key(key: &Key, physical: PhysicalKey, modifiers: ModifiersState) -> Option<TextKey> {
+    match key {
+        Key::Named(NamedKey::Backspace) => Some(TextKey::Erase),
+        Key::Named(NamedKey::Delete) => Some(TextKey::Delete),
+        Key::Named(NamedKey::ArrowLeft) => Some(TextKey::Left),
+        Key::Named(NamedKey::ArrowRight) => Some(TextKey::Right),
+        Key::Named(NamedKey::Home) => Some(TextKey::Home),
+        Key::Named(NamedKey::End) => Some(TextKey::End),
+        // (By its place: whatever letter the keyboard's language has there.)
+        _ if physical == PhysicalKey::Code(KeyCode::KeyA)
+            && modifiers.control_key()
+            && !modifiers.alt_key() =>
+        {
+            Some(TextKey::SelectAll)
+        }
+        _ => None,
+    }
+}
+
+/// A key pressed while a line of text is typed in `world`.
+fn type_into(world: &mut WorldScreen, event: &KeyEvent, modifiers: ModifiersState) {
+    match event.logical_key {
+        Key::Named(NamedKey::Enter) => return world.finish_typing(),
+        Key::Named(NamedKey::Escape) => return world.back(),
+        _ => {}
+    }
+    if let Some(key) = text_key(&event.logical_key, event.physical_key, modifiers) {
+        world.type_key(key);
+    } else if types_text(modifiers)
+        && let Some(text) = &event.text
+    {
+        world.type_text(text);
+    }
 }
 
 /// WASD (by position, so any keyboard layout) and the arrow keys pan the world map.
@@ -1247,24 +1394,19 @@ fn map_key(key: PhysicalKey, modifiers: ModifiersState) -> Option<MapKey> {
         KeyCode::KeyC => MapKey::Capital,
         KeyCode::KeyB => MapKey::Spells,
         KeyCode::KeyP => MapKey::Squad,
+        KeyCode::Home => MapKey::UsualView,
         _ => return None,
     })
 }
 
-fn cursor_icon(cursor: MapCursor) -> CursorIcon {
-    match cursor {
-        MapCursor::Arrow => CursorIcon::Default,
-        MapCursor::Hand => CursorIcon::Pointer,
-        MapCursor::Aim => CursorIcon::Crosshair,
-        MapCursor::Grab => CursorIcon::Grabbing,
-    }
-}
-
-/// Q and E (by position, beside WASD) turn the world map's camera left and right.
+/// Q and E (by position, beside WASD) turn the world map's camera left and right, R and F
+/// tilt it higher and lower.
 fn turn_key(key: PhysicalKey) -> Option<TurnKey> {
     match key {
         PhysicalKey::Code(KeyCode::KeyQ) => Some(TurnKey::Left),
         PhysicalKey::Code(KeyCode::KeyE) => Some(TurnKey::Right),
+        PhysicalKey::Code(KeyCode::KeyR) => Some(TurnKey::Higher),
+        PhysicalKey::Code(KeyCode::KeyF) => Some(TurnKey::Lower),
         _ => None,
     }
 }
@@ -1342,13 +1484,43 @@ mod tests {
     }
 
     #[test]
-    fn frame_deadline_follows_the_limit() {
-        let start = Instant::now();
-        assert_eq!(next_frame_deadline(start, None), None);
-        assert_eq!(next_frame_deadline(start, Some(0)), None);
-        let deadline = next_frame_deadline(start, Some(60)).unwrap();
-        let period = deadline - start;
+    fn frames_are_spaced_by_the_limit() {
+        assert_eq!(frame_spacing(None, None), None);
+        assert_eq!(frame_spacing(Some(0), None), None);
+        let period = frame_spacing(Some(60), None).unwrap();
         assert!(period > Duration::from_micros(16_600) && period < Duration::from_micros(16_700));
+    }
+
+    /// With V-Sync no more frames are made than the monitor shows, even if the driver does not
+    /// hold them back; but never fewer.
+    #[test]
+    fn frames_are_spaced_by_the_monitor_too() {
+        let rate = |fps, refresh| 1.0 / frame_spacing(fps, refresh).unwrap().as_secs_f64();
+        for refresh in [59_940, 60_000, 144_000] {
+            let shown = f64::from(refresh) / 1000.0;
+            let made = rate(None, Some(refresh));
+            assert!(made > shown && made < shown * 1.05, "{made} for {shown}");
+        }
+        assert!((rate(Some(30), Some(60_000)) - 30.0).abs() < 0.01);
+        assert!(rate(Some(240), Some(60_000)) < 63.0);
+        assert_eq!(frame_spacing(None, Some(0)), None);
+    }
+
+    #[test]
+    fn waking_up_late_does_not_add_up() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        assert_eq!(next_frame_due(None, start, ms(16)), start + ms(16));
+        // Every frame wakes up 1 ms late, and yet they keep to the 16 ms.
+        let mut due = start;
+        for _ in 0..100 {
+            due = next_frame_due(Some(due), due + ms(1), ms(16));
+        }
+        assert_eq!(due, start + ms(1600));
+        // A long frame is not made up for by a burst of short ones.
+        let late = start + ms(90);
+        assert_eq!(next_frame_due(Some(start), late, ms(16)), late + ms(16));
+        assert_eq!(next_frame_due(Some(late), start, ms(16)), start + ms(16));
     }
 
     #[test]
@@ -1381,7 +1553,10 @@ mod tests {
             map_key(key(KeyCode::Enter), ModifiersState::CONTROL),
             Some(MapKey::EndTurn)
         );
-        assert_eq!(turn_key(key(KeyCode::KeyR)), None);
+        assert_eq!(turn_key(key(KeyCode::KeyR)), Some(TurnKey::Higher));
+        assert_eq!(turn_key(key(KeyCode::KeyF)), Some(TurnKey::Lower));
+        assert_eq!(turn_key(key(KeyCode::KeyT)), None);
+        assert_eq!(map_key(key(KeyCode::Home), none), Some(MapKey::UsualView));
         assert_eq!(pan_key(key(KeyCode::Escape)), None);
         assert_eq!(land_key(key(KeyCode::Digit1)), Some(0));
         assert_eq!(land_key(key(KeyCode::Numpad6)), Some(5));
@@ -1445,5 +1620,26 @@ mod tests {
         assert!(!is_fullscreen_toggle(ENTER, PRESSED, true, true));
         let space = PhysicalKey::Code(KeyCode::Space);
         assert!(!is_fullscreen_toggle(space, PRESSED, false, true));
+    }
+
+    #[test]
+    fn keys_change_the_line_or_type_into_it() {
+        let none = ModifiersState::empty();
+        let ctrl = ModifiersState::CONTROL;
+        let alt = ModifiersState::ALT;
+        let a = PhysicalKey::Code(KeyCode::KeyA);
+        let pad = PhysicalKey::Code(KeyCode::Numpad4);
+        // On a Ukrainian keyboard the key of A types another letter, and still selects all.
+        let letter = Key::Character("ф".into());
+        assert_eq!(text_key(&letter, a, none), None);
+        assert_eq!(text_key(&letter, a, ctrl), Some(TextKey::SelectAll));
+        assert_eq!(text_key(&letter, a, ctrl | alt), None);
+        // The number pad by what it means now.
+        let left = Key::Named(NamedKey::ArrowLeft);
+        assert_eq!(text_key(&left, pad, none), Some(TextKey::Left));
+        assert_eq!(text_key(&Key::Character("4".into()), pad, none), None);
+        // Text comes plain, with Shift or with AltGr; not with Ctrl, Alt or the system's.
+        assert!(types_text(none) && types_text(ModifiersState::SHIFT) && types_text(ctrl | alt));
+        assert!(!types_text(ctrl) && !types_text(alt) && !types_text(ModifiersState::SUPER));
     }
 }

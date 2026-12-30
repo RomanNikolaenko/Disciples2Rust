@@ -2,9 +2,8 @@
 //! the props' looks follow, so that converting a tile changes its ground and its trees
 //! together.
 //!
-//! A map starts with its tiles shared out among the points of `[ground] lands` (each
-//! tile to the nearest point's land, the borders wandering so that they look grown, not
-//! drawn); after that a tile changes land only when converted ([`LandMap::convert`]).
+//! A map's file says the land of each tile as it starts ([`LandMap::from_letters`]); after
+//! that a tile changes land only when converted ([`LandMap::convert`]).
 //! Where two lands meet, the ground blends across the seam between their tiles, the seam
 //! strayed by a fine noise so that it never follows the grid ([`LandMap::shares`]).
 
@@ -12,11 +11,13 @@ use glam::Vec2;
 
 use super::scenery::{patch_noise, smoothstep};
 
-/// Most lands a map may have.
+/// Most lands there may be.
 pub const MAX_LANDS: usize = 32;
-/// How far (tiles) the starting borders between lands wander from straight lines, and the
-/// size of their bends: wide lobes that make a land's shape grown rather than drawn.
+/// How far (tiles) the borders of [`LandMap::from_points`] wander from straight lines, and
+/// the size of their bends: wide lobes that make a land's shape grown rather than drawn.
+#[cfg(test)]
 const LAND_WANDER: f32 = 4.0;
+#[cfg(test)]
 const LAND_WANDER_SCALE: f32 = 6.0;
 /// How far (tiles) the seam between two lands strays from their tiles' edges, and the
 /// size of its bays and tongues: lands meet like a shore, not along the grid.
@@ -66,10 +67,49 @@ pub struct LandMap {
 }
 
 impl LandMap {
+    /// A map from its rows of letters, the north one first; `letters` are the lands', in
+    /// their order. The ground blends across about `border` tiles where two lands meet.
+    pub fn from_letters(rows: &[String], letters: &[char], border: f32) -> Result<Self, String> {
+        let width = rows.first().map_or(0, |row| row.chars().count());
+        let mut tiles = Vec::with_capacity(width * rows.len());
+        for (y, row) in rows.iter().enumerate() {
+            if row.chars().count() != width {
+                return Err(format!("row {y} of `lands` is not {width} tiles wide"));
+            }
+            for (x, letter) in row.chars().enumerate() {
+                let land = (letters.iter().take(MAX_LANDS))
+                    .position(|&known| known == letter)
+                    .ok_or_else(|| {
+                        format!("no land has the letter {letter:?} (column {x}, row {y})")
+                    })?;
+                tiles.push(land as u8);
+            }
+        }
+        Ok(Self {
+            width,
+            height: rows.len(),
+            count: letters.len().clamp(1, MAX_LANDS),
+            tiles,
+            border: border.max(0.05),
+        })
+    }
+
+    /// A `width` x `height` map all of the first of `count` lands.
+    pub fn of_first(width: usize, height: usize, count: usize, border: f32) -> Self {
+        Self {
+            width,
+            height,
+            count: count.clamp(1, MAX_LANDS),
+            tiles: vec![0; width * height],
+            border: border.max(0.05),
+        }
+    }
+
     /// A `width` x `height` map shared out among the lands at `points` (map points): each
     /// tile to the nearest, the borders bent by wide lobes and torn by a finer noise. The
     /// ground blends across about `border` tiles where two lands meet. Without points the
     /// whole map is one land; points past [`MAX_LANDS`] are ignored.
+    #[cfg(test)]
     pub fn from_points(width: usize, height: usize, points: &[Vec2], border: f32) -> Self {
         let points = &points[..points.len().min(MAX_LANDS)];
         let tiles = (0..width * height)

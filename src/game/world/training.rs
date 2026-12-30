@@ -137,9 +137,10 @@ pub fn pupils(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::world::buildings::{Buildings, GILDED_HALL};
+    use crate::game::world::buildings::Buildings;
     use crate::game::world::economy::Treasury;
     use crate::game::world::figure::{AEGIS_KNIGHT, GILDED_AEGIS, PALADIN};
+    use crate::game::world::samples::GILDED_HALL;
     use crate::game::world::squad::{Cell, Squad};
 
     #[test]
@@ -186,7 +187,7 @@ mod tests {
         let growth = squad.gain(0, lesson.points, Branches::Open);
         assert_eq!(growth, Some(Growth::Became(&GILDED_AEGIS)));
         let unit = &squad.units()[0];
-        assert!(std::ptr::eq(unit.kind, &GILDED_AEGIS));
+        assert!(std::ptr::eq(unit.kind, *GILDED_AEGIS));
         assert_eq!(unit.rank, Rank::FIRST);
         assert_eq!(unit.health, GILDED_AEGIS.health);
         assert_eq!(squad.gain(5, 10, Branches::Open), None);

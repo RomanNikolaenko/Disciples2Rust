@@ -38,6 +38,13 @@ pub struct FrameTarget<'a> {
     pub height: u32,
 }
 
+/// What GPU resources are created on and filled through; a window is not needed for it.
+#[derive(Debug, Clone, Copy)]
+pub struct Gpu<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+}
+
 /// What happened to a frame requested via [`GpuContext::render_frame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameStatus {
@@ -187,6 +194,13 @@ impl GpuContext {
                 self.configure_surface();
             }
             None => self.surface_configured = false,
+        }
+    }
+
+    pub fn gpu(&self) -> Gpu<'_> {
+        Gpu {
+            device: &self.device,
+            queue: &self.queue,
         }
     }
 

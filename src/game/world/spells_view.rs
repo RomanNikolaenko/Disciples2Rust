@@ -13,23 +13,24 @@ use super::battle_view::draw_frame;
 use super::buildings::Buildings;
 use super::economy::Mana;
 use super::economy::Treasury;
-use super::spells::{BOOK, Casting, NEUTRAL, Spell, Spellbook, Standing, every_spell};
+use super::spells::{Casting, Spell, Spellbook, Standing, TOP_LEVEL, every_spell};
 use crate::engine::render::ui_renderer::{LabelId, TextAlign, TextStyle, UiFrame, UiRenderer};
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, topmost_hit};
 use crate::game::locale::Language;
 use crate::game::menus::widgets::{
-    self, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette, push_flat,
+    self, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette,
 };
 
 /// Pointer ids from the base: "Back", then each spell's "Learn" or "Cast" (whichever its
 /// card shows) in [`every_spell`] order.
 const BACK: usize = 0;
 const FIRST_ACTION: usize = 1;
-/// Every spell of the game: the book's, then the neutral ones.
-const SPELLS: usize = BOOK.len() + NEUTRAL.len();
+/// The most spells of one level, which share a row: each card is as wide as its button.
+pub const MOST_IN_ROW: usize =
+    ((ROW_WIDTH + CARD_GAP[0]) / (STONE_BUTTON_SIZE[0] + CARD_GAP[0])) as usize;
 /// How many pointer ids the book takes from its base.
-pub const IDS: usize = FIRST_ACTION + SPELLS;
+pub const IDS: usize = FIRST_ACTION + MOST_IN_ROW * TOP_LEVEL as usize;
 
 const TITLE: &str = "SPELLS";
 const HINT: &str = "Learn one spell a turn; cast each learned spell once a turn";
@@ -110,7 +111,6 @@ pub struct SpellsView {
     back: StoneButton,
     scale: f32,
     origin: [f32; 2],
-    viewport: [f32; 2],
 }
 
 impl SpellsView {
@@ -183,7 +183,6 @@ impl SpellsView {
             back,
             scale: 1.0,
             origin: [0.0; 2],
-            viewport: [0.0; 2],
         }
     }
 
@@ -233,7 +232,6 @@ impl SpellsView {
 
     pub fn layout(&mut self, scale: f32, viewport: [f32; 2], kit: &UiKit) {
         self.scale = scale;
-        self.viewport = viewport;
         self.origin = canvas_origin(scale, viewport);
         let [w, h] = STONE_BUTTON_SIZE;
         let rect = self.at(CENTER_X - w / 2.0, BACK_TOP, w, h);
@@ -308,12 +306,6 @@ impl SpellsView {
     ) {
         let scale = self.scale;
         let language = self.language;
-        push_flat(
-            &mut frame.group_sprites,
-            kit,
-            Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]),
-            palette::OVERLAY,
-        );
 
         // Texts that change: set again only when they do.
         let mana = self.mana;
@@ -437,8 +429,7 @@ fn state_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::world::buildings::MAGE_TOWER;
-    use crate::game::world::spells::{RADIANT_JUDGEMENT, SUNLANCE};
+    use crate::game::world::samples::{MAGE_TOWER, RADIANT_JUDGEMENT, SUNLANCE};
 
     #[test]
     fn every_text_is_translated() {
@@ -548,9 +539,16 @@ mod tests {
     #[test]
     fn the_cards_of_a_level_share_a_row_and_fit_the_screen() {
         // The book alone, and with every spell from elsewhere known.
-        let book: Vec<u32> = BOOK.iter().map(|spell| spell.level).collect();
+        let book: Vec<u32> = every_spell()
+            .filter(|spell| spell.mana.is_some())
+            .map(|spell| spell.level)
+            .collect();
         let all: Vec<u32> = every_spell().map(|spell| spell.level).collect();
-        for levels in [book, all] {
+        // And as many as the data files may hold.
+        let most: Vec<u32> = (1..=TOP_LEVEL)
+            .flat_map(|level| [level; MOST_IN_ROW])
+            .collect();
+        for levels in [book, all, most] {
             let mut rows = Vec::new();
             for place in 0..levels.len() {
                 let [x, y, w] = card_spot(&levels, place);

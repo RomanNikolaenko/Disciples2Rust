@@ -25,21 +25,31 @@ use std::rc::Rc;
 
 use glam::{Mat4, Vec2, Vec3};
 
-use super::battle::{Affliction, Aid, Effect, Fighter, Reach, Side};
+use super::battle::{Affliction, Aid, Drain, Effect, Fighter, Reach, Side, Source, Threat};
+use super::data;
+use super::death::{self, DeathEffect};
 use super::experience::{self, Branches, Growth, Rank};
-use super::items::{self, Gear, Item, Use};
+use super::items::{self, Change, Gear, Item, Use};
 use super::relief::Relief;
 use super::skills::{self, Skill};
 use super::squad::{Cell, Member, Squad};
 use super::turns::Owner;
 use crate::engine::model::fbx::{self, LoadOptions};
 use crate::engine::model::{Animator, ModelError, SkinnedModel};
-use crate::engine::render::scene_renderer::{ModelId, SceneFrame, SceneRenderer};
+use crate::engine::render::scene_renderer::{
+    Crumbling, Halo, Look, ModelId, SceneFrame, SceneRenderer,
+};
 use crate::engine::scene::iso_camera::{IsoCamera, START_YAW};
+use crate::engine::scene::stage_camera::StageCamera;
+use crate::game::locale::Language;
 
-/// What a kind of figure looks like on the map, the clips it plays and how it fights.
+/// What a kind of figure looks like on the map, the clips it plays and how it fights: an
+/// entry of `assets/data/units.toml` (see [`super::data`]). Each has one address while the
+/// game runs: the world screen tells them apart by it.
 #[derive(Debug)]
 pub struct FigureKind {
+    /// How maps and saves name it.
+    pub key: &'static str,
     /// Its name as the interface shows it (English, translated by the locale).
     pub name: &'static str,
     /// The model, relative to the assets directory.
@@ -52,12 +62,16 @@ pub struct FigureKind {
     pub attack: Option<(&'static str, f32)>,
     /// Played once when struck.
     pub hit: Option<&'static str>,
-    /// Played once when it falls, ending lying down (without one it sinks into the
-    /// ground).
+    /// Played once when it falls, ending lying down; without one it crumbles away and
+    /// leaves its bones (see [`super::death`]), and this is what leaves it meanwhile.
     pub death: Option<&'static str>,
+    pub death_effect: DeathEffect,
     /// A picture of the figure for the battle screen (relative to the assets
     /// directory); optional.
     pub portrait: Option<&'static str>,
+    /// A large creature's picture for its wide card; without one the other stands in the
+    /// middle of it.
+    pub wide_portrait: Option<&'static str>,
     /// Rest-pose height, in tiles. Figures are not to scale with the scenery: the map
     /// shows a man nearly as tall as a tree.
     pub height_tiles: f32,
@@ -73,6 +87,18 @@ pub struct FigureKind {
     /// Battle: the higher, the earlier it acts in a round; and whom its attack reaches.
     pub initiative: u32,
     pub reach: Reach,
+    /// Battle: how sure its blows are, and what they are made of (see
+    /// [`Fighter::accuracy`]); whether it strikes again right after a strike, and the
+    /// health its blows give it.
+    pub accuracy: u32,
+    pub source: Source,
+    pub twice: bool,
+    pub drain: Option<Drain>,
+    /// Battle: the percent of a blow its hide or armor takes off, what never harms it, and
+    /// what does not the first time in a battle.
+    pub armor: u32,
+    pub immune: &'static [Threat],
+    pub resists: &'static [Threat],
     /// Experience to fill its bar at the first level (see [`super::experience`]).
     pub experience: u32,
     /// Experience the victors share when it falls (at the first level), and the gold
@@ -91,29 +117,21 @@ pub struct FigureKind {
     pub spy: bool,
 }
 
-/// The game's kinds by the names maps and saves give them. *None yet:* the first units
-/// were taken out to make room for new ones (2026-12-27, docs/design.md "Units"); the
-/// tests use those (`sample_kinds`). Kinds are statics, not constants, so that each has
-/// one address: the world screen tells them apart by it.
-#[cfg(not(test))]
-static KINDS: [(&str, &FigureKind); 0] = [];
+/// How far the light about a figure singled out reaches (tiles).
+const LIGHT_REACH: f32 = 0.2;
+
+/// The first units, taken out of the game to make room for new ones (2026-12-27): the
+/// tests of the rules still fight, hire and grow with them.
 #[cfg(test)]
-pub use super::sample_kinds::*;
+pub use super::samples::*;
 
-/// The name [`kind_named`] gives `kind` by (for saves).
-pub fn kind_name(kind: &'static FigureKind) -> Option<&'static str> {
-    KINDS
+/// The kind maps and saves call `key` (in a map's file, `[[figures]] kind`).
+pub fn kind_named(key: &str) -> Option<&'static FigureKind> {
+    data::get()
+        .units
         .iter()
-        .find(|(_, known)| std::ptr::eq(*known, kind))
-        .map(|(name, _)| *name)
-}
-
-/// The kind a map's `scenery.toml` names in `[[figures]] kind`.
-pub fn kind_named(name: &str) -> Option<&'static FigureKind> {
-    KINDS
-        .iter()
-        .find(|(known, _)| *known == name)
-        .map(|(_, kind)| *kind)
+        .copied()
+        .find(|kind| kind.key == key)
 }
 
 /// Whether `kind` is a spy's (it leads nobody and takes nothing on the map).
@@ -130,8 +148,6 @@ const RUN_SPEED: f32 = 2.2;
 const TURN_SHARPNESS: f32 = 12.0;
 /// Seconds over which one clip hands over to the next.
 const CROSS_FADE: f32 = 0.2;
-/// A fallen figure sinks into the ground over this many seconds.
-const SINK_TIME: f32 = 1.4;
 
 /// The middle of `tile`, as a map point.
 pub fn tile_center(tile: (usize, usize)) -> Vec2 {
@@ -241,7 +257,8 @@ impl FigureModel {
         let size = model.bounds().size();
         let half_width = size.x.max(size.z) / size.y / 2.0;
         let clips = Clips::find(kind, &model, &path);
-        let gpu = scene.create_model(device, queue, &model);
+        let gpu = (scene.create_model(device, queue, &model))
+            .map_err(|problem| ModelError::Invalid { path, problem })?;
         Ok(Rc::new(Self {
             kind,
             model,
@@ -274,11 +291,13 @@ pub struct Figure {
     path: VecDeque<Vec2>,
     /// A clip played once, and the seconds it has played.
     once: Option<(usize, f32)>,
-    /// Seconds since it started sinking (fallen, a kind without a death clip), if it
-    /// has.
-    sinking: Option<f32>,
+    /// Seconds since the blow that felled it, for a kind without a death clip (see
+    /// [`death`]); they run back as it is raised.
+    dying: Option<f32>,
     /// It has fallen: its death clip plays and holds; nothing else plays after.
     fallen: bool,
+    /// What the player calls it, if not by its kind's name (see [`Self::called`]).
+    name: Option<String>,
     /// The player commands this figure.
     pub player: bool,
     /// Nobody's: it guards its tile and never leaves it (not the player's, nor the
@@ -293,12 +312,11 @@ pub struct Figure {
     /// The units it leads, and where it stands among them.
     pub squad: Squad,
     /// The skills it has learned (see [`super::skills`]), in the order learned.
-    pub skills: Vec<Skill>,
+    pub skills: Vec<&'static Skill>,
     /// Levels it has gained without choosing a skill for them yet.
     pub skill_picks: u32,
     /// The items it wears and carries (see [`super::items`]); change what it wears with
-    /// [`Self::wear`] and [`Self::take_off`], which keep its health and leadership in
-    /// step.
+    /// [`Self::regear`], which keeps its health and leadership in step.
     pub gear: Gear,
     /// A spell's ward on its squad: the share (percent) of damage its fighters do not
     /// take in battle, until its side's next turn begins (0: none; see
@@ -322,8 +340,9 @@ impl Figure {
             facing_target: facing,
             path: VecDeque::new(),
             once: None,
-            sinking: None,
+            dying: None,
             fallen: false,
+            name: None,
             player,
             neutral: false,
             health: model.kind.health,
@@ -340,6 +359,24 @@ impl Figure {
 
     pub fn kind(&self) -> &'static FigureKind {
         self.model.kind
+    }
+
+    /// What it is called: by the name the player gave it, if any, or by its kind's.
+    pub fn called(&self, language: Language) -> &str {
+        (self.name.as_deref()).unwrap_or_else(|| language.tr(self.kind().name))
+    }
+
+    /// The name of its own, if it has one.
+    pub fn own_name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Calls it `name` from now on; by its kind again if there is nothing in that, or
+    /// just the kind's own name.
+    pub fn rename(&mut self, name: &str, language: Language) {
+        let name = tidy_name(name);
+        let own = !name.is_empty() && name != language.tr(self.kind().name);
+        self.name = own.then_some(name);
     }
 
     /// Whose it is: the player's, a neutral, or else the rival's.
@@ -393,52 +430,75 @@ impl Figure {
         items::strengthen(&mut fighter, &self.gear);
         fighter.health = self.health.min(fighter.max_health);
         fighter.supplies = self.gear.supplies();
+        fighter.leads = true;
         fighter
     }
 
-    /// Puts on the item at `index` of its bag (see [`Gear::wear`]); refused (with the
-    /// reason) if the item it takes off gives leadership its squad needs.
-    pub fn wear(&mut self, index: usize) -> Result<(), &'static str> {
-        self.regear(|gear| gear.wear(index).is_some())
+    /// Changes what it wears and carries; refused (with the reason) if its squad would
+    /// then need more leadership than it has. Returns whether anything changed. Its
+    /// health keeps its share of the whole (see [`items::rescaled`]); a change of
+    /// movement shows next turn.
+    pub fn regear(&mut self, change: Change) -> Result<bool, &'static str> {
+        let gear = self.regeared(change)?;
+        let changed = gear.is_some();
+        if let Some(gear) = gear {
+            let before = self.max_health();
+            self.gear = gear;
+            self.squad.set_extra_leadership(self.gear.leadership());
+            self.health = items::rescaled(self.health, before, self.max_health());
+        }
+        Ok(changed)
     }
 
-    /// Takes off the item worn at `place` (see [`Gear::take_off`]); refused (with the
-    /// reason) if it gives leadership the squad needs.
-    pub fn take_off(&mut self, place: usize) -> Result<(), &'static str> {
-        self.regear(|gear| gear.take_off(place))
+    /// Its gear as `change` would leave it, `None` if that changes nothing; refused as
+    /// [`Self::regear`] is.
+    pub fn regeared(&self, change: Change) -> Result<Option<Gear>, &'static str> {
+        let mut gear = self.gear.clone();
+        if !gear.change(change) {
+            return Ok(None);
+        }
+        if self.squad.used() > self.squad.leadership_with(gear.leadership()) {
+            return Err(items::NO_LEADERSHIP);
+        }
+        Ok(Some(gear))
     }
 
-    /// Takes `items` won in battle: the player's hero into its bag (the player chooses
-    /// what to wear), another wears those it has places for.
-    /// Drinks the healing potion at `index` of its bag for `member` of its squad (on
-    /// the map): it gets the potion's health back, never above whole. Returns the
-    /// health it got; refused (with the reason) for another item or a whole member.
+    /// The health the healing potion at `index` of its bag would give `member` of its
+    /// squad, never above whole; refused (with the reason) for another item or a whole
+    /// member.
+    pub fn healing(&self, index: usize, member: Member) -> Result<u32, &'static str> {
+        let Some(Use::Supply(Effect::Heal(amount))) =
+            self.gear.bag().get(index).map(|item| item.kind)
+        else {
+            return Err(items::IN_BATTLE_ONLY);
+        };
+        let lost = match member {
+            Member::Leader => self.max_health().saturating_sub(self.health),
+            Member::Unit(unit) => (self.squad.units().get(unit))
+                .map_or(0, |unit| unit.max_health().saturating_sub(unit.health)),
+        };
+        match amount.min(lost) {
+            0 => Err(items::WHOLE),
+            healed => Ok(healed),
+        }
+    }
+
+    /// `member` of its squad drinks the healing potion at `index` of its bag, on the map
+    /// (see [`Self::healing`]). Returns the health it got.
     pub fn drink(&mut self, index: usize, member: Member) -> Result<u32, &'static str> {
-        let Some(&item) = self.gear.bag().get(index) else {
-            return Err(items::IN_BATTLE_ONLY);
-        };
-        let Use::Supply(Effect::Heal(amount)) = item.kind else {
-            return Err(items::IN_BATTLE_ONLY);
-        };
-        let healed = match member {
-            Member::Leader => {
-                let whole = self.max_health();
-                let healed = amount.min(whole.saturating_sub(self.health));
-                self.health += healed;
-                healed
+        let healed = self.healing(index, member)?;
+        match member {
+            Member::Leader => self.health += healed,
+            Member::Unit(unit) => {
+                self.squad.heal(unit, healed);
             }
-            Member::Unit(unit) => self.squad.heal(unit, amount),
-        };
-        if healed == 0 {
-            return Err(items::WHOLE);
         }
         self.gear.take(index);
         Ok(healed)
     }
 
     /// Takes `items` it won or found: into its bag when a person plays it (`carry`), to
-    /// put on in the equipment screen; worn where it has places for them when the game
-    /// plays it.
+    /// put on in its window; worn where it has places for them when the game plays it.
     pub fn take_trophies(&mut self, items: Vec<&'static Item>, carry: bool) {
         for item in items {
             if carry {
@@ -450,27 +510,9 @@ impl Figure {
         self.squad.set_extra_leadership(self.gear.leadership());
     }
 
-    /// Changes its gear with `change` (which says whether it changed anything), unless
-    /// its squad would then need more leadership than it has. Its health keeps its share
-    /// of the whole (see [`items::rescaled`]); a change of movement shows next turn.
-    fn regear(&mut self, change: impl FnOnce(&mut Gear) -> bool) -> Result<(), &'static str> {
-        let mut gear = self.gear.clone();
-        if !change(&mut gear) {
-            return Ok(());
-        }
-        if self.squad.used() > self.squad.leadership_with(gear.leadership()) {
-            return Err(items::NO_LEADERSHIP);
-        }
-        let before = self.max_health();
-        self.gear = gear;
-        self.squad.set_extra_leadership(self.gear.leadership());
-        self.health = items::rescaled(self.health, before, self.max_health());
-        Ok(())
-    }
-
     /// Learns `skill` for one of the levels it has gained (a skill it knows already
     /// is not learned twice). Health that toughness adds comes whole.
-    pub fn learn(&mut self, skill: Skill) {
+    pub fn learn(&mut self, skill: &'static Skill) {
         self.skill_picks = self.skill_picks.saturating_sub(1);
         if self.skills.contains(&skill) {
             return;
@@ -519,6 +561,11 @@ impl Figure {
         self.choose_clip();
     }
 
+    /// Turns it to `facing` as it stands.
+    pub fn turn_to(&mut self, facing: f32) {
+        self.facing_target = facing;
+    }
+
     /// The facing it has now.
     pub fn facing(&self) -> f32 {
         self.facing
@@ -540,8 +587,8 @@ impl Figure {
         }
     }
 
-    /// It has fallen: plays its death clip once and stays lying (a kind without one
-    /// sinks into the ground instead). The seconds until it lies still.
+    /// It has fallen: plays its death clip once and stays lying (a kind without one reels
+    /// from the blow and crumbles away, see [`death`]). The seconds until it lies still.
     pub fn fall(&mut self) -> f32 {
         if self.fallen {
             return 0.0;
@@ -555,27 +602,42 @@ impl Figure {
                 self.model.model.clips()[clip].duration
             }
             None => {
-                self.sinking = Some(0.0);
-                SINK_TIME
+                if let Some(hit) = self.model.clips.hit {
+                    self.animator.cross_fade_and_hold(hit, CROSS_FADE);
+                }
+                self.dying = Some(0.0);
+                death::OVER
             }
         }
     }
 
-    /// It gets back up after a fall (a leader whose squad won): standing and idling
-    /// again.
+    /// It gets back up after a fall (raised, or a leader whose squad won): put together
+    /// again if it had crumbled, standing and idling.
     pub fn rise(&mut self) {
         if !self.fallen {
             return;
         }
         self.fallen = false;
-        self.sinking = None;
+        self.dying = self.dying.map(|time| time.min(death::OVER));
         self.once = None;
         self.choose_clip();
     }
 
-    /// Whether it has fallen and sunk out of sight.
+    /// Like [`Self::rise`], but it stands whole at once: its battle is over.
+    pub fn stand_whole(&mut self) {
+        self.rise();
+        self.dying = None;
+    }
+
+    /// Whether it has fallen and nothing of it stands any more.
     pub fn is_gone(&self) -> bool {
-        self.sinking.is_some_and(|time| time >= SINK_TIME)
+        self.fallen && self.dying.is_some_and(|time| time >= death::OVER)
+    }
+
+    /// How its death goes, for a kind without a clip of it: the seconds since the blow (see
+    /// [`death`]), and whether they run back.
+    pub fn dying(&self) -> Option<(f32, bool)> {
+        self.dying.map(|time| (time, !self.fallen))
     }
 
     /// The world point just above its head, standing on `relief`.
@@ -620,12 +682,19 @@ impl Figure {
                 self.choose_clip();
             }
         }
-        if let Some(time) = self.sinking.as_mut() {
-            *time = (*time + dt).min(SINK_TIME);
+        let mut pace = 1.0;
+        if let Some(time) = self.dying {
+            if self.fallen {
+                pace = death::pace(time);
+                self.dying = Some((time + dt).min(death::CLEAR));
+            } else {
+                let left = time - dt / death::RAISED_IN;
+                self.dying = (left > 0.0).then_some(left);
+            }
         }
         let turn = wrap_angle(self.facing_target - self.facing);
         self.facing += turn * (1.0 - (-TURN_SHARPNESS * dt).exp());
-        self.animator.advance(&self.model.model, dt);
+        self.animator.advance(&self.model.model, dt * pace);
     }
 
     /// Moves along the path by `dt` seconds of running.
@@ -650,22 +719,78 @@ impl Figure {
         }
     }
 
-    /// The world point its feet stand on, on `relief` (lower while it sinks).
+    /// The world point its feet stand on, on `relief`.
     pub fn feet(&self, relief: &Relief) -> Vec3 {
-        let sunk = self.sinking.map_or(0.0, |time| {
-            let t = (time / SINK_TIME).clamp(0.0, 1.0);
-            t * t * self.model.kind.height_tiles * 1.2
-        });
         Vec3::new(
             self.position.x,
-            relief.height(self.position.x, self.position.y) - sunk,
+            relief.height(self.position.x, self.position.y),
             self.position.y,
         )
     }
 
-    /// Queues the figure for the 3D layer, standing on `relief`, unless it is off
-    /// screen or gone. True when queued.
-    pub fn draw(&mut self, camera: &IsoCamera, relief: &Relief, frame: &mut SceneFrame) -> bool {
+    /// Queues the figure for the 3D layer on a stage seen by `camera`: its feet at `feet`,
+    /// facing `facing`, `size` stage units to a tile; nothing if it is gone.
+    pub fn draw_on_stage(
+        &mut self,
+        camera: &StageCamera,
+        feet: Vec3,
+        facing: f32,
+        size: f32,
+        frame: &mut SceneFrame,
+    ) {
+        if self.is_gone() {
+            return;
+        }
+        let views = (camera.clip_from_world(), camera.view_rotation());
+        self.push(views, feet, facing, size, None, frame);
+    }
+
+    /// Queues the figure standing at world point `feet` for a camera's `views` (world →
+    /// clip space and → the lighting frame), `size` world units to a tile, with `halo`
+    /// about it.
+    fn push(
+        &mut self,
+        (clip_from_world, light_from_world): (Mat4, Mat4),
+        feet: Vec3,
+        facing: f32,
+        size: f32,
+        halo: Option<Halo>,
+        frame: &mut SceneFrame,
+    ) {
+        let turn = Mat4::from_rotation_y(facing);
+        let height = self.model.kind.height_tiles * size;
+        let world_from_model = world_from_model(feet, height, turn) * self.model.normalize;
+        let crumbling = (self.dying)
+            .map(death::gone)
+            .filter(|&gone| gone > 0.0)
+            .map(|gone| Crumbling {
+                gone,
+                glow: self.model.kind.death_effect.glow(),
+                height: self.model.normalize.row(1),
+            });
+        let joints = self.animator.joint_matrices(&self.model.model);
+        frame.push(
+            self.model.gpu,
+            clip_from_world * world_from_model,
+            light_from_world * turn,
+            joints,
+            Look {
+                crumbling,
+                halo,
+                ..Look::default()
+            },
+        );
+    }
+
+    /// Queues the figure for the 3D layer, standing on `relief`, with light of the color
+    /// `light` (linear) about it, unless it is off screen or gone. True when queued.
+    pub fn draw(
+        &mut self,
+        camera: &IsoCamera,
+        relief: &Relief,
+        light: Option<[f32; 3]>,
+        frame: &mut SceneFrame,
+    ) -> bool {
         if self.is_gone() {
             return false;
         }
@@ -683,12 +808,24 @@ impl Figure {
         {
             return false;
         }
-        let turn = Mat4::from_rotation_y(self.facing);
-        let world_from_model = world_from_model(feet, height, turn) * self.model.normalize;
-        let clip_from_model = camera.clip_from_world() * world_from_model;
-        let light_from_model = camera.view_rotation() * turn;
-        let joints = self.animator.joint_matrices(&self.model.model);
-        frame.push(self.model.gpu, clip_from_model, light_from_model, joints);
+        let halo = light.map(|color| {
+            // Its box on screen as it rests, and a quarter more for how it moves.
+            let tall = camera.zoom() * height * 1.25;
+            let wide = tall * self.model.half_width;
+            let (deep, high) = (wide * camera.pitch().sin(), tall * camera.pitch().cos());
+            Halo {
+                color,
+                reach: camera.zoom() * LIGHT_REACH,
+                bounds: [
+                    screen.x - wide,
+                    screen.y - high - deep,
+                    screen.x + wide,
+                    screen.y + deep,
+                ],
+            }
+        });
+        let views = (camera.clip_from_world(), camera.view_rotation());
+        self.push(views, feet, self.facing, 1.0, halo, frame);
         true
     }
 }
@@ -720,15 +857,30 @@ pub fn normalization(model: &SkinnedModel) -> Option<Mat4> {
     Some(Mat4::from_scale(Vec3::splat(1.0 / height)) * Mat4::from_translation(-feet))
 }
 
+/// The most letters a hero's name may have.
+pub const NAME_LETTERS: usize = 20;
+
+/// `name` as one line of at most [`NAME_LETTERS`], with single spaces only between its
+/// words.
+fn tidy_name(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let letters = words.join(" ");
+    let letters = letters.chars().filter(|letter| !letter.is_control());
+    letters
+        .take(NAME_LETTERS)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn every_kind_is_found_by_the_name_it_is_saved_by() {
-        for (name, _) in KINDS {
-            let kind = kind_named(name).expect(name);
-            assert_eq!(kind_name(kind), Some(name));
+        for &kind in &data::get().units {
+            assert!(std::ptr::eq(kind_named(kind.key).expect(kind.key), kind));
         }
         assert!(kind_named("griffin").is_none());
     }
@@ -746,15 +898,14 @@ mod tests {
 
     #[test]
     fn kinds_are_found_by_their_names() {
-        assert!(std::ptr::eq(kind_named("paladin").unwrap(), &PALADIN));
+        assert!(std::ptr::eq(kind_named("paladin").unwrap(), *PALADIN));
         assert!(std::ptr::eq(
             kind_named("aegis_knight").unwrap(),
-            &AEGIS_KNIGHT
+            *AEGIS_KNIGHT
         ));
-        assert!(std::ptr::eq(kind_named("knight").unwrap(), &KNIGHT));
-        assert!(std::ptr::eq(kind_named("dragon").unwrap(), &DRAGON));
-        assert!(std::ptr::eq(kind_named("spy").unwrap(), &SPY));
-        assert_eq!(kind_name(&SPY), Some("spy"));
+        assert!(std::ptr::eq(kind_named("knight").unwrap(), *KNIGHT));
+        assert!(std::ptr::eq(kind_named("dragon").unwrap(), *DRAGON));
+        assert!(std::ptr::eq(kind_named("spy").unwrap(), *SPY));
         assert!(is_spy(&SPY) && !is_spy(&KNIGHT));
         assert!(kind_named("griffin").is_none());
     }
@@ -788,5 +939,19 @@ mod tests {
         assert!((wrap_angle(3.0 * PI / 2.0) + PI / 2.0).abs() < 1e-5);
         assert!((wrap_angle(-0.25) + 0.25).abs() < 1e-6);
         assert_eq!(wrap_angle(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn a_name_is_one_tidy_line() {
+        assert_eq!(tidy_name("  Морґул \t Сірий\n"), "Морґул Сірий");
+        assert_eq!(tidy_name(" \r\n "), "");
+        assert_eq!(tidy_name("a\u{7}b"), "ab");
+        // Cut to its room, never after a space.
+        let long = "Володар Попелястих Земель";
+        assert_eq!(tidy_name(long), "Володар Попелястих З");
+        assert_eq!(
+            tidy_name("Володар Попелястихх Земель"),
+            "Володар Попелястихх"
+        );
     }
 }

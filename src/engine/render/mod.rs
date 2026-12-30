@@ -5,4 +5,4 @@ pub mod scene_renderer;
 pub mod texture;
 pub mod ui_renderer;
 
-pub use context::{FrameStatus, FrameTarget, GpuContext};
+pub use context::{FrameStatus, FrameTarget, Gpu, GpuContext};
