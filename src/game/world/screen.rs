@@ -118,7 +118,7 @@ use crate::game::save::{
     self, SaveGame, SavedCamp, SavedCapital, SavedCity, SavedDiplomacy, SavedFigure, SavedMarket,
     SavedMercenary, SavedMerchant, SavedRuin, SavedSite, SavedUnit,
 };
-use crate::game::settings::DisplaySettings;
+use crate::game::settings::{AnimationSpeed, DisplaySettings, GraphicsSettings};
 
 /// The map started by "New game": an empty plain (48x48).
 const START_MAP: &str = "maps/plain";
@@ -152,6 +152,8 @@ const EDGE_ZONE: f32 = 24.0;
 const EDGE_RIM: f32 = 4.0;
 /// How many times as fast figures walk on the map while Space is held.
 const HURRY: f32 = 2.0;
+/// The note of the animations' speed after + or - shows this long (s).
+const SPEED_NOTE_TIME: f32 = 1.6;
 /// "End turn" lights up when no hero has anything left to do: how brightly, how fast its
 /// light breathes (radians per second) and how quickly it comes and goes (1/s).
 const BECKON: f32 = 0.8;
@@ -724,6 +726,8 @@ pub struct WorldScreen {
     /// The 3D layer's image, and that of what stands in front of it, as the UI sees them.
     scene_textures: [TextureSetId; 2],
     camera: IsoCamera,
+    /// The camera the map was last drawn by.
+    drawn_by: Option<IsoCamera>,
     /// Where the smooth zoom is heading, and the screen point it zooms about.
     zoom_target: f32,
     zoom_anchor: Vec2,
@@ -739,6 +743,9 @@ pub struct WorldScreen {
     /// Where the view is gliding: under the keys and the screen's edges, to a figure or
     /// to where the minimap was pressed.
     glide: Glide,
+    /// The walking figure the view goes along with, until it stops or the player moves the
+    /// view by hand.
+    followed: Option<usize>,
     /// The pointer moved since the window got it: only then do the screen's edges pan (it
     /// may just lie there as the window opens).
     edge_armed: bool,
@@ -933,6 +940,12 @@ pub struct WorldScreen {
     act: Act,
     /// Space is held: figures walk faster.
     hurry: bool,
+    /// How fast they walk and the battle goes (see [`Self::change_speed`]), the note of it
+    /// and for how long that shows yet.
+    speed: AnimationSpeed,
+    speed_note: String,
+    speed_note_left: f32,
+    speed_label: LabelId,
     /// The light of "End turn" when nothing else is left to do: its breath's time.
     beckon: f32,
     marks: Marks,
@@ -990,6 +1003,7 @@ impl WorldScreen {
         assets_dir: &Path,
         viewport: [u32; 2],
         display: DisplaySettings,
+        graphics: &GraphicsSettings,
         saves_dir: Option<PathBuf>,
         save: Option<&SaveGame>,
         hotseat: bool,
@@ -1486,7 +1500,12 @@ impl WorldScreen {
             .placed_props()
             .filter_map(|point| map.tile_at(point.x, point.y))
             .collect();
-        let scenery = Scenery::new(&config, landscape, assets_dir, gpu.device, gpu.queue, scene);
+        let detail = graphics.scenery_detail();
+        let effects = graphics.effects_detail();
+        let (device, queue) = (gpu.device, gpu.queue);
+        let scenery = Scenery::new(
+            &config, landscape, &detail, assets_dir, device, queue, scene,
+        );
         // Where the relief rises, nobody walks (the ground is painted from the map as it
         // was, its surfaces know only the open ground). Nothing the map places belongs
         // there; a figure an older save left there steps down to the nearest free tile.
@@ -1556,13 +1575,20 @@ impl WorldScreen {
             &assets_dir.join("ui"),
         );
         let bones = Bones::load(assets_dir, gpu, scene);
-        let battle = BattleView::new(renderer, language, [field, marks.line], frame, bones);
+        let battle = BattleView::new(
+            renderer,
+            language,
+            [field, marks.line],
+            frame,
+            bones,
+            effects,
+        );
         let end_turn_button = StoneButton::new(renderer, "End turn", true);
         let squad_button = StoneButton::new(renderer, "Squad", false);
         squad_button.relabel(renderer, language);
         let capital_button = StoneButton::new(renderer, "Capital", false);
         capital_button.relabel(renderer, language);
-        let squad_view = SquadView::new(renderer, language, SQUAD_VIEW_BASE);
+        let squad_view = SquadView::new(renderer, language, SQUAD_VIEW_BASE, effects);
         let buildings_view = BuildingsView::new(renderer, language, BUILDINGS_VIEW_BASE);
         let hire_view = HireView::new(renderer, language, HIRE_VIEW_BASE);
         let merchant_view = MerchantView::new(renderer, language, MERCHANT_VIEW_BASE);
@@ -1632,6 +1658,7 @@ impl WorldScreen {
             })
             .collect();
         let find_note_label = renderer.create_label("", sign_style);
+        let speed_label = renderer.create_label("", sign_style);
         let cast_label = renderer.create_label("", sign_style);
         let rival_label = renderer.create_label(language.tr("Rival's turn"), sign_style);
         end_turn_button.relabel(renderer, language);
@@ -1724,6 +1751,7 @@ impl WorldScreen {
             pitch_target: camera.pitch(),
             turn_drag: None,
             camera,
+            drawn_by: None,
             viewport,
             scale,
             display,
@@ -1732,6 +1760,7 @@ impl WorldScreen {
             router: PointerRouter::default(),
             drag: None,
             glide: Glide::default(),
+            followed: None,
             edge_armed: false,
             minimap,
             minimap_drag: false,
@@ -1853,6 +1882,10 @@ impl WorldScreen {
             ways_stale: false,
             act: Act::default(),
             hurry: false,
+            speed: AnimationSpeed::default(),
+            speed_note: String::new(),
+            speed_note_left: 0.0,
+            speed_label,
             beckon: 0.0,
             marks,
             trail: TrailView::default(),
@@ -1947,18 +1980,28 @@ impl WorldScreen {
         self.refresh_hover();
     }
 
+    /// The 3D layer's picture is drawn with `grid` pixels to a screen pixel (see
+    /// `SceneRenderer::grid`).
+    pub fn set_picture_grid(&mut self, grid: Vec2) {
+        self.camera.set_grid(grid);
+    }
+
     /// Display calibration changed (brightness, gamma).
     pub fn set_display(&mut self, display: DisplaySettings) {
         self.display = display;
     }
 
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
-        if self.pointer.get().is_some_and(|before| before != [x, y]) {
+        let moved = self.pointer.get().is_some_and(|before| before != [x, y]);
+        self.pointer.moved([x, y]);
+        // (Whoever sent a figure off by a click at the edge did not mean to pan there: the
+        // edges wait until the pointer has left them.)
+        if moved && (self.followed.is_none() || self.edge_push() == Vec2::ZERO) {
             self.edge_armed = true;
         }
-        self.pointer.moved([x, y]);
         let position = Vec2::new(x, y);
         if let Some(last) = self.drag {
+            self.followed = None;
             self.glide.stop();
             self.camera.pan_screen(position - last);
             self.drag = Some(position);
@@ -2011,6 +2054,7 @@ impl WorldScreen {
             && self.on_map()
             && let Some(at) = self.pointer.get()
         {
+            self.followed = None;
             self.glide
                 .pan_to(self.minimap.map_point(&self.camera, Vec2::from(at)));
         }
@@ -2568,23 +2612,30 @@ impl WorldScreen {
         } else {
             1.0
         };
-        for figure in self.figures.iter_mut() {
-            figure.update(if figure.is_walking() { dt * hurry } else { dt });
+        let speed = self.speed.factor();
+        let steps = walking_steps(dt * speed * hurry);
+        for _ in 0..steps {
+            for figure in self.figures.iter_mut() {
+                figure.update(dt / steps as f32, speed * hurry);
+            }
+            // (In a battle the leaders stand on its field, not on the map.)
+            if !self.battle.is_fighting() {
+                self.reveal();
+            }
+            // Only on the map: in a battle the leaders stand in the formation, which can be
+            // over the foe's own tile (a guarded bag) or a site beside it.
+            if self.mode == Mode::Map {
+                self.take_sites();
+                self.take_treasures();
+            }
         }
         self.trail.update(dt);
-        // (In a battle the leaders stand on its field, not on the map.)
-        if !self.battle.is_fighting() {
-            self.reveal();
+        if dt.is_finite() {
+            self.speed_note_left -= dt.max(0.0);
         }
         // A spell is aimed at the map only: a battle, a dialog or a view sets it aside.
         if self.casting.is_some() && !self.on_map() {
             self.casting = None;
-        }
-        // Only on the map: in a battle the leaders stand in the formation, which can be
-        // over the foe's own tile (a guarded bag) or a site beside it.
-        if self.mode == Mode::Map {
-            self.take_sites();
-            self.take_treasures();
         }
         if self.find_note.is_some() && dt.is_finite() {
             self.find_note_left -= dt.max(0.0);
@@ -2604,7 +2655,7 @@ impl WorldScreen {
                 .then_some(WorldEvent::ExitToMenu);
         }
         self.advance_mode();
-        self.play_rival(dt * hurry);
+        self.play_rival(dt * speed * hurry);
         self.offer_skills();
         self.visit_keep();
         self.refresh_ways();
@@ -2639,11 +2690,13 @@ impl WorldScreen {
             {
                 let direction = self.keys.direction() + self.edge_direction();
                 if direction != Vec2::ZERO {
+                    self.followed = None;
                     let step = direction.normalize_or_zero() * PAN_SPEED * self.scale * dt;
                     let from = self.glide.pan_origin(self.camera.center());
                     let target = from + self.camera.map_offset(step);
                     self.glide.pan_to(self.camera.clamp_to_map(target));
                 }
+                self.follow_walker(speed * hurry);
                 let center = self.camera.center();
                 let next = self.glide.step(center, dt);
                 if next != center {
@@ -2767,7 +2820,7 @@ impl WorldScreen {
             (hovered, pressed)
         };
         self.battle
-            .update(dt, &mut self.figures, battle_hovered, battle_pressed);
+            .update(dt, speed, &mut self.figures, battle_hovered, battle_pressed);
         self.open_over_map(dt);
         None
     }
@@ -3004,6 +3057,7 @@ impl WorldScreen {
     /// The map fades into the battle of the player's figure `hero` against `target`.
     fn go_to_battle(&mut self, hero: usize, target: Target) {
         self.mode = Mode::ToBattle { hero, target };
+        self.followed = None;
         self.glide.stop();
         self.minimap_drag = false;
         self.keys = HeldKeys::default();
@@ -3059,13 +3113,14 @@ impl WorldScreen {
         if index >= self.figures.len() {
             return;
         }
-        self.figures.remove(index);
+        let fell = self.figures.remove(index).owner();
         let follow = |at: usize| match at.cmp(&index) {
             std::cmp::Ordering::Less => Some(at),
             std::cmp::Ordering::Equal => None,
             std::cmp::Ordering::Greater => Some(at - 1),
         };
         self.selected = self.selected.and_then(follow);
+        self.followed = self.followed.and_then(follow);
         self.keep_visit = self.keep_visit.and_then(follow);
         self.goals = self
             .goals
@@ -3095,7 +3150,7 @@ impl WorldScreen {
         }
         self.plan = None;
         tracing::info!(figures = self.figures.len(), "a fallen figure left the map");
-        self.check_outcome();
+        self.check_outcome(Some(fell));
     }
 
     /// The battle is over (or the player retreats): fade back to the map.
@@ -3298,7 +3353,23 @@ impl WorldScreen {
 
     fn select_and_show(&mut self, index: usize) {
         self.select(index);
+        self.followed = Some(index).filter(|&index| self.figures[index].is_walking());
         self.glide.focus_on(self.figures[index].position());
+    }
+
+    /// The view goes along with the followed figure, `pace` times as fast as usual, while
+    /// it walks and the player sees it.
+    fn follow_walker(&mut self, pace: f32) {
+        let Some(walker) = self.followed else { return };
+        if let Some(figure) = self.figures.get(walker)
+            && !self.unseen(walker)
+        {
+            let position = self.camera.clamp_to_map(figure.position());
+            self.glide.follow(position, pace);
+        }
+        if !self.figures.get(walker).is_some_and(Figure::is_walking) {
+            self.followed = None;
+        }
     }
 
     /// An order from the keyboard; false (and nothing done) unless the map takes orders.
@@ -3361,6 +3432,18 @@ impl WorldScreen {
             || (self.rival_turn.is_some() && self.mode == Mode::Map && !self.exit_dialog_open);
         self.hurry = pressed && watching;
         watching
+    }
+
+    /// The figures walk and the battle goes at `speed` from now on.
+    pub fn set_speed(&mut self, speed: AnimationSpeed) {
+        self.speed = speed;
+    }
+
+    /// Like [`Self::set_speed`], as the player asked for it: a note tells of it.
+    pub fn change_speed(&mut self, speed: AnimationSpeed) {
+        self.set_speed(speed);
+        self.speed_note = self.language.animation_speed(speed);
+        self.speed_note_left = SPEED_NOTE_TIME;
     }
 
     /// "End turn" lights up, breathing slowly, once no hero has anything left to do.
@@ -3478,6 +3561,10 @@ impl WorldScreen {
     pub fn pointer(&self) -> Pointer {
         if self.mode == Mode::Battle && !self.exit_dialog_open && !self.leaving {
             return self.battle.pointer(self.pointer.get().map(Vec2::from));
+        }
+        let at = self.pointer.get();
+        if self.squad_view_in_front() && at.is_some_and(|at| self.squad_view.turns_hero(at)) {
+            return Pointer::Take;
         }
         self.act.pointer()
     }
@@ -3710,7 +3797,7 @@ impl WorldScreen {
             .plan
             .as_ref()
             .is_some_and(|plan| plan.hero == hero && plan.goal == tile);
-        let costs = path::step_costs(&self.map, &tiles);
+        let costs = self.way_costs(hero, &tiles);
         let walker = &self.figures[hero];
         let steps = turns::turns_of_steps(&costs, walker.moves, walker.move_points());
         let now = steps.iter().take_while(|&&turn| turn == 0).count();
@@ -3729,8 +3816,8 @@ impl WorldScreen {
         // The enemy's own tile is not walked onto: reaching it is the attack.
         let attack = target.filter(|_| reached);
         let walked = if attack.is_some() { now - 1 } else { now };
-        // An attack pays for its step; a spy pays only for the way, its deed taking
-        // the rest of the turn (going back pays nothing more).
+        // An attack is paid for as it sets off; a spy pays only for the way, its deed
+        // taking the rest of the turn (going back pays nothing more).
         let paid = if spy { walked } else { now };
         let figure = &mut self.figures[hero];
         let before = figure.moves;
@@ -3748,6 +3835,8 @@ impl WorldScreen {
             before,
             costs: costs[..walked].to_vec(),
         });
+        self.followed = Some(hero);
+        self.edge_armed = false;
         self.rested.retain(|&rested| rested != hero);
         self.attack_target = attack.map(|target| (hero, target));
         let to_keep = self
@@ -4123,6 +4212,7 @@ impl WorldScreen {
             _ => (0..self.figures.len()).find(|&index| mine(index)),
         };
         self.selected = selected;
+        self.followed = None;
         self.glide.stop();
         if let Some(figure) = self.selected.and_then(|index| self.figures.get(index)) {
             self.camera.look_at(figure.position());
@@ -4150,10 +4240,6 @@ impl WorldScreen {
             if let Some(figure) = self.figures.get(hero)
                 && figure.is_walking()
             {
-                let position = figure.position();
-                if !self.unseen(hero) {
-                    self.glide.focus_on(position);
-                }
                 return;
             }
             // Arrived: then on to its next goal, if any (a fallen hero is gone).
@@ -4357,6 +4443,7 @@ impl WorldScreen {
         figure.moves = figure.moves.saturating_sub(chosen.cost);
         if seen {
             figure.walk(walk.iter().copied().map(figure::tile_center));
+            self.followed = Some(hero);
         } else {
             // Out of sight: step by step at once, taking what lies on the way.
             let mut at = from;
@@ -4525,7 +4612,7 @@ impl WorldScreen {
         self.capital_lost = true;
         self.squad_view.close();
         tracing::info!("the rival took the capital");
-        self.check_outcome();
+        self.check_outcome(None);
     }
 
     /// The rival's `hero` loots ruin `index`, its guard beaten: the gold into the
@@ -6074,15 +6161,15 @@ impl WorldScreen {
         }
     }
 
-    /// After a figure falls: once a side has none left, the dialog says how the game
-    /// ended (once; the player may stay on the map after it).
-    fn check_outcome(&mut self) {
+    /// After a figure of `fell` falls: once that side has none left, the dialog says how the
+    /// game ended (once; the player may stay on the map after it).
+    fn check_outcome(&mut self, fell: Option<Owner>) {
         if self.ended.is_some() {
             return;
         }
         let owners = self.figures.iter().map(Figure::owner);
-        let Some(outcome) = turns::outcome(owners, self.capital.is_some(), self.capital_lost)
-        else {
+        let (capital, lost) = (self.capital.is_some(), self.capital_lost);
+        let Some(outcome) = turns::outcome(owners, fell, capital, lost) else {
             return;
         };
         self.ended = Some(outcome);
@@ -6172,6 +6259,21 @@ impl WorldScreen {
         ((object || led) && self.fogs[self.seat].is_seen(tile)).then_some((tile, tells))
     }
 
+    /// The movement points each step of the way `tiles` takes figure `hero`; the last one's
+    /// are the attack's if there is something to attack, or a spy's deed's.
+    fn way_costs(&self, hero: usize, tiles: &[(usize, usize)]) -> Vec<u32> {
+        let costs = path::step_costs(&self.map, tiles);
+        let figure = &self.figures[hero];
+        let (left, per_turn) = (figure.moves, figure.move_points());
+        if (tiles.last()).is_none_or(|&end| self.target_at(hero, end).is_none()) {
+            costs
+        } else if figure::is_spy(figure.kind()) {
+            turns::with_deed(costs, left, per_turn)
+        } else {
+            turns::with_attack(costs, left, per_turn)
+        }
+    }
+
     /// Whether the hero's planned way ends in an attack.
     fn plan_attacks(&self, plan: &Plan) -> bool {
         self.target_at(plan.hero, plan.goal).is_some()
@@ -6181,7 +6283,7 @@ impl WorldScreen {
     fn shown_plan(&self) -> Option<(&Plan, Vec<Step>)> {
         let plan = (self.plan.as_ref()).filter(|plan| Some(plan.hero) == self.selected)?;
         let hero = self.figures.get(plan.hero)?;
-        let costs = path::step_costs(&self.map, &plan.tiles);
+        let costs = self.way_costs(plan.hero, &plan.tiles);
         let turns = turns::turns_of_steps(&costs, hero.moves, hero.move_points());
         let steps = trail::steps(&plan.tiles, &costs, &turns, self.plan_attacks(plan));
         Some((plan, steps))
@@ -6243,6 +6345,8 @@ impl WorldScreen {
             circle.map(|(at, tells)| rune_circle::mark(at, tells, self.circle_angle))
         });
         scene.heading = (self.heading().as_ref()).map(super::scenery::Scenery::seen_by);
+        let before = self.drawn_by.replace(self.camera);
+        scene.view.ground_since = before.and_then(|before| self.camera.ground_since(&before));
         scene.view.fog = true;
         scene.view.reach = self.ways.is_some() && self.casting.is_none();
         for (index, figure) in self.figures.iter_mut().enumerate() {
@@ -6418,6 +6522,12 @@ impl WorldScreen {
             self.draw_signs(renderer, frame, &kit);
             self.draw_plan(renderer, frame);
             self.draw_hud(renderer, frame, &kit);
+        }
+        if self.speed_note_left > 0.0 {
+            renderer.set_label_text(self.speed_label, &self.speed_note);
+            let letters = self.speed_note.chars().count();
+            let [top, ..] = FIND_NOTE;
+            self.draw_note_plate(frame, &kit, self.speed_label, letters, top);
         }
 
         if self.end_dialog_open {
@@ -6883,10 +6993,13 @@ impl WorldScreen {
         self.draw_notes(renderer, frame, kit);
     }
 
-    /// On plates at the top's middle: what to choose while a spell is aimed, and under
+    /// On plates at the top's middle, under that of the animations' speed: what to choose while a spell is aimed, and under
     /// it (or there alone) what the last treasure, bag of goods or cast gave.
     fn draw_notes(&mut self, renderer: &mut UiRenderer, frame: &mut UiFrame, kit: &UiKit) {
         let [mut top, h, _] = FIND_NOTE;
+        if self.speed_note_left > 0.0 {
+            top += h + NOTE_GAP;
+        }
         if self.rival_turn.is_some() && self.mode == Mode::Map {
             let letters = self.language.tr("Rival's turn").chars().count();
             self.draw_note_plate(frame, kit, self.rival_label, letters, top);
@@ -6978,13 +7091,18 @@ impl WorldScreen {
     /// the pointer has moved since it came): which way to pan. Over a button or the
     /// minimap, only at the very edge.
     fn edge_direction(&self) -> Vec2 {
-        let Some([x, y]) = self.pointer.get() else {
-            return Vec2::ZERO;
-        };
         let dragging = self.drag.is_some() || self.turn_drag.is_some() || self.minimap_drag;
         if !self.focused || !self.edge_armed || dragging {
             return Vec2::ZERO;
         }
+        self.edge_push()
+    }
+
+    /// Which way the edge under the pointer would pan, if it lies on one.
+    fn edge_push(&self) -> Vec2 {
+        let Some([x, y]) = self.pointer.get() else {
+            return Vec2::ZERO;
+        };
         let zone = if self.over_hud { EDGE_RIM } else { EDGE_ZONE };
         edge_pan(
             Vec2::new(x, y),
@@ -7461,6 +7579,12 @@ fn edge_pan(position: Vec2, viewport: Vec2, zone: f32) -> Vec2 {
     Vec2::new(axis(position.x, viewport.x), axis(position.y, viewport.y))
 }
 
+/// In how many steps figures walk on by `dt` seconds: so many that nobody walks past a find
+/// or a mine within one, however fast.
+fn walking_steps(dt: f32) -> usize {
+    ((figure::RUN_SPEED * dt / SITE_REACH).ceil() as usize).max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7478,6 +7602,18 @@ mod tests {
     /// The pictures go to `SCREEN_OUT`:
     ///
     /// `SCREEN_STEPS="click 1432 710; shot squad" cargo test screens_to_pictures -- --ignored`
+    #[test]
+    fn nobody_walks_past_a_find_however_fast() {
+        let fastest = AnimationSpeed::FASTEST.factor() * HURRY;
+        for dt in [0.004, 1.0 / 60.0, 1.0 / 30.0, 0.1] {
+            let dt = dt * fastest;
+            let step = figure::RUN_SPEED * dt / walking_steps(dt) as f32;
+            assert!(step <= SITE_REACH + 1e-5, "{step} tiles at once");
+        }
+        assert_eq!(walking_steps(1.0 / 60.0), 1);
+        assert_eq!([walking_steps(0.0), walking_steps(f32::NAN)], [1, 1]);
+    }
+
     #[test]
     fn the_pointer_tells_what_a_click_would_do() {
         // What costs a fight or a spell looks like casting, what opens a place like the
@@ -7528,7 +7664,11 @@ mod tests {
         data::load(&assets.join("data"));
         let fonts = crate::game::locale::UI_FONTS.map(|font| assets.join(font));
         let mut renderer = UiRenderer::new(&device, &queue, format, &fonts);
-        let mut scene = SceneRenderer::new(&device, &queue, format, 4);
+        // (See `GraphicsSettings::from_env`.)
+        let graphics = GraphicsSettings::from_env("SCREEN_GRAPHICS");
+        let quality = graphics.scene_quality(true);
+        let mut scene = SceneRenderer::new(&device, &queue, format, quality);
+        scene.set_scale(graphics.resolution_scale.share());
         scene.ensure_target(&device, size);
         let layers = [
             renderer.create_view_texture(&device, "3D layer", scene.target_view()),
@@ -7549,6 +7689,7 @@ mod tests {
                 language: Language::Ukrainian,
                 ..Default::default()
             },
+            &graphics,
             None,
             saved.as_ref(),
             false,
@@ -7603,6 +7744,14 @@ mod tests {
                 "move" => {}
                 "wheel" => screen.scroll_lines(number(0)),
                 "back" => screen.back(),
+                "faster" | "slower" => {
+                    for _ in 0..number(0) as usize {
+                        screen.change_speed(match what {
+                            "faster" => screen.speed.faster(),
+                            _ => screen.speed.slower(),
+                        });
+                    }
+                }
                 "type" => screen.type_text(&words.join(" ")),
                 "erase" => screen.type_key(TextKey::Erase),
                 "left" => screen.type_key(TextKey::Left),

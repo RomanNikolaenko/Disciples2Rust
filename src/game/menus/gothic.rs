@@ -56,6 +56,9 @@ pub const HERO: [f32; 2] = [1400.0, 1040.0];
 pub const HERO_STAGE: Rect = Rect::new(790.0, 40.0, 572.0, 794.0);
 pub const CHAMBER: Rect = Rect::new(784.0, 34.0, 584.0, 806.0);
 
+/// The scroll that tells of a fighter (see [`crate::game::world::fighter_window`]).
+pub const SCROLL: [f32; 2] = [1120.0, 980.0];
+
 /// The orders' and the skills' pictures: how many to a row, and rows.
 const ORDERS: [usize; 2] = [3, 2];
 const SKILLS: [usize; 2] = [4, 2];
@@ -133,6 +136,7 @@ pub struct GothicArt {
     signs: TextureSetId,
     pub hero: TextureSetId,
     pub chamber: TextureSetId,
+    pub scroll: TextureSetId,
     /// The portrait of whoever has none, and that cut round.
     pub nobody: TextureSetId,
     nobody_round: TextureSetId,
@@ -174,6 +178,7 @@ impl GothicArt {
             signs: plain("signs"),
             hero: plain("hero"),
             chamber: plain("chamber"),
+            scroll: plain("scroll"),
             card: upload("gothic card", &picture("card"), mask("card").as_ref()),
             card_wide: upload(
                 "gothic wide card",
@@ -803,6 +808,7 @@ mod tests {
             ("quill", [96.0, 96.0]),
             ("panel", [PANEL, PANEL]),
             ("crest", CREST),
+            ("scroll", SCROLL),
             ("orders", [300.0, 200.0]),
             ("skills", [320.0, 160.0]),
             ("supplies", [400.0, 200.0]),

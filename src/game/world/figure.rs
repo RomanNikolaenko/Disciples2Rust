@@ -115,6 +115,10 @@ pub struct FigureKind {
     /// A spy (docs/design.md "Spies"): a hero that walks alone, leading nobody, and
     /// scouts, steals or poisons instead of fighting.
     pub spy: bool,
+    /// What it strikes with, and a few words about it (English), for the window that tells
+    /// of a fighter (see [`super::fighter_window`]); a kind may do without either.
+    pub strike: Option<&'static str>,
+    pub about: Option<&'static str>,
 }
 
 /// How far the light about a figure singled out reaches (tiles).
@@ -142,7 +146,7 @@ pub fn is_spy(kind: &FigureKind) -> bool {
 /// Where the feet stand inside a tile (tile units from its north-west corner).
 const FEET_IN_TILE: Vec2 = Vec2::new(0.5, 0.5);
 /// Walking speed, tiles per second.
-const RUN_SPEED: f32 = 2.2;
+pub const RUN_SPEED: f32 = 2.2;
 /// How quickly a figure turns to face where it goes (1/s, exponential; frame-rate
 /// independent).
 const TURN_SHARPNESS: f32 = 12.0;
@@ -668,7 +672,12 @@ impl Figure {
         }
     }
 
-    pub fn update(&mut self, dt: f32) {
+    /// `dt` seconds pass, for what it does `speed` times as many: its walk, a strike, its
+    /// death. Merely standing it breathes as it always does.
+    pub fn update(&mut self, dt: f32, speed: f32) {
+        let idle = !self.is_walking() && self.once.is_none() && self.dying.is_none();
+        let breath = dt;
+        let dt = dt * speed;
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
@@ -694,7 +703,12 @@ impl Figure {
         }
         let turn = wrap_angle(self.facing_target - self.facing);
         self.facing += turn * (1.0 - (-TURN_SHARPNESS * dt).exp());
-        self.animator.advance(&self.model.model, dt * pace);
+        let played = if idle && !self.fallen {
+            breath
+        } else {
+            dt * pace
+        };
+        self.animator.advance(&self.model.model, played);
     }
 
     /// Moves along the path by `dt` seconds of running.

@@ -23,6 +23,7 @@ use crate::engine::render::ui_renderer::Sprite;
 use crate::engine::scene::stage_camera::StageCamera;
 use crate::engine::ui::geometry::Rect;
 use crate::game::menus::gothic::{self, GothicArt};
+use crate::game::settings::quality::EffectsDetail;
 
 /// It reels from the blow for this long, coming to a stand over the last of it; then it
 /// crumbles away over this long (seconds).
@@ -217,6 +218,7 @@ impl Dying {
         art: &GothicArt,
         camera: &StageCamera,
         time: f32,
+        effects: &EffectsDetail,
     ) {
         let (core, halo, smoke) = self.effect.colors();
         let scale = camera.scale_at(self.feet);
@@ -226,15 +228,17 @@ impl Dying {
             let alpha = alpha.clamp(0.0, 255.0).round() as u8;
             gothic::push_spot(sprites, art, place, [r, g, b, alpha]);
         };
-        for mote in (0..PUFFS).filter_map(|index| self.puff(index, time)) {
+        for mote in (0..effects.smoke_of(PUFFS)).filter_map(|index| self.puff(index, time)) {
             let [r, g, b, thick] = smoke;
             let side = mote.size * self.tall * scale * 1.5;
             spot(mote.at, side, [r, g, b], f32::from(thick) * mote.bright);
         }
-        let lights = (0..MOTES).filter_map(|index| self.mote(index, time));
+        let lights = (0..effects.particles_of(MOTES)).filter_map(|index| self.mote(index, time));
         for mote in lights {
             let side = mote.size * scale * 0.17;
-            spot(mote.at, side, halo, 84.0 * mote.bright);
+            if effects.glows {
+                spot(mote.at, side, halo, 84.0 * mote.bright);
+            }
             spot(mote.at, 0.26 * side, core, 255.0 * mote.bright);
         }
         if self.effect == DeathEffect::Souls {
@@ -242,7 +246,9 @@ impl Dying {
                 let trail = (0..TRAIL).rev();
                 for mote in trail.filter_map(|step| self.wisp(index, step, time)) {
                     let side = mote.size * scale * 0.42;
-                    spot(mote.at, side, halo, 74.0 * mote.bright);
+                    if effects.glows {
+                        spot(mote.at, side, halo, 74.0 * mote.bright);
+                    }
                     spot(mote.at, 0.34 * side, core, 165.0 * mote.bright);
                 }
             }

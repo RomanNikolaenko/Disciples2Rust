@@ -73,6 +73,7 @@ use crate::game::menus::pointer::Pointer;
 use crate::game::menus::widgets::{
     self, Opening, STONE_BUTTON_SIZE, StoneButton, UiKit, palette, push_flat,
 };
+use crate::game::settings::quality::EffectsDetail;
 
 /// How many embers fly over the battlefield.
 const EMBERS: u32 = 26;
@@ -93,6 +94,9 @@ const FALL_SHOWN: f32 = 0.8;
 /// Damage numbers rise this far (reference px) over their life (seconds).
 const POPUP_RISE: f32 = 80.0;
 const POPUP_LIFE: f32 = 1.4;
+/// However fast the battle goes, what shows over the fighters has to be read: it passes at
+/// most this many times as fast.
+const POPUP_FASTEST: f32 = 2.0;
 const POPUP_TEXT_SIZE: f32 = 36.0;
 const POPUP_DAMAGE: [u8; 4] = [255, 96, 72, 255];
 const POPUP_DEFEND: [u8; 4] = [150, 205, 255, 255];
@@ -653,6 +657,7 @@ pub struct BattleView {
     art: BattleArt,
     /// What the fallen leave.
     bones: Bones,
+    effects: EffectsDetail,
     /// The window that tells of a fighter, and whom it tells of while it is open.
     window: FighterWindow,
     told_of: Option<usize>,
@@ -698,6 +703,7 @@ impl BattleView {
         [field, line]: [TextureSetId; 2],
         art: BattleArt,
         bones: Bones,
+        effects: EffectsDetail,
     ) -> Self {
         let centered = TextStyle::CENTERED;
         let bold = TextStyle {
@@ -718,6 +724,7 @@ impl BattleView {
             time: 0.0,
             art,
             bones,
+            effects,
             window,
             told_of: None,
             status_label: label(bold),
@@ -967,8 +974,8 @@ impl BattleView {
         let picture = camera.picture();
         let sprites = &mut frame.background;
         widgets::push_image(sprites, self.field, picture, widgets::FULL_UV, material);
-        arena::push_mist(sprites, art, picture, self.time);
-        arena::push_fires(sprites, art, picture, self.time);
+        arena::push_mist(sprites, art, picture, self.time, &self.effects);
+        arena::push_fires(sprites, art, picture, self.time, &self.effects);
         scene.light = arena::field_light();
         let Some(fight) = &self.fight else {
             return;
@@ -1041,11 +1048,12 @@ impl BattleView {
                 if let Some(body) = fight.body(figures, index)
                     && let Some((time, false)) = body.dying()
                 {
-                    dying_at(index, body, feet).push(sprites, art, &camera, time);
+                    dying_at(index, body, feet).push(sprites, art, &camera, time, &self.effects);
                 }
             }
         }
-        arena::push_embers(sprites, art, window, self.scale, EMBERS, self.time);
+        let (scale, time) = (self.scale, self.time);
+        arena::push_embers(sprites, art, window, scale, EMBERS, time, &self.effects);
     }
 
     /// The panel that tells how the battle ended (px).
@@ -1627,9 +1635,11 @@ impl BattleView {
         };
     }
 
+    /// `dt` seconds pass; the battle itself goes `speed` times as fast.
     pub fn update(
         &mut self,
         dt: f32,
+        speed: f32,
         figures: &mut [Figure],
         hovered: Option<usize>,
         pressed: Option<usize>,
@@ -1648,15 +1658,16 @@ impl BattleView {
         let back = Some(BUTTON_BASE + TO_MAP);
         self.to_map.animate(hovered == back, pressed == back, dt);
         self.popups.retain_mut(|popup| {
-            popup.age += dt.max(0.0);
+            popup.age += dt.max(0.0) * speed.min(POPUP_FASTEST);
             popup.age < POPUP_LIFE
         });
         let Some(fight) = self.fight.as_mut() else {
             return;
         };
         for troop in &mut fight.troops {
-            troop.update(dt);
+            troop.update(dt, speed);
         }
+        let dt = dt * speed;
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
@@ -1685,11 +1696,13 @@ impl BattleView {
                 attacker = Some(strike.attacker);
                 *until_impact -= dt;
                 *until_done -= dt;
-                if !*landed && *until_impact <= 0.0 {
+                if *landed {
+                    passes = *until_done <= 0.0;
+                } else if *until_impact <= 0.0 {
+                    // (The turn passes later than this: a fall may have to be waited for.)
                     *landed = true;
                     lands = Some(strike.clone());
                 }
-                passes = *landed && *until_done <= 0.0;
             }
         }
         if decides {

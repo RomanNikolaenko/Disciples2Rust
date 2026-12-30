@@ -1,6 +1,6 @@
-# Units: heroes, fighters and creatures. There are three yet (at the end): the first ones were
-# taken out to make room for new ones. The rules are in docs/design.md ("Units"). Change a number,
-# save the file and start the game again: nothing has to be rebuilt.
+# Units: heroes, fighters and creatures. There are three yet and five spies (at the end): the
+# first ones were taken out to make room for new ones. The rules are in docs/design.md ("Units",
+# "Spies"). Change a number, save the file and start the game again: nothing has to be rebuilt.
 #
 # Copy this, drop the leading "# " and fill it in; one block a unit.
 #
@@ -74,6 +74,13 @@
 # # all strike harder; "urge" gives one a turn at once; { protect = "fire" } wards one until
 # # its own next turn.
 # aid = { heal = 30 }
+#
+# # What the window that tells of a fighter (the right button) says of it: what it strikes
+# # with, and a few words, 160 letters at most.
+# strike = "Sword"
+# strike_uk = "Меч"
+# about = "Stands in the first line and shields those behind."
+# about_uk = "Стоїть у першому ряду й прикриває тих, хто за спиною."
 
 # The user's own Archlich, put in to look at the hero's and the battle's windows
 # (2026-12-29). Its numbers are a first guess.
@@ -81,6 +88,10 @@
 key = "archlich"
 name = "Archlich"
 uk = "Архіліч"
+strike = "Fists"
+strike_uk = "Кулаки"
+about = "Long dead, in armor green with age. Leads its squad from the front and crushes foes with its bare hands."
+about_uk = "Давно мертвий, у позеленілих від часу обладунках. Веде загін попереду й трощить ворогів голими руками."
 model = "models/archlich/archlich.fbx"
 portrait = "models/archlich/archlich_portrait.webp"
 height = 0.95
@@ -107,6 +118,10 @@ hire = { as = "hero", price = 200 }
 key = "abyssal_harvester"
 name = "Abyssal Harvester"
 uk = "Жнець безодні"
+strike = "Scythe"
+strike_uk = "Коса"
+about = "Winged bones under a crown. The scythe reaches only the nearest foes, but few strike harder."
+about_uk = "Крилатий кістяк у короні. Коса дістає лише найближчих ворогів, зате мало хто б'є дужче."
 model = "models/abyssal_harvester/abyssal_harvester.fbx"
 portrait = "models/abyssal_harvester/abyssal_harvester_portrait.webp"
 height = 1.15
@@ -130,6 +145,10 @@ hire = { as = "fighter", price = 120 }
 key = "dracolich"
 name = "Dracolich"
 uk = "Драколіч"
+strike = "Breath"
+strike_uk = "Подих"
+about = "A dragon of bare bones. It is slow to act, but its breath sweeps over the whole enemy squad at once."
+about_uk = "Дракон із голих кісток. Неповороткий, зате його подих накриває одразу весь ворожий загін."
 model = "models/dracolich/dracolich.fbx"
 portrait = "models/dracolich/dracolich_portrait.webp"
 wide_portrait = "models/dracolich/dracolich_wide.webp"
@@ -151,3 +170,147 @@ experience = 300
 worth = 150
 gold = 150
 hire = { as = "fighter", price = 300 }
+
+# The user's own five spies (2026-12-30). They differ in looks and size only: each has the
+# numbers the rules give a spy (docs/design.md, "Spies"). The Order of Dawn's capital hires
+# its own; the others wait for factions of their own, and a map may place any of them.
+[[unit]]
+key = "order_spy"
+name = "Spy of the Order"
+uk = "Шпигун Ордену"
+strike = "Daggers"
+strike_uk = "Кинджали"
+about = "Walks alone under a blue hood. Scouts, steals and poisons, but is weak in an open fight."
+about_uk = "Ходить наодинці під синім каптуром. Розвідує, краде й отруює, але у відкритому бою слабкий."
+model = "models/order_spy/order_spy.fbx"
+portrait = "models/order_spy/order_spy_portrait.webp"
+height = 0.75
+facing = -0.4
+idle = "Idle"
+run = "Move"
+attack = "Attack"
+blow_at = 0.733
+hit = "Hit"
+death_effect = "souls"
+health = 60
+damage = [10, 16]
+initiative = 60
+reach = "melee"
+accuracy = 80
+experience = 120
+worth = 40
+gold = 40
+spy = true
+hire = { as = "hero", price = 150 }
+
+[[unit]]
+key = "mountain_spy"
+name = "Mountain Spy"
+uk = "Гірський шпигун"
+strike = "Daggers"
+strike_uk = "Кинджали"
+about = "Short and sturdy, a blade in each hand. Scouts, steals and poisons, but is weak in an open fight."
+about_uk = "Низький і кремезний, по клинку в кожній руці. Розвідує, краде й отруює, але у відкритому бою слабкий."
+model = "models/mountain_spy/mountain_spy.fbx"
+portrait = "models/mountain_spy/mountain_spy_portrait.webp"
+height = 0.55
+facing = -0.4
+idle = "Idle"
+run = "Move"
+attack = "Attack"
+blow_at = 0.4
+hit = "Hit"
+death_effect = "souls"
+health = 60
+damage = [10, 16]
+initiative = 60
+reach = "melee"
+accuracy = 80
+experience = 120
+worth = 40
+gold = 40
+spy = true
+
+[[unit]]
+key = "horned_spy"
+name = "Horned Spy"
+uk = "Рогатий шпигун"
+strike = "Daggers"
+strike_uk = "Кинджали"
+about = "Red eyes smoulder under a torn hood. Scouts, steals and poisons, but is weak in an open fight."
+about_uk = "З-під подертого каптура жевріють червоні очі. Розвідує, краде й отруює, але у відкритому бою слабкий."
+model = "models/horned_spy/horned_spy.fbx"
+portrait = "models/horned_spy/horned_spy_portrait.webp"
+height = 0.78
+facing = -0.4
+idle = "Idle"
+run = "Move"
+attack = "Attack"
+blow_at = 0.733
+hit = "Hit"
+death_effect = "embers"
+health = 60
+damage = [10, 16]
+initiative = 60
+reach = "melee"
+accuracy = 80
+experience = 120
+worth = 40
+gold = 40
+spy = true
+
+[[unit]]
+key = "bone_spy"
+name = "Bone Spy"
+uk = "Кістяний шпигун"
+strike = "Daggers"
+strike_uk = "Кинджали"
+about = "A skeleton wrapped in rags. Scouts, steals and poisons, but is weak in an open fight."
+about_uk = "Кістяк, загорнутий у лахміття. Розвідує, краде й отруює, але у відкритому бою слабкий."
+model = "models/bone_spy/bone_spy.fbx"
+portrait = "models/bone_spy/bone_spy_portrait.webp"
+height = 0.78
+facing = -0.4
+idle = "Idle"
+run = "Move"
+attack = "Attack"
+blow_at = 0.733
+hit = "Hit"
+death_effect = "souls"
+health = 60
+damage = [10, 16]
+initiative = 60
+reach = "melee"
+accuracy = 80
+experience = 120
+worth = 40
+gold = 40
+spy = true
+
+[[unit]]
+key = "forest_spy"
+name = "Forest Spy"
+uk = "Лісовий шпигун"
+strike = "Daggers"
+strike_uk = "Кинджали"
+about = "A cloak of leaves hides it among the trees. Scouts, steals and poisons, but is weak in an open fight."
+about_uk = "Плащ із листя ховає його серед дерев. Розвідує, краде й отруює, але у відкритому бою слабкий."
+model = "models/forest_spy/forest_spy.fbx"
+portrait = "models/forest_spy/forest_spy_portrait.webp"
+height = 0.7
+facing = -0.4
+idle = "Idle"
+run = "Move"
+attack = "Attack"
+blow_at = 0.4
+hit = "Hit"
+death_effect = "souls"
+health = 60
+damage = [10, 16]
+initiative = 60
+reach = "melee"
+accuracy = 80
+experience = 120
+worth = 40
+gold = 40
+spy = true

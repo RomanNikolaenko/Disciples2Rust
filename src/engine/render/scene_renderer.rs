@@ -9,7 +9,8 @@
 //! multisampling to smooth, and four samples of every pixel of bare ground cost an
 //! integrated graphics card milliseconds a frame. So the things are drawn alone with four
 //! samples a pixel, hidden by the ground's depth, the ground with one, and the things are
-//! laid over it (`shaders/things.wgsl`). The price: where the ground hides ground, at the
+//! laid over it (`shaders/things.wgsl`; it can also smooth the edges of things drawn with
+//! one sample a pixel). The price: where the ground hides ground, at the
 //! crest of a hill seen from low down, its edge is not smoothed (its rim has faded to black).
 //!
 //! Two kinds of draws make up the picture:
@@ -26,12 +27,14 @@
 //! tiled in world space without visible repeats, mixed by weight maps over the map and
 //! lit by the sun through their normals. Without detail it shows its painted texture.
 //!
+//! How much work goes into all of it is told by a [`SceneQuality`] when the renderer is made.
+//!
 //! Each model has vertex and index buffers and, per part, the bind group of its texture
 //! (mipmapped, sRGB). Textures are shared by key across models (every tree uses the same
 //! bark), and parts without one use a 1x1 white texture.
 //!
-//! The target starts at 1x1 and then matches the surface size (reallocated only when
-//! that changes), so a frame without models costs no full-screen buffers. Uniform and
+//! The target starts at 1x1 and then matches the surface size, or a set share of it
+//! ([`SceneRenderer::set_scale`]; reallocated only when that changes), so a frame without models costs no full-screen buffers. Uniform and
 //! instance buffers grow when a frame needs more and are reused after.
 
 use std::collections::HashMap;
@@ -39,10 +42,12 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat2, Mat4, Vec2, Vec3, Vec4};
+use glam::{Affine2, Mat2, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt as _;
 
 use super::FrameTarget;
+use super::finish::{FinishedFrame, Finisher};
+use super::scene_quality::{Constants, Edges, SceneQuality};
 use super::texture::{create_texture_array, create_texture_with_mips, mip_chain};
 use crate::engine::assets::RgbaImage;
 use crate::engine::model::{MAX_JOINTS, ModelTexture, SkinnedModel, SkinnedVertex};
@@ -50,9 +55,6 @@ use crate::engine::model::{MAX_JOINTS, ModelTexture, SkinnedModel, SkinnedVertex
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// The silhouettes of the figures with light about them: a channel for each.
 const BODIES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
-/// Samples per pixel when the adapter supports it for the target formats; otherwise 1.
-/// `shaders/things.wgsl` puts as many together.
-pub const PREFERRED_SAMPLES: u32 = 4;
 
 /// Handle to a model uploaded with [`SceneRenderer::create_model`] or
 /// [`SceneRenderer::create_static_model`].
@@ -132,6 +134,9 @@ pub struct SceneView {
     pub reach: bool,
     /// Snow flying over a place on the map.
     pub snowstorm: Option<Snowstorm>,
+    /// Where on the picture of the frame before (0..1 across and down) was what the ground
+    /// shows at a place of this one, for blurring what moves; `None`: it did not move.
+    pub ground_since: Option<Affine2>,
 }
 
 impl Default for SceneView {
@@ -148,6 +153,7 @@ impl Default for SceneView {
             fog: false,
             reach: false,
             snowstorm: None,
+            ground_since: None,
         }
     }
 }
@@ -292,7 +298,7 @@ pub struct Halo {
     pub color: [f32; 3],
     /// Pixels it reaches from the figure.
     pub reach: f32,
-    /// The figure's pixels on the target, generously: left, top, right, bottom.
+    /// The figure's pixels on the screen, generously: left, top, right, bottom.
     pub bounds: [f32; 4],
 }
 
@@ -652,12 +658,15 @@ struct HaloUniforms {
 }
 
 impl HaloUniforms {
-    /// `halo` about the figure in `channel` of the silhouettes, on a target of `size`.
-    fn new(halo: &Halo, channel: usize, size: [u32; 2]) -> Self {
+    /// `halo` about the figure in `channel` of the silhouettes, on a target of `size` with
+    /// `grid` pixels to a screen pixel.
+    fn new(halo: &Halo, channel: usize, size: [u32; 2], grid: Vec2) -> Self {
         let [width, height] = size.map(|side| side as f32);
         // The outline and the blur's last samples lie within the reach.
-        let reach = halo.reach.max(1.0);
+        let reach = (halo.reach * grid.y).max(1.0);
         let [left, top, right, bottom] = halo.bounds;
+        let (left, right) = (left * grid.x, right * grid.x);
+        let (top, bottom) = (top * grid.y, bottom * grid.y);
         let [r, g, b] = halo.color;
         Self {
             bounds: [
@@ -1469,7 +1478,13 @@ struct SceneTarget {
 
 pub struct SceneRenderer {
     color_format: wgpu::TextureFormat,
-    samples: u32,
+    quality: SceneQuality,
+    /// How large the target is beside the screen (see [`Self::set_scale`]), and the screen's
+    /// size.
+    scale: f32,
+    screen: [u32; 2],
+    /// `None` if nothing is done to the picture.
+    finisher: Option<Finisher>,
     skinned_pipeline: wgpu::RenderPipeline,
     props_pipeline: wgpu::RenderPipeline,
     /// The ground's own look, into its cache.
@@ -1546,14 +1561,16 @@ pub struct SceneRenderer {
 
 impl SceneRenderer {
     /// `color_format` is the composited target's format (the surface's, so the UI can
-    /// sample it like its other textures); `samples` is [`PREFERRED_SAMPLES`] if the adapter
-    /// supports as many for `color_format` and [`DEPTH_FORMAT`], or 1.
+    /// sample it like its other textures). `quality` stays as it is ([`Edges::Sampled`]
+    /// only if the adapter supports as many samples for `color_format` and
+    /// [`DEPTH_FORMAT`]).
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         color_format: wgpu::TextureFormat,
-        samples: u32,
+        quality: SceneQuality,
     ) -> Self {
+        let samples = quality.samples();
         let block_size = std::mem::size_of::<DrawUniforms>() as u64;
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("skinned draw layout"),
@@ -1689,6 +1706,7 @@ impl SceneRenderer {
                 }],
                 color,
                 samples,
+                &[],
             )
         };
         let skinned_pipeline = skinned("skinned", "fs_main", opaque.clone(), samples);
@@ -1723,12 +1741,14 @@ impl SceneRenderer {
             ],
             opaque.clone(),
             samples,
+            &quality.props_constants(),
         );
 
         let detail_layout = create_detail_layout(device);
         let ground_source = include_str!("../../../shaders/ground.wgsl");
         #[cfg(test)]
         let ground_source = &shader_as_it_is("ground.wgsl", ground_source);
+        let ground_constants = quality.ground_constants();
         let ground_buffers = [
             wgpu::VertexBufferLayout {
                 array_stride: vertex_stride,
@@ -1750,6 +1770,7 @@ impl SceneRenderer {
             &ground_buffers,
             opaque.clone(),
             1,
+            &ground_constants,
         );
         let hiding_pipeline = create_pipeline(
             device,
@@ -1763,6 +1784,7 @@ impl SceneRenderer {
                 ..opaque.clone()
             },
             samples,
+            &ground_constants,
         );
         let cover_layout = create_cover_layout(device);
         let cache_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1780,6 +1802,7 @@ impl SceneRenderer {
             &ground_buffers,
             opaque.clone(),
             1,
+            &ground_constants,
         );
         let shift_pipeline = create_screen_pipeline(
             device,
@@ -1797,10 +1820,10 @@ impl SceneRenderer {
             include_str!("../../../shaders/things.wgsl"),
             [
                 "vs_main",
-                if samples > 1 {
-                    "fs_sampled"
-                } else {
-                    "fs_plain"
+                match quality.edges {
+                    Edges::Rough => "fs_plain",
+                    Edges::Smoothed => "fs_smoothed",
+                    Edges::Sampled => "fs_sampled",
                 },
             ],
             &[&things_layout],
@@ -1835,6 +1858,7 @@ impl SceneRenderer {
             &props_layout,
             color_format,
             samples,
+            &quality.snowfall_constants(),
         );
 
         let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
@@ -1886,27 +1910,24 @@ impl SceneRenderer {
         };
         let target = SceneTarget::new(device, &parts, color_format, samples, [1, 1]);
         // Texture coordinates outside 0..1 repeat, as FBX textures wrap by default.
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("model texture sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
+        let sampler = quality.sampler(device, "model texture sampler");
         let white = Rc::new(texture_bind_group(
             device,
             queue,
             &texture_layout,
             &sampler,
             "white model texture",
-            &RgbaImage::solid(1, 1, [255; 4]),
+            &[RgbaImage::solid(1, 1, [255; 4])],
         ));
-        tracing::info!(samples, ?color_format, "3D layer ready");
+        tracing::info!(?quality, ?color_format, "3D layer ready");
+        let finisher = (!quality.finish.is_nothing())
+            .then(|| Finisher::new(device, color_format, quality.finish, &target.layer));
         Self {
             color_format,
-            samples,
+            quality,
+            scale: 1.0,
+            screen: [1, 1],
+            finisher,
             skinned_pipeline,
             props_pipeline,
             ground_pipeline,
@@ -2061,7 +2082,7 @@ impl SceneRenderer {
             &self.texture_layout,
             &self.sampler,
             &texture.key,
-            &texture.image,
+            &self.quality.sized(mip_chain(&texture.image)),
         ));
         self.textures
             .insert(texture.key.clone(), Rc::clone(&bind_group));
@@ -2080,12 +2101,14 @@ impl SceneRenderer {
         check_ground_detail(detail)?;
         let started = std::time::Instant::now();
         // Mip chains for every color and normal map, built side by side.
+        let quality = self.quality;
+        let sizes = |image: &RgbaImage| quality.sized(mip_chain(image));
         let layers = (detail.layers.iter()).map(|layer| (layer.color, layer.normal));
         let mut colors: Vec<Vec<RgbaImage>> = Vec::new();
         let mut normals: Vec<Vec<RgbaImage>> = Vec::new();
         for (color, normal) in std::thread::scope(|scope| {
             let workers: Vec<_> = layers
-                .map(|(color, normal)| scope.spawn(|| (mip_chain(color), mip_chain(normal))))
+                .map(|(color, normal)| scope.spawn(move || (sizes(color), sizes(normal))))
                 .collect();
             workers
                 .into_iter()
@@ -2096,7 +2119,7 @@ impl SceneRenderer {
             normals.push(normal);
         }
         // The fine texture lies after the layers' normals in their array.
-        normals.extend(detail.fine.map(mip_chain));
+        normals.extend(detail.fine.map(sizes));
         let array_view = |texture: &wgpu::Texture| {
             texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -2149,17 +2172,8 @@ impl SceneRenderer {
             ..Default::default()
         });
         // The camera sees the ground at a slant: anisotropic filtering keeps it sharp
-        // into the distance (adapters without it ignore the clamp).
-        let surface_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ground surface sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 4,
-            ..Default::default()
-        });
+        // into the distance.
+        let surface_sampler = self.quality.sampler(device, "ground surface sampler");
         self.detail = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ground detail"),
             layout: &self.detail_layout,
@@ -2324,7 +2338,7 @@ impl SceneRenderer {
     /// The composited image as it was last drawn (its format must be RGBA).
     #[cfg(test)]
     pub fn read_target(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> RgbaImage {
-        Self::read_texture(self.target.layer.texture(), device, queue)
+        Self::read_texture(self.target_view().texture(), device, queue)
     }
 
     /// The pixels of `texture` (its format must be RGBA).
@@ -2465,7 +2479,8 @@ impl SceneRenderer {
     /// Makes the target `size` (physical pixels). True when it was (re)created, so views
     /// of it held elsewhere must be refreshed.
     pub fn ensure_target(&mut self, device: &wgpu::Device, size: [u32; 2]) -> bool {
-        let size = size.map(|side| side.max(1));
+        self.screen = size.map(|side| side.max(1));
+        let size = self.scaled(size);
         if self.target.size == size {
             return false;
         }
@@ -2475,13 +2490,43 @@ impl SceneRenderer {
             halo_uniforms: &self.halo_uniforms,
             sampler: &self.sight_sampler,
         };
-        self.target = SceneTarget::new(device, &parts, self.color_format, self.samples, size);
+        let samples = self.quality.samples();
+        self.target = SceneTarget::new(device, &parts, self.color_format, samples, size);
+        if let Some(finisher) = &mut self.finisher {
+            finisher.follow(device, &self.target.layer);
+        }
         true
     }
 
-    /// The composited image (single-sampled, premultiplied alpha).
+    /// What it was made with.
+    pub fn quality(&self) -> &SceneQuality {
+        &self.quality
+    }
+
+    /// The image is drawn at `scale` (0..=1) of the screen's size each way from the next
+    /// [`Self::ensure_target`] on, to be stretched over it.
+    pub fn set_scale(&mut self, scale: f32) {
+        if scale.is_finite() {
+            self.scale = scale.clamp(0.1, 1.0);
+        }
+    }
+
+    /// The target's size for a screen of `size`.
+    fn scaled(&self, size: [u32; 2]) -> [u32; 2] {
+        size.map(|side| ((side as f32 * self.scale).round() as u32).max(1))
+    }
+
+    /// How many pixels the target has to one of a screen of `size`, across and down: what the
+    /// camera's picture snaps to (`IsoCamera::set_grid`).
+    pub fn grid(&self, size: [u32; 2]) -> Vec2 {
+        let [width, height] = self.scaled(size);
+        let screen = Vec2::new(size[0].max(1) as f32, size[1].max(1) as f32);
+        Vec2::new(width as f32, height as f32) / screen
+    }
+
+    /// The composited image (single-sampled, premultiplied alpha), finished.
     pub fn target_view(&self) -> &wgpu::TextureView {
-        &self.target.layer
+        (self.finisher.as_ref()).map_or(&self.target.layer, Finisher::view)
     }
 
     /// The image of what stands in front (see [`SceneFrame::begin_front`]); only a frame
@@ -2585,6 +2630,14 @@ impl SceneRenderer {
             pass.draw(0..6, 0..halos);
         }
         drop(pass);
+        if let Some(finisher) = &self.finisher {
+            let frame = FinishedFrame {
+                whole: cached,
+                ground_since: frame.view.ground_since,
+                time: frame.view.wind_time,
+            };
+            finisher.run(target.queue, encoder, &frame);
+        }
 
         // What stands in front, through the same targets into its own picture.
         if frame.front.is_some() {
@@ -2605,7 +2658,7 @@ impl SceneRenderer {
         let mut lights = [HaloUniforms::zeroed(); MAX_HALOS];
         let mut count = 0;
         for (light, (_, halo)) in lights.iter_mut().zip(frame.halos()) {
-            *light = HaloUniforms::new(&halo, count, self.target.size);
+            *light = HaloUniforms::new(&halo, count, self.target.size, self.grid(self.screen));
             count += 1;
         }
         if count > 0 {
@@ -2751,7 +2804,9 @@ impl SceneRenderer {
         if frame.batches.is_empty() {
             return;
         }
-        let uniforms = PropsUniforms::new(&frame.view, &frame.light);
+        let mut uniforms = PropsUniforms::new(&frame.view, &frame.light);
+        // The storm's zoom counts the target's pixels.
+        uniforms.storm_flight[2] *= self.grid(self.screen).y;
         queue.write_buffer(&self.props_uniforms, 0, bytemuck::bytes_of(&uniforms));
         if frame.instances.len() > self.instance_capacity {
             self.instance_capacity = frame.instances.len().next_power_of_two();
@@ -2788,10 +2843,16 @@ impl SceneTarget {
         let things_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("things"),
             layout: parts.things_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: things_binding(samples),
-                resource: wgpu::BindingResource::TextureView(&things),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: things_binding(samples),
+                    resource: wgpu::BindingResource::TextureView(&things),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(parts.sampler),
+                },
+            ],
         });
         let bodies = view("silhouettes", BODIES_FORMAT, 1);
         let halo_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2835,9 +2896,9 @@ fn shader_as_it_is(name: &str, built: &str) -> String {
 }
 
 /// An opaque, depth-tested pipeline for one of the 3D layer's shaders, `fragment` its
-/// fragment entry. No culling: the winding of imported meshes is not guaranteed, leaves
-/// are seen from both sides, and the depth test hides the back faces of closed meshes
-/// anyway.
+/// fragment entry and `constants` its `override`s. No culling: the winding of imported
+/// meshes is not guaranteed, leaves are seen from both sides, and the depth test hides the
+/// back faces of closed meshes anyway.
 #[allow(clippy::too_many_arguments)]
 fn create_pipeline(
     device: &wgpu::Device,
@@ -2848,7 +2909,12 @@ fn create_pipeline(
     buffers: &[wgpu::VertexBufferLayout<'_>],
     color: wgpu::ColorTargetState,
     samples: u32,
+    constants: Constants<'_>,
 ) -> wgpu::RenderPipeline {
+    let compilation = || wgpu::PipelineCompilationOptions {
+        constants,
+        ..Default::default()
+    };
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -2870,7 +2936,7 @@ fn create_pipeline(
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: compilation(),
             buffers: &buffers,
         },
         primitive: wgpu::PrimitiveState::default(),
@@ -2888,7 +2954,7 @@ fn create_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some(fragment),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: compilation(),
             targets: &[Some(color)],
         }),
         multiview_mask: None,
@@ -2982,20 +3048,31 @@ fn things_binding(samples: u32) -> u32 {
     if samples > 1 { 0 } else { 1 }
 }
 
-/// Group 0 of `shaders/things.wgsl`: the picture of the things.
+/// Group 0 of `shaders/things.wgsl`: the picture of the things and its sampler.
 fn create_things_layout(device: &wgpu::Device, samples: u32) -> wgpu::BindGroupLayout {
+    let sampled = samples > 1;
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("things layout"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: things_binding(samples),
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: samples > 1,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: things_binding(samples),
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float {
+                        filterable: !sampled,
+                    },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: sampled,
+                },
+                count: None,
             },
-            count: None,
-        }],
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
     })
 }
 
@@ -3065,7 +3142,12 @@ fn create_snowfall_pipeline(
     frame_layout: &wgpu::BindGroupLayout,
     color_format: wgpu::TextureFormat,
     samples: u32,
+    constants: Constants<'_>,
 ) -> wgpu::RenderPipeline {
+    let compilation = || wgpu::PipelineCompilationOptions {
+        constants,
+        ..Default::default()
+    };
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("snowfall"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -3081,7 +3163,7 @@ fn create_snowfall_pipeline(
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: compilation(),
             buffers: &[],
         },
         primitive: wgpu::PrimitiveState::default(),
@@ -3099,7 +3181,7 @@ fn create_snowfall_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: compilation(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: color_format,
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
@@ -3235,21 +3317,21 @@ fn create_detail_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// A mipmapped sRGB texture of `image` and its bind group.
+/// An sRGB texture of a picture in all its `sizes`, from the largest down, and its bind group.
 fn texture_bind_group(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
     label: &str,
-    image: &RgbaImage,
+    sizes: &[RgbaImage],
 ) -> wgpu::BindGroup {
     let texture = create_texture_with_mips(
         device,
         queue,
         label,
         wgpu::TextureFormat::Rgba8UnormSrgb,
-        &mip_chain(image),
+        sizes,
     );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3444,7 +3526,7 @@ mod tests {
             .collect();
         assert_eq!(lit, [(1, 12.0), (2, 14.0)]);
         // The light's box is the figure's and as much more as it reaches, on the target.
-        let light = HaloUniforms::new(&halo(12.0), 1, [185, 400]);
+        let light = HaloUniforms::new(&halo(12.0), 1, [185, 400], Vec2::ONE);
         assert_eq!(light.bounds, [88.0, 0.0, 185.0, 182.0]);
         assert_eq!(light.color, [0.2, 0.4, 1.0, 1.0]);
         assert_eq!(light.size, [185.0, 400.0, 12.0, 0.0]);
@@ -3589,11 +3671,12 @@ mod tests {
         validate(include_str!("../../../shaders/ground.wgsl"));
         validate(include_str!("../../../shaders/snowfall.wgsl"));
         validate(include_str!("../../../shaders/glow.wgsl"));
+        validate(include_str!("../../../shaders/finish.wgsl"));
         let things = include_str!("../../../shaders/things.wgsl");
         validate(things);
         assert_eq!(
             things.matches("textureLoad(sampled, at, ").count(),
-            PREFERRED_SAMPLES as usize
+            crate::engine::render::scene_quality::EDGE_SAMPLES as usize
         );
     }
 

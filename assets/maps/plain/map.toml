@@ -182,3 +182,29 @@ cell = "front middle"
 squad = [
     { kind = "abyssal_harvester", cell = "front top" },
 ]
+
+# The player's five spies, one of each look (docs/design.md, "Spies").
+[[figures]]
+kind = "order_spy"
+at = [21, 23]
+player = true
+
+[[figures]]
+kind = "mountain_spy"
+at = [21, 24]
+player = true
+
+[[figures]]
+kind = "horned_spy"
+at = [21, 25]
+player = true
+
+[[figures]]
+kind = "bone_spy"
+at = [21, 26]
+player = true
+
+[[figures]]
+kind = "forest_spy"
+at = [21, 27]
+player = true

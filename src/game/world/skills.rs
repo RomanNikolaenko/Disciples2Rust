@@ -159,7 +159,7 @@ pub fn move_points(skills: &[&Skill]) -> u32 {
         SkillEffect::Steps(steps) => Some(steps),
         _ => None,
     });
-    turns::MOVE_POINTS + steps * path::STRAIGHT
+    turns::MOVE_POINTS + steps * path::STEP
 }
 
 /// The share of their whole health a hero who knows `skills` and its squad regain as
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(move_points(&[]), turns::MOVE_POINTS);
         assert_eq!(
             move_points(&[skill("pathfinder")]),
-            turns::MOVE_POINTS + 2 * path::STRAIGHT
+            turns::MOVE_POINTS + 2 * path::STEP
         );
         assert_eq!(respite(&[skill("respite")]), Some(10));
         assert_eq!(respite(&[skill("mentor")]), None);

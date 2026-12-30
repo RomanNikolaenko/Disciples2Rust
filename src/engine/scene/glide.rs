@@ -19,6 +19,8 @@ const STOPPED: f32 = 0.02;
 struct Pull {
     target: Vec2,
     time: f32,
+    /// Panned by hand, rather than sent to a place.
+    by_hand: bool,
 }
 
 /// Where a view's center is heading, if anywhere, and how fast it goes.
@@ -33,23 +35,34 @@ impl Glide {
     /// heading for. A travel to a place is given up where the center is.
     pub fn pan_origin(&self, center: Vec2) -> Vec2 {
         self.pull
-            .filter(|pull| pull.time == PAN_TIME)
+            .filter(|pull| pull.by_hand)
             .map_or(center, |pull| pull.target)
     }
 
     /// Heads for `target` closely: panning.
     pub fn pan_to(&mut self, target: Vec2) {
-        self.head_for(target, PAN_TIME);
+        self.head_for(target, PAN_TIME, true);
     }
 
     /// Travels to `target`: showing a place.
     pub fn focus_on(&mut self, target: Vec2) {
-        self.head_for(target, FOCUS_TIME);
+        self.follow(target, 1.0);
     }
 
-    fn head_for(&mut self, target: Vec2, time: f32) {
+    /// Keeps after someone who is at `target` now and goes `pace` times as fast as usual.
+    /// The root is between a view that lags far behind a fast one and one that darts to it
+    /// as it sets off.
+    pub fn follow(&mut self, target: Vec2, pace: f32) {
+        self.head_for(target, FOCUS_TIME / pace.max(1.0).sqrt(), false);
+    }
+
+    fn head_for(&mut self, target: Vec2, time: f32, by_hand: bool) {
         if target.is_finite() {
-            self.pull = Some(Pull { target, time });
+            self.pull = Some(Pull {
+                target,
+                time,
+                by_hand,
+            });
         }
     }
 
@@ -70,7 +83,7 @@ impl Glide {
 
     /// The center `dt` seconds on from `center`.
     pub fn step(&mut self, center: Vec2, dt: f32) -> Vec2 {
-        let Some(Pull { target, time }) = self.pull else {
+        let Some(Pull { target, time, .. }) = self.pull else {
             return center;
         };
         if !dt.is_finite() || dt <= 0.0 {
@@ -145,6 +158,26 @@ mod tests {
         // A travel is given up where the view is.
         glide.focus_on(Vec2::new(40.0, 40.0));
         assert_eq!(glide.pan_origin(center), center);
+    }
+
+    #[test]
+    fn whoever_is_followed_stays_near_the_center_however_fast() {
+        for pace in [0.5, 1.0, 4.0, 8.0] {
+            let mut glide = Glide::default();
+            let (mut center, mut walker) = (Vec2::ZERO, Vec2::ZERO);
+            for _ in 0..240 {
+                walker.x += 2.2 * pace / 60.0;
+                glide.follow(walker, pace);
+                center = glide.step(center, 1.0 / 60.0);
+                let behind = walker.x - center.x;
+                assert!((0.0..1.5).contains(&behind), "{behind} behind at {pace}");
+            }
+            // Panned by hand: from where the view is, not from the walker.
+            assert_eq!(glide.pan_origin(center), center);
+            // It stopped: the view comes to rest on it.
+            glide.follow(walker, pace);
+            assert_eq!(run(&mut glide, center, 3.0, 1.0 / 60.0), walker);
+        }
     }
 
     #[test]

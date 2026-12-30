@@ -1,4 +1,5 @@
-//! Persisted user settings: the single source of truth for options shown in Settings.
+//! Persisted user settings: the single source of truth for options shown in Settings, and
+//! for the speed of the animations, set during a game.
 //!
 //! Stored as TOML in the per-user config directory:
 //! - Windows: `%APPDATA%\Disciples2Rust\settings.toml`
@@ -15,9 +16,14 @@
 //!   and Resolution Scale under `[display]`.
 //! - 2: brightness is 0–100 % (50 = unchanged); the fields above live where they are now.
 //!   Renamed graphics fields and values are read through serde aliases.
+//! - 3: the graphics options take effect. Until then the ones that add a look of their own
+//!   (sharpening, bloom, depth of field…) were stored as on without being drawn; they start
+//!   switched off.
 
 pub mod display;
+pub mod gameplay;
 pub mod graphics;
+pub mod quality;
 
 use std::path::{Path, PathBuf};
 
@@ -28,10 +34,11 @@ pub use display::{
     AspectRatio, BackgroundFrameRateLimit, DisplayInfo, DisplayMode, DisplaySettings,
     FrameRateLimit, MonitorInfo, VideoMode,
 };
+pub use gameplay::{AnimationSpeed, GameplaySettings};
 pub use graphics::{GraphicsOption, GraphicsSettings, Quality, ResolutionScale};
 
 /// Current file format version, written on save.
-pub const SETTINGS_VERSION: u32 = 2;
+pub const SETTINGS_VERSION: u32 = 3;
 const FILE_NAME: &str = "settings.toml";
 pub const MAX_VOLUME: u8 = 100;
 const DEFAULT_VOLUME: u8 = 50;
@@ -168,6 +175,7 @@ pub struct Settings {
     pub audio: AudioSettings,
     pub graphics: GraphicsSettings,
     pub display: DisplaySettings,
+    pub gameplay: GameplaySettings,
 }
 
 impl Default for Settings {
@@ -177,6 +185,7 @@ impl Default for Settings {
             audio: AudioSettings::default(),
             graphics: GraphicsSettings::default(),
             display: DisplaySettings::default(),
+            gameplay: GameplaySettings::default(),
         }
     }
 }
@@ -222,6 +231,7 @@ impl Settings {
             audio: settings.audio.clamped(),
             graphics: settings.graphics.sanitized(),
             display: settings.display.sanitized(),
+            gameplay: settings.gameplay.sanitized(),
         })
     }
 
@@ -245,6 +255,9 @@ impl Settings {
                 Some(old) => old.clamp(low, high) - low,
                 None => DisplaySettings::default().brightness,
             };
+        }
+        if self.version < 3 {
+            self.graphics = self.graphics.without_added_looks();
         }
     }
 
@@ -373,6 +386,7 @@ mod tests {
         let path = dir.join("nested").join(FILE_NAME);
         let mut settings = Settings::default();
         settings.audio.set(AudioChannel::Sfx, 73);
+        settings.gameplay.animation_speed = settings.gameplay.animation_speed.faster();
         settings.graphics.apply_preset(Quality::Ultra);
         settings.display.mode = DisplayMode::Fullscreen;
         settings.display.refresh_rate = 144_000;
@@ -418,6 +432,25 @@ mod tests {
     }
 
     #[test]
+    fn looks_nobody_saw_yet_start_switched_off() {
+        let text = |version: u32| {
+            format!(
+                "version = {version}\n[graphics]\nimage_sharpening = 50\nbloom = \"High\"\n\
+                 vignette = true\ndepth_of_field = true\nanti_aliasing = \"Taa\"\n\
+                 texture_quality = \"Ultra\"\nwater_quality = \"Ultra\"\n"
+            )
+        };
+        let old = parse(&text(2)).graphics;
+        assert_eq!(old, old.without_added_looks());
+        assert_eq!(old.anti_aliasing, AntiAliasing::Msaa);
+        assert_eq!(old.texture_quality, Quality::Ultra, "the levels stay");
+        // From version 3 on they are the player's.
+        let new = parse(&text(3)).graphics;
+        assert_eq!(new.image_sharpening, 50);
+        assert!(new.vignette && new.depth_of_field);
+    }
+
+    #[test]
     fn version_one_graphics_and_display_values_carry_over() {
         let text = "version = 1\n\
             [graphics]\nview_distance = \"Cinematic\"\nanti_aliasing = \"Medium\"\n\
@@ -428,7 +461,7 @@ mod tests {
         let settings = parse(text);
         let g = settings.graphics;
         assert_eq!(g.view_distance, Quality::Ultra);
-        assert_eq!(g.anti_aliasing, AntiAliasing::Smaa);
+        assert_eq!(g.anti_aliasing, AntiAliasing::Msaa);
         assert_eq!(g.shadow_quality, OptionalQuality::Ultra);
         assert_eq!(g.material_quality, Quality::Low);
         assert_eq!(g.terrain_quality, Quality::Medium);

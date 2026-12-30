@@ -1,13 +1,16 @@
-//! Graphics options: value types, the per-option settings, and the Overall presets.
+//! Graphics options: value types, the per-option settings, and the Overall presets. What each
+//! of them changes in the picture is told in [`quality`](super::quality).
 //!
-//! No 3D scene exists yet, so these values are stored and offered in the menu; the
-//! renderer reads them as the matching features are implemented. Options that depend on
-//! technology the engine does not have (upscalers) are shown but not selectable.
+//! What the game has nothing for yet (global illumination, reflections, water, light shafts,
+//! upscalers…) is no option here; the menu lists it as not supported.
 //!
-//! Overall Quality covers the options that scale cost with quality. Personal
-//! preferences and resolution controls (Resolution Scale, upscaling, sharpening, Dynamic
-//! Resolution, Depth of Field, Motion Blur, Color Grading, Vignette, Film Grain,
-//! Chromatic Aberration) keep their values when a preset is chosen.
+//! Overall Quality covers the options that scale cost with quality. Personal preferences and
+//! resolution controls (Resolution Scale, upscaling, sharpening, Dynamic Resolution, Bloom,
+//! Depth of Field, Motion Blur, Color Grading, Vignette, Film Grain, Chromatic Aberration)
+//! keep their values when a preset is chosen; they start switched off, so that the picture
+//! is as it was made until the player wants more.
+
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -74,7 +77,7 @@ impl From<Quality> for OptionalQuality {
     }
 }
 
-/// Off plus three levels (fog, volumetric fog, bloom).
+/// Off plus three levels (fog, bloom).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum EffectLevel {
     Off,
@@ -97,33 +100,40 @@ impl OptionValue for EffectLevel {
     }
 }
 
-/// Older files stored a quality level here; it maps to the method that level used.
+/// Older files stored a quality level here, or a method that never was one of the game's; they
+/// read as the nearest there is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AntiAliasing {
     Off,
+    /// Smoothed in the finished picture.
     #[serde(alias = "Low")]
     Fxaa,
-    #[serde(alias = "Medium")]
-    Smaa,
+    /// Drawn with four samples a pixel.
     #[default]
-    #[serde(alias = "High", alias = "Epic", alias = "Cinematic")]
-    Taa,
+    #[serde(
+        alias = "Smaa",
+        alias = "Taa",
+        alias = "Medium",
+        alias = "High",
+        alias = "Epic",
+        alias = "Cinematic"
+    )]
+    Msaa,
 }
 
 impl OptionValue for AntiAliasing {
-    const ALL: &'static [Self] = &[Self::Off, Self::Fxaa, Self::Smaa, Self::Taa];
+    const ALL: &'static [Self] = &[Self::Off, Self::Fxaa, Self::Msaa];
 
     fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
             Self::Fxaa => "FXAA",
-            Self::Smaa => "SMAA",
-            Self::Taa => "TAA",
+            Self::Msaa => "MSAA 4×",
         }
     }
 }
 
-/// Upscalers replace TAA rather than running on top of it.
+/// Upscalers would replace the smoothing of edges rather than run on top of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum UpscalingMethod {
     #[default]
@@ -184,6 +194,17 @@ pub enum DynamicResolutionTarget {
     #[default]
     Fps60,
     Fps120,
+}
+
+impl DynamicResolutionTarget {
+    /// How long a frame may take.
+    pub fn frame_time(self) -> Duration {
+        Duration::from_secs_f64(match self {
+            Self::Fps30 => 1.0 / 30.0,
+            Self::Fps60 => 1.0 / 60.0,
+            Self::Fps120 => 1.0 / 120.0,
+        })
+    }
 }
 
 impl OptionValue for DynamicResolutionTarget {
@@ -251,26 +272,6 @@ impl OptionValue for ShadowDistance {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum AmbientOcclusion {
-    Off,
-    #[default]
-    Ssao,
-    Gtao,
-}
-
-impl OptionValue for AmbientOcclusion {
-    const ALL: &'static [Self] = &[Self::Off, Self::Ssao, Self::Gtao];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Ssao => "SSAO",
-            Self::Gtao => "GTAO",
-        }
-    }
-}
-
 /// Percent of the output resolution the 3D scene renders at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -283,6 +284,11 @@ impl Default for ResolutionScale {
 }
 
 impl ResolutionScale {
+    /// As a share of the whole (0..=1).
+    pub fn share(self) -> f32 {
+        f32::from(self.0) / 100.0
+    }
+
     /// The nearest offered scale.
     pub fn snapped(self) -> Self {
         let wanted = self.0;
@@ -347,24 +353,14 @@ pub struct GraphicsSettings {
     #[serde(alias = "shadows")]
     pub shadow_quality: OptionalQuality,
     pub shadow_distance: ShadowDistance,
-    pub global_illumination: OptionalQuality,
-    pub ambient_occlusion: AmbientOcclusion,
     pub contact_shadows: bool,
-    // Reflections & Water.
-    #[serde(alias = "reflections")]
-    pub reflection_quality: OptionalQuality,
-    pub water_quality: Quality,
-    pub water_reflections: bool,
     // Atmosphere.
     pub fog_quality: EffectLevel,
-    pub volumetric_fog: EffectLevel,
-    pub light_shafts: bool,
     pub weather_effects_quality: Quality,
     // Effects & Particles.
     #[serde(alias = "effects")]
     pub effects_quality: Quality,
     pub particle_quality: Quality,
-    pub spell_effects_quality: Quality,
     pub particle_density: Quality,
     // Post Processing.
     #[serde(alias = "post_processing")]
@@ -385,14 +381,13 @@ impl Default for GraphicsSettings {
 }
 
 /// Picks the value for `level` from one entry per level (Low, Medium, High, Ultra).
-fn by_level<T: Copy>(level: Quality, values: [T; 4]) -> T {
+pub(super) fn by_level<T: Copy>(level: Quality, values: [T; 4]) -> T {
     values[level.index()]
 }
 
 impl GraphicsSettings {
     /// All options at the `level` preset; options outside presets get their defaults.
     pub fn preset(level: Quality) -> Self {
-        use AmbientOcclusion as Ao;
         use EffectLevel as Fx;
         use TextureFiltering as Tf;
         let optional = OptionalQuality::from(level);
@@ -403,14 +398,14 @@ impl GraphicsSettings {
                 level,
                 [
                     AntiAliasing::Fxaa,
-                    AntiAliasing::Smaa,
-                    AntiAliasing::Taa,
-                    AntiAliasing::Taa,
+                    AntiAliasing::Fxaa,
+                    AntiAliasing::Msaa,
+                    AntiAliasing::Msaa,
                 ],
             ),
             upscaling_method: UpscalingMethod::Off,
             upscaling_quality: UpscalingQuality::default(),
-            image_sharpening: 50,
+            image_sharpening: 0,
             dynamic_resolution: false,
             dynamic_resolution_target: DynamicResolutionTarget::default(),
             texture_quality: level,
@@ -439,30 +434,36 @@ impl GraphicsSettings {
                     ShadowDistance::Far,
                 ],
             ),
-            global_illumination: optional,
-            ambient_occlusion: by_level(level, [Ao::Off, Ao::Ssao, Ao::Ssao, Ao::Gtao]),
-            contact_shadows: by_level(level, [false, false, true, true]),
-            reflection_quality: optional,
-            water_quality: level,
-            water_reflections: by_level(level, [false, true, true, true]),
+            contact_shadows: true,
             fog_quality: by_level(level, [Fx::Low, Fx::Medium, Fx::High, Fx::High]),
-            volumetric_fog: by_level(level, [Fx::Off, Fx::Off, Fx::Medium, Fx::High]),
-            light_shafts: by_level(level, [false, false, true, true]),
             weather_effects_quality: level,
             effects_quality: level,
             particle_quality: level,
-            spell_effects_quality: level,
             particle_density: level,
             post_processing_quality: level,
-            bloom: by_level(level, [Fx::Low, Fx::Medium, Fx::High, Fx::High]),
-            depth_of_field: true,
-            color_grading: true,
-            vignette: true,
-            // Off by default so the map and textures stay crisp.
+            bloom: Fx::Off,
+            depth_of_field: false,
             motion_blur: false,
+            color_grading: false,
+            vignette: false,
             film_grain: false,
             chromatic_aberration: false,
         }
+    }
+
+    /// Switches off what changes the look of the picture rather than its quality: before
+    /// format version 3 it was stored as switched on, but nothing of it was drawn.
+    pub(super) fn without_added_looks(mut self) -> Self {
+        let plain = Self::default();
+        self.image_sharpening = plain.image_sharpening;
+        self.bloom = plain.bloom;
+        self.depth_of_field = plain.depth_of_field;
+        self.motion_blur = plain.motion_blur;
+        self.color_grading = plain.color_grading;
+        self.vignette = plain.vignette;
+        self.film_grain = plain.film_grain;
+        self.chromatic_aberration = plain.chromatic_aberration;
+        self
     }
 
     /// The preset every preset-controlled option matches; `None` means "Custom".
@@ -530,19 +531,11 @@ pub enum GraphicsOption {
     VegetationDensity,
     ShadowQuality,
     ShadowDistance,
-    GlobalIllumination,
-    AmbientOcclusion,
     ContactShadows,
-    ReflectionQuality,
-    WaterQuality,
-    WaterReflections,
     FogQuality,
-    VolumetricFog,
-    LightShafts,
     WeatherEffectsQuality,
     EffectsQuality,
     ParticleQuality,
-    SpellEffectsQuality,
     ParticleDensity,
     PostProcessingQuality,
     Bloom,
@@ -595,7 +588,7 @@ impl<T: OptionValue> Slot for T {
 }
 
 impl GraphicsOption {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 31] = [
         Self::ViewDistance,
         Self::ResolutionScale,
         Self::AntiAliasing,
@@ -613,19 +606,11 @@ impl GraphicsOption {
         Self::VegetationDensity,
         Self::ShadowQuality,
         Self::ShadowDistance,
-        Self::GlobalIllumination,
-        Self::AmbientOcclusion,
         Self::ContactShadows,
-        Self::ReflectionQuality,
-        Self::WaterQuality,
-        Self::WaterReflections,
         Self::FogQuality,
-        Self::VolumetricFog,
-        Self::LightShafts,
         Self::WeatherEffectsQuality,
         Self::EffectsQuality,
         Self::ParticleQuality,
-        Self::SpellEffectsQuality,
         Self::ParticleDensity,
         Self::PostProcessingQuality,
         Self::Bloom,
@@ -656,19 +641,11 @@ impl GraphicsOption {
             Self::VegetationDensity => "Vegetation Density",
             Self::ShadowQuality => "Shadow Quality",
             Self::ShadowDistance => "Shadow Distance",
-            Self::GlobalIllumination => "Global Illumination",
-            Self::AmbientOcclusion => "Ambient Occlusion",
             Self::ContactShadows => "Contact Shadows",
-            Self::ReflectionQuality => "Reflection Quality",
-            Self::WaterQuality => "Water Quality",
-            Self::WaterReflections => "Water Reflections",
             Self::FogQuality => "Fog Quality",
-            Self::VolumetricFog => "Volumetric Fog",
-            Self::LightShafts => "Light Shafts",
             Self::WeatherEffectsQuality => "Weather Effects Quality",
             Self::EffectsQuality => "Effects Quality",
             Self::ParticleQuality => "Particle Quality",
-            Self::SpellEffectsQuality => "Spell Effects Quality",
             Self::ParticleDensity => "Particle Density",
             Self::PostProcessingQuality => "Post Processing Quality",
             Self::Bloom => "Bloom",
@@ -690,6 +667,7 @@ impl GraphicsOption {
                 | Self::UpscalingQuality
                 | Self::DynamicResolution
                 | Self::DynamicResolutionTarget
+                | Self::Bloom
                 | Self::DepthOfField
                 | Self::MotionBlur
                 | Self::ColorGrading
@@ -706,7 +684,8 @@ impl GraphicsOption {
 
     /// Whether the value can be changed now. The manual Resolution Scale is locked
     /// while an upscaler or Dynamic Resolution controls the scale; the upscaler list is
-    /// locked while the engine supports none.
+    /// locked while the engine supports none; and what only tunes something that is switched
+    /// off waits for it.
     pub fn is_active(self, g: &GraphicsSettings) -> bool {
         match self {
             Self::ResolutionScale => {
@@ -714,6 +693,8 @@ impl GraphicsOption {
             }
             Self::UpscalingMethod => UpscalingMethod::SUPPORTED.len() > 1,
             Self::DynamicResolutionTarget => g.dynamic_resolution,
+            Self::ShadowDistance | Self::ContactShadows => g.shadow_quality != OptionalQuality::Off,
+            Self::PostProcessingQuality => g.blurs_anything(),
             _ => true,
         }
     }
@@ -737,19 +718,11 @@ impl GraphicsOption {
             Self::VegetationDensity => &mut g.vegetation_density,
             Self::ShadowQuality => &mut g.shadow_quality,
             Self::ShadowDistance => &mut g.shadow_distance,
-            Self::GlobalIllumination => &mut g.global_illumination,
-            Self::AmbientOcclusion => &mut g.ambient_occlusion,
             Self::ContactShadows => &mut g.contact_shadows,
-            Self::ReflectionQuality => &mut g.reflection_quality,
-            Self::WaterQuality => &mut g.water_quality,
-            Self::WaterReflections => &mut g.water_reflections,
             Self::FogQuality => &mut g.fog_quality,
-            Self::VolumetricFog => &mut g.volumetric_fog,
-            Self::LightShafts => &mut g.light_shafts,
             Self::WeatherEffectsQuality => &mut g.weather_effects_quality,
             Self::EffectsQuality => &mut g.effects_quality,
             Self::ParticleQuality => &mut g.particle_quality,
-            Self::SpellEffectsQuality => &mut g.spell_effects_quality,
             Self::ParticleDensity => &mut g.particle_density,
             Self::PostProcessingQuality => &mut g.post_processing_quality,
             Self::Bloom => &mut g.bloom,
@@ -793,7 +766,7 @@ mod tests {
     fn default_is_the_high_preset() {
         let graphics = GraphicsSettings::default();
         assert_eq!(graphics.overall(), Some(Quality::High));
-        assert!(!graphics.motion_blur && !graphics.film_grain && !graphics.chromatic_aberration);
+        assert_eq!(graphics, graphics.without_added_looks());
         assert_eq!(graphics.resolution_scale, ResolutionScale(100));
         assert_eq!(graphics.upscaling_method, UpscalingMethod::Off);
     }
@@ -862,6 +835,15 @@ mod tests {
         graphics.dynamic_resolution = true;
         assert!(!GraphicsOption::ResolutionScale.is_active(&graphics));
         assert!(GraphicsOption::DynamicResolutionTarget.is_active(&graphics));
+
+        assert!(GraphicsOption::ContactShadows.is_active(&graphics));
+        graphics.shadow_quality = OptionalQuality::Off;
+        assert!(!GraphicsOption::ContactShadows.is_active(&graphics));
+        assert!(!GraphicsOption::ShadowDistance.is_active(&graphics));
+
+        assert!(!GraphicsOption::PostProcessingQuality.is_active(&graphics));
+        graphics.bloom = EffectLevel::Low;
+        assert!(GraphicsOption::PostProcessingQuality.is_active(&graphics));
     }
 
     #[test]
@@ -882,6 +864,6 @@ mod tests {
     fn preset_option_count_matches_the_flags() {
         let counted = GraphicsOption::ALL.iter().filter(|o| o.in_preset()).count();
         assert_eq!(PRESET_OPTION_COUNT, counted);
-        assert_eq!(counted, 28);
+        assert_eq!(counted, 19);
     }
 }

@@ -68,6 +68,10 @@
 // one of the ground around the view shows, drawn at rest and as a pan goes on: twice as much of it each way in as
 // many pixels, so as sharp as the screen when the camera has zoomed out that far.
 //
+// Quality: the values marked `override` are the look in full; the pipeline is made with
+// less of it for weaker graphics cards (see `SceneQuality` in
+// src/engine/render/scene_quality.rs).
+//
 // Spaces: each plane has its (u, v) along two world axes and its up along the third:
 // the ground plane (x, z; up y), the x plane (z, y; up x), the z plane (x, y; up z). A
 // normal map's (x, y) point along +u and up the image (-v); in (u, v, up) terms that is
@@ -96,14 +100,17 @@ const LOW_SIGHT: f32 = 3.0;
 const LOW_PIXEL: f32 = 1.75;
 // Most steps along the line of sight and towards the sun, the pixels a step spans (where
 // between two of them the surface is met is told by their heights, so finer ones cost much
-// and show nothing more), how dark a shadow is, and how sharp its edge.
+// and show nothing more; 0: the ground is flat as a picture), how dark a shadow is, and how
+// sharp its edge. There are shadows from this many pixels a tile on.
 const MARCH_STEPS: f32 = 20.0;
-const SHADOW_STEPS: f32 = 7.0;
-const STEP_PIXELS: f32 = 3.0;
+override SHADOW_STEPS: f32 = 7.0;
+override STEP_PIXELS: f32 = 3.0;
+override SHADOWS_FROM: f32 = 0.0;
 const SHADOW_DEPTH: f32 = 0.8;
 const SHADOW_SHARPNESS: f32 = 7.0;
 // The fine texture fades in between these many pixels a tile; how much it tilts the
-// normals, and the tiles one repeat of it covers.
+// normals, and the tiles one repeat of it covers. FINE: how much of it there is at all.
+override FINE: f32 = 1.0;
 const FINE_FROM: f32 = 90.0;
 const FINE_FULL: f32 = 260.0;
 const FINE_SLOPE: f32 = 0.8;
@@ -566,7 +573,7 @@ fn sample_layer(
         frame.light_from_world[2].xyz,
     )) * frame.light.xyz;
     let sunward = light.xz / max(light.y, 0.2);
-    if (deep && depth > 0.0) {
+    if (deep && depth > 0.0 && STEP_PIXELS > 0.0) {
         let texels = f32(textureDimensions(normals).x);
         let lod = max(log2(strip / size * texels), 0.0);
         // Seen from beside, the line of sight would run a tile and more through the layer, in
@@ -579,8 +586,14 @@ fn sample_layer(
             let steps = clamp(ceil(across / STEP_PIXELS), 2.0, MARCH_STEPS);
             let hit = march(layer, tiles, uv, lod, eye / size, steps);
             uv += hit.xy;
-            let toward = clamp(ceil(length(to_sun) / strip / STEP_PIXELS), 2.0, SHADOW_STEPS);
-            sun = sunlit(layer, tiles, uv, hit.z, lod, to_sun / size, toward);
+            // They come in over a little of the way up to where all of them are.
+            let shadowed =
+                saturate((1.0 / pixel - SHADOWS_FROM * 0.8) / max(SHADOWS_FROM * 0.2, 1e-3));
+            if (SHADOW_STEPS > 0.0 && shadowed > 0.0) {
+                let toward = clamp(ceil(length(to_sun) / strip / STEP_PIXELS), 2.0, SHADOW_STEPS);
+                sun = sunlit(layer, tiles, uv, hit.z, lod, to_sun / size, toward);
+                sun = mix(1.0, sun, shadowed);
+            }
         }
     }
     var a = Tap(vec4<f32>(0.0), vec4<f32>(0.0));
@@ -602,7 +615,7 @@ fn sample_layer(
     var slope = normal.xy;
     let strength = detail.layers[layer].w;
     let shine = color.a * f32(strength > 0.0);
-    let close = smoothstep(FINE_FROM, FINE_FULL, 1.0 / pixel) * detail.params.w;
+    let close = smoothstep(FINE_FROM, FINE_FULL, 1.0 / pixel) * detail.params.w * FINE;
     if (close > 0.0) {
         let spot = uv * size;
         let grain = textureSampleGrad(
@@ -816,6 +829,13 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 // the windy spells they come in (see `windy_spell`);
 // the banks of mist (tiles across), their drift (tiles a second) and the seconds in which
 // they form and dissolve.
+//
+// How much of it all there is: of the lava's motions (1: it brightens and dims; 2: the skin
+// drifts too; 3: and the surges run), of the snow on the wind (1: its wisps; 2: the finest of
+// them too), and of the sizes the mist's banks are made of (1 to 3). 0: none.
+override LAVA: i32 = 3;
+override POWDER: i32 = 2;
+override MIST: i32 = 3;
 const LAVA_SPOT: f32 = 1.6;
 const LAVA_TIME: f32 = 3.4;
 const LAVA_FLOW: f32 = 0.16;
@@ -879,16 +899,24 @@ fn lava_heat(at: vec2<f32>, t: f32) -> f32 {
     let run = at + bend * 1.6;
     let way = vec2<f32>(0.8, 0.6);
     let gone = way * (t * LAVA_FLOW);
-    let skin = value_noise((run - gone) / LAVA_SKIN, 77u) * 0.62
-        + value_noise((run - gone * 1.7) / (LAVA_SKIN * 0.45), 78u) * 0.38;
     let spot = moving_noise(at / LAVA_SPOT, t / LAVA_TIME, 71u);
     let calm = 0.45 + 0.70 * smoothstep(0.2, 0.75, spot);
+    if (LAVA < 2) {
+        // As bright as it is under its skin on the whole.
+        return calm * 0.75;
+    }
+    let skin = value_noise((run - gone) / LAVA_SKIN, 77u) * 0.62
+        + value_noise((run - gone * 1.7) / (LAVA_SKIN * 0.45), 78u) * 0.38;
+    let drifts = calm * (0.30 + 0.95 * smoothstep(0.30, 0.60, skin));
+    if (LAVA < 3) {
+        return max(drifts, 0.1);
+    }
     // A surge: a bright front with a long fading tail, let through only here and there.
     let along = dot(run, way) / LAVA_SURGE - t * (LAVA_FLOW * 4.5 / LAVA_SURGE);
     let phase = fract(along + value_noise(at / 1.3, 79u) * 0.8);
     let front = smoothstep(0.55, 0.93, phase) * (1.0 - smoothstep(0.93, 1.0, phase));
     let open = smoothstep(0.5, 0.7, moving_noise(at / 4.5, t / 9.0, 80u));
-    return max(calm * (0.30 + 0.95 * smoothstep(0.30, 0.60, skin)) + 0.9 * front * open, 0.1);
+    return max(drifts + 0.9 * front * open, 0.1);
 }
 
 /// The ground's look `ground` at `at` (world x, z), `shine` of it shining by itself, with
@@ -897,7 +925,7 @@ fn lava_heat(at: vec2<f32>, t: f32) -> f32 {
 fn alive(ground: vec3<f32>, at: vec2<f32>, shine: f32) -> vec3<f32> {
     var seen = ground;
     let t = frame.wind.z;
-    if (shine > 0.01) {
+    if (shine > 0.01 && LAVA > 0) {
         let heat = lava_heat(at, t);
         // What cools grows redder as well as darker, what heats up yellower.
         seen *= mix(vec3<f32>(1.0), pow(vec3<f32>(heat), vec3<f32>(0.8, 1.5, 1.9)), shine);
@@ -910,7 +938,7 @@ fn alive(ground: vec3<f32>, at: vec2<f32>, shine: f32) -> vec3<f32> {
         seen *= mix(vec3<f32>(1.0), STORM_SHADE, storm);
     }
     let drift = dot(low, detail.drifts[0]) + dot(high, detail.drifts[1]);
-    if (drift > 0.01) {
+    if (drift > 0.01 && POWDER > 0) {
         // Along the wind and across it, the wisps snaking a little.
         let along = dot(at, frame.wind.xy);
         let across = dot(at, vec2<f32>(-frame.wind.y, frame.wind.x));
@@ -922,18 +950,29 @@ fn alive(ground: vec3<f32>, at: vec2<f32>, shine: f32) -> vec3<f32> {
         );
         let snake = (value_noise(vec2<f32>(blown * 0.6, across * 0.5), 83u) - 0.5) * 0.9;
         let wisp = value_noise(vec2<f32>(along - t * GUST_SPEED * 1.7, across + snake) / WISP, 85u);
-        let fine = value_noise(vec2<f32>(along - t * GUST_SPEED * 2.1, across + snake) / (WISP * 0.45), 87u);
+        var fine = wisp;
+        if (POWDER > 1) {
+            let run = vec2<f32>(along - t * GUST_SPEED * 2.1, across + snake);
+            fine = value_noise(run / (WISP * 0.45), 87u);
+        }
         // On the snow itself a gust shows by the soft shade that runs between its wisps.
         seen *= 1.0 - POWDER_SHADE * min(drift, 1.0) * gust * smoothstep(0.65, 0.25, wisp);
         let powder = gust * smoothstep(0.45, 0.95, wisp * 0.7 + fine * 0.3);
         seen = mix(seen, SNOW_POWDER, clamp(powder * drift, 0.0, 1.0) * POWDER_COVER);
     }
     let mist = dot(low, detail.mists[0]) + dot(high, detail.mists[1]);
-    if (mist > 0.01) {
+    if (mist > 0.01 && MIST > 0) {
         let p = at - frame.wind.xy * (t * MIST_SPEED);
-        let bank = moving_noise(p / MIST_SPAN, t / MIST_TIME, 91u) * 0.62
-            + moving_noise(p / (MIST_SPAN * 0.42), t / (MIST_TIME * 0.7), 93u) * 0.26
-            + moving_noise(p / (MIST_SPAN * 0.17), t / (MIST_TIME * 0.5), 95u) * 0.12;
+        // What is left out is even, as thick as it is on the whole.
+        var bank = moving_noise(p / MIST_SPAN, t / MIST_TIME, 91u) * 0.62 + 0.19;
+        if (MIST > 1) {
+            let finer = moving_noise(p / (MIST_SPAN * 0.42), t / (MIST_TIME * 0.7), 93u);
+            bank += (finer - 0.5) * 0.26;
+        }
+        if (MIST > 2) {
+            let finest = moving_noise(p / (MIST_SPAN * 0.17), t / (MIST_TIME * 0.5), 95u);
+            bank += (finest - 0.5) * 0.12;
+        }
         // It parts round what stands on the ground: over their shadows things would float.
         let clear = textureSampleLevel(shade, map_sampler, map_uv, 0.0).r;
         let lies = smoothstep(0.46, 0.78, bank) * mist * clear * clear;

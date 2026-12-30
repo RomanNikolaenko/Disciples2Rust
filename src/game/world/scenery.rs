@@ -1,5 +1,6 @@
 //! The map's scenery: the ground, the props (plants, rocks, bones…) standing on it, and the
-//! frame around the tile under the pointer.
+//! frame around the tile under the pointer. How much of it there is follows the graphics
+//! options (see [`SceneryDetail`]).
 //!
 //! What the lands and the props are is data shared by all maps (see [`Landscape`]); which
 //! land each tile is and what stands where by hand, the map's file (see [`WorldMap`]). From
@@ -41,6 +42,7 @@ use crate::engine::render::scene_renderer::{
     SceneRenderer, SceneView, Snowstorm,
 };
 use crate::engine::scene::iso_camera::IsoCamera;
+use crate::game::settings::quality::SceneryDetail;
 
 /// Model meters per map tile.
 pub(crate) const METERS_PER_TILE: f32 = 6.0;
@@ -65,8 +67,6 @@ const THIN_SHARE: f32 = 0.4;
 /// How many tiles a side the piece of ground is that tells how high a patch noise has to be
 /// to cover a given share (see [`Patches`]).
 const PATCH_SAMPLE: usize = 48;
-/// Texels per tile of the contact shadows (fewer on a map too large for the GPU).
-const SHADE_TEXELS: usize = 32;
 /// How much darker the ground is at the foot of what is dug into it, and between which shares
 /// of the shadow's radius, from its middle, that lifts.
 const FOOT_SHADE: f32 = 0.55;
@@ -290,7 +290,7 @@ impl Prop {
 /// Copies of one kind.
 struct Batch {
     model: ModelId,
-    /// See [`PropKind::far`].
+    /// See [`PropKind::far`]; nearer as the graphics options have it.
     far: Vec<(ModelId, f32)>,
     props: Vec<Prop>,
 }
@@ -355,6 +355,8 @@ pub struct Scenery {
     relief: Relief,
     /// See [`painted_terrain`].
     painted: RgbaImage,
+    /// The share of a snowstorm's flakes that fly.
+    flakes: f32,
     /// Seconds the wind has blown, starting over every [`WIND_CYCLE`].
     wind_time: f32,
     snowstorms: Option<Snowstorms>,
@@ -367,6 +369,7 @@ impl Scenery {
     pub fn new(
         map: &WorldMap,
         landscape: &Landscape,
+        detail: &SceneryDetail,
         assets_dir: &Path,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -378,7 +381,7 @@ impl Scenery {
         let map_size = Vec2::new(terrain.width() as f32, terrain.height() as f32);
         let mut clear = map.taken_tiles();
         clear.extend_from_slice(&map.bare);
-        let mut placements = place(terrain, map.seed, &clear, landscape);
+        let mut placements = place(terrain, map.seed, &clear, landscape, detail);
         placements.extend(map.props.iter().flat_map(|prop| dressed(prop, landscape)));
         placements.retain(|placement| {
             let inside = placement.position.min(map_size - placement.position);
@@ -429,10 +432,15 @@ impl Scenery {
             let Some((model, id)) = load(&config.model, config) else {
                 continue;
             };
+            let nearer = if config.sway > 0.0 {
+                detail.plants_nearer
+            } else {
+                detail.things_nearer
+            };
             let far = config
                 .far
                 .iter()
-                .filter_map(|(file, below)| load(file, config).map(|(_, id)| (id, *below)))
+                .filter_map(|(file, below)| load(file, config).map(|(_, id)| (id, below * nearer)))
                 .collect();
             // Swaying kinds bend about their base, the model standing on its origin;
             // their top's height (model units) scales the bend.
@@ -491,14 +499,19 @@ impl Scenery {
             // One texture holds the whole map's.
             let longest = terrain.width().max(terrain.height()).max(1);
             let most = device.limits().max_texture_dimension_2d as usize;
-            let texels = SHADE_TEXELS.min(most / longest).max(1);
-            let [width, height] = [terrain.width(), terrain.height()].map(|t| (t * texels) as u32);
-            let cast = Shade::new(width, height, map_size, &standing);
+            let cast = detail.shade_texels.map(|texels| {
+                // (Fewer on a map too large for the GPU.)
+                let texels = texels.min(most / longest).max(1);
+                let sides = [terrain.width(), terrain.height()];
+                let [width, height] = sides.map(|tiles| (tiles * texels) as u32);
+                Shade::new(width, height, map_size, &standing)
+            });
+            let unshaded = RgbaImage::solid(1, 1, [255; 4]);
             let mut built = GroundWeights::new(terrain, map.seed, &landscape.ground, land_map);
             if let Some(colors) = set_ground_surfaces(
                 &landscape.ground,
                 &built.images,
-                &cast.image,
+                cast.as_ref().map_or(&unshaded, |cast| &cast.image),
                 assets_dir,
                 device,
                 queue,
@@ -506,7 +519,7 @@ impl Scenery {
             ) {
                 built.colors = colors;
                 weights = Some(built);
-                shade = Some(cast);
+                shade = cast;
             }
         }
         let ground = match ground_model(&relief, map_size, painted.clone())
@@ -536,6 +549,7 @@ impl Scenery {
             map_size,
             relief,
             painted,
+            flakes: detail.flakes,
             wind_time: 0.0,
             snowstorms: landscape.snowstorms.clone().map(|rules| {
                 // Other places each time the map is opened.
@@ -777,7 +791,7 @@ impl Scenery {
             radius: storm.radius,
             strength: storm.strength(),
             age: storm.age,
-            flakes: (tiles * snowstorms.rules().flakes).min(MAX_FLAKES) as u32,
+            flakes: (tiles * snowstorms.rules().flakes * self.flakes).min(MAX_FLAKES) as u32,
             zoom,
         })
     }
@@ -851,19 +865,33 @@ impl Patches {
 
 /// What grows by itself on `map`: each rule of `landscape` on each tile of its terrain but
 /// those of `clear`, decided by a hash of the tile, the rule's places and the map's `seed`.
-/// Every land's plants are placed on every tile; those of its own land stand.
+/// Every land's plants are placed on every tile; those of its own land stand. `detail` says
+/// what share of them there is, the rest always in the same places; what covers a tile like
+/// a lawn is there whole.
 fn place(
     map: &TerrainMap,
     seed: u32,
     clear: &[(usize, usize)],
     landscape: &Landscape,
+    detail: &SceneryDetail,
 ) -> Vec<Placement> {
     let kinds = &landscape.kinds;
-    let rules: Vec<(&Rule, u32, Patches)> = (landscape.rules.iter())
+    // Plants stand where something sways on any land: on another they are dead and still.
+    let sways = |rule: &Rule| (rule.kinds.iter()).any(|&kind| kinds[kind].sway > 0.0);
+    let plants =
+        |places: u32| (landscape.rules.iter()).any(|rule| rule.places == places && sways(rule));
+    let rules: Vec<(&Rule, u32, Patches, f32)> = (landscape.rules.iter())
         .map(|rule| {
             let places = on_map(rule.places, seed);
             let patches = Patches::new(rule.cover, rule.patch, rule.edge, places);
-            (rule, places, patches)
+            let share = if rule.even {
+                1.0
+            } else if plants(rule.places) {
+                detail.vegetation
+            } else {
+                detail.objects
+            };
+            (rule, places, patches, share)
         })
         .collect();
     let mut out = Vec::new();
@@ -875,7 +903,7 @@ fn place(
             let Some(terrain) = map.get(x, y) else {
                 continue;
             };
-            for (rule, places, patches) in &rules {
+            for (rule, places, patches, share) in &rules {
                 if rule.terrain != terrain {
                     continue;
                 }
@@ -894,6 +922,10 @@ fn place(
                 };
                 for copy in 0..copies {
                     let n = 10 + copy * 10;
+                    // (Never quite 1, so a whole share leaves nothing out.)
+                    if h(n + 9) * 0.999 >= *share {
+                        continue;
+                    }
                     let shake = Vec2::new(h(n) - 0.5, h(n + 1) - 0.5) * rule.spread;
                     let from_middle = if rule.even {
                         // Its own cell of the tile, shaken within it.
@@ -1679,6 +1711,8 @@ fn ground_model(relief: &Relief, map_size: Vec2, image: RgbaImage) -> Result<Ski
 mod tests {
     use super::super::data;
     use super::*;
+    use crate::engine::render::scene_quality::SceneQuality;
+    use crate::game::settings::GraphicsSettings;
 
     const GRASS_AND_SOIL: &str = r#"
 [[land.ground]]
@@ -2083,6 +2117,47 @@ shadow = 0.4
 
     /// Two lands: nothing grows on the first, a bush in the middle of every tile of the
     /// second, as `lines` say.
+    /// All of what [`super::place`] places.
+    fn place(
+        map: &TerrainMap,
+        seed: u32,
+        clear: &[(usize, usize)],
+        landscape: &Landscape,
+    ) -> Vec<Placement> {
+        super::place(map, seed, clear, landscape, &SceneryDetail::default())
+    }
+
+    #[test]
+    fn with_less_detail_some_of_the_same_props_stay() {
+        let map = plains(30);
+        let some = |landscape: &Landscape, vegetation: f32, objects: f32| {
+            let detail = SceneryDetail {
+                vegetation,
+                objects,
+                ..SceneryDetail::default()
+            };
+            super::place(&map, 3, &[], landscape, &detail)
+        };
+        // Bushes are plants if they sway: then only the plants' share is theirs.
+        let still = bushes_in_the_east("per_tile = 4");
+        let mut swaying = still.clone();
+        swaying.kinds[0].sway = 0.2;
+        for (landscape, half, others) in [
+            (&still, [1.0, 0.5], [0.1, 1.0]),
+            (&swaying, [0.5, 1.0], [1.0, 0.1]),
+        ] {
+            let all = place(&map, 3, &[], landscape);
+            let half = some(landscape, half[0], half[1]);
+            let share = half.len() as f32 / all.len() as f32;
+            assert!((0.45..0.55).contains(&share), "{share}");
+            assert!(half.iter().all(|placement| all.contains(placement)));
+            assert_eq!(some(landscape, others[0], others[1]), all);
+        }
+        // A lawn has no gaps.
+        let lawn = bushes_in_the_east("per_tile = 4\neven = true");
+        assert_eq!(some(&lawn, 0.2, 0.2), place(&map, 3, &[], &lawn));
+    }
+
     fn bushes_in_the_east(lines: &str) -> Landscape {
         let bushes = format!(
             "[[land.grows]]\nplaces = \"bushes\"\nkinds = [\"bush\"]\nchance = 1.0\n{lines}"
@@ -2164,6 +2239,7 @@ shadow = 0.4
             map_size: Vec2::splat(24.0),
             relief: Relief::flat(24, 24),
             painted: RgbaImage::solid(1, 1, [0; 4]),
+            flakes: 1.0,
             wind_time: 0.0,
             snowstorms: None,
         };
@@ -2406,7 +2482,7 @@ shadow = 0.4
         }))
         .unwrap();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let mut scene = SceneRenderer::new(&device, &queue, format, 1);
+        let mut scene = SceneRenderer::new(&device, &queue, format, SceneQuality::default());
         let model = |count: u32| {
             let vertex = |i: u32| flat_vertex(Vec3::splat(i as f32), [1.0; 3], [0.0; 2], 0.0);
             flat_model((0..count).map(vertex).collect(), (0..count).collect(), None).unwrap()
@@ -2435,8 +2511,8 @@ shadow = 0.4
     /// `GROUND_SHOTS="start,24,24,42" cargo test --release ground_to_pictures -- --ignored
     /// --nocapture`. Each shot is `name,x,y,zoom[,yaw degrees[,seconds]]` (the wind's
     /// clock), split by `;`; the pictures go to `GROUND_OUT` (the temporary folder
-    /// without it), `GROUND_WIDTH` pixels wide with `GROUND_SAMPLES` samples each (1920 and
-    /// 4 without them). With `GROUND_MOVES` set it also times the view zooming in and out
+    /// without it), `GROUND_WIDTH` pixels wide (1920 without it) with the graphics options
+    /// `GROUND_GRAPHICS` (see [`GraphicsSettings::from_env`]). With `GROUND_MOVES` set it also times the view zooming in and out
     /// by a few notches of the wheel, turning and panning from there, and draws frames of
     /// each as it moves (`<name>_<movement><frame>`). `GROUND_MAP` is another map's file to draw.
     #[test]
@@ -2451,7 +2527,8 @@ shadow = 0.4
         };
         let width = number("GROUND_WIDTH", 1920);
         let size = [width, width * 9 / 16];
-        let samples = number("GROUND_SAMPLES", 4);
+        let graphics = GraphicsSettings::from_env("GROUND_GRAPHICS");
+        let quality = graphics.scene_quality(true);
         let instance = wgpu::Instance::default();
         let options = wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -2464,8 +2541,9 @@ shadow = 0.4
             &device,
             &queue,
             wgpu::TextureFormat::Rgba8UnormSrgb,
-            samples,
+            quality,
         );
+        scene.set_scale(graphics.resolution_scale.share());
         scene.ensure_target(&device, size);
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
         // As the files are now, not as they were when this was built.
@@ -2477,7 +2555,15 @@ shadow = 0.4
             std::path::PathBuf::from,
         );
         let map = WorldMap::load(&file, &landscape).unwrap_or_else(|problem| panic!("{problem}"));
-        let mut scenery = Scenery::new(&map, &landscape, &assets, &device, &queue, &mut scene);
+        let mut scenery = Scenery::new(
+            &map,
+            &landscape,
+            &graphics.scenery_detail(),
+            &assets,
+            &device,
+            &queue,
+            &mut scene,
+        );
         let out = std::env::var_os("GROUND_OUT")
             .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
         let shots = std::env::var("GROUND_SHOTS").unwrap_or_else(|_| "start,24,24,42".into());
@@ -2493,6 +2579,7 @@ shadow = 0.4
             // The eighth number: how steeply it looks down, degrees.
             camera.set_pitch(at(7, camera.pitch().to_degrees()).to_radians());
             camera.look_at(Vec2::new(at(0, 24.0), at(1, 24.0)));
+            camera.set_grid(scene.grid(size));
             scenery.wind_time = at(4, 10.0);
             // The sixth number: the age of a snowstorm in the middle of the picture; and
             // its radius.
@@ -2551,6 +2638,7 @@ shadow = 0.4
                 let mut heading = camera;
                 const FRAMES: usize = 40;
                 for index in 0..FRAMES {
+                    let before = camera;
                     // Four notches or strokes, each eased towards as the map's screen does.
                     let stroke = index % 4 == 0 && index < 16;
                     match movement {
@@ -2569,6 +2657,7 @@ shadow = 0.4
                     let mut frame = SceneFrame::default();
                     scenery.draw(&camera, &mut frame);
                     frame.heading = (movement != "pan").then(|| Scenery::seen_by(&heading));
+                    frame.view.ground_since = camera.ground_since(&before);
                     let took = render(&mut scene, &frame);
                     (total, worst) = (total + took, worst.max(took));
                     if matches!(index, 4 | 10 | 16) {

@@ -21,11 +21,11 @@
 //! Texts follow the applied interface language (Display Language): changing it in the
 //! draft switches the menus on Apply, like every other setting.
 //!
-//! What takes effect now: display mode, monitor, resolution, refresh rate (exclusive
-//! fullscreen), V-Sync, the frame rate limits, the FPS counter, brightness, gamma and the
-//! HUD scale. Audio volumes, Aspect Ratio and the graphics options are stored for the
-//! audio playback and the 3D scene that are still to come. HDR is listed as not
-//! supported, and the upscaler list stays at Off until an upscaler is implemented.
+//! What takes effect when: display changes at once, the graphics options as a game is opened
+//! (this screen opens only from the main menu, so always before the player sees the map
+//! again). Audio volumes and Aspect Ratio are stored for what is still to come. What the
+//! game has nothing for is listed as not supported, and the upscaler list stays at Off until
+//! an upscaler is implemented.
 
 use std::time::{Duration, Instant};
 
@@ -587,13 +587,13 @@ const GRAPHICS_BASIC_ROWS: [RowDef; 26] = {
         RowDef::Heading("Lighting & Shadows"),
         graphics(G::ShadowQuality),
         graphics(G::ShadowDistance),
-        graphics(G::GlobalIllumination),
-        graphics(G::AmbientOcclusion),
+        RowDef::Unavailable("Global Illumination"),
+        RowDef::Unavailable("Ambient Occlusion"),
         graphics(G::ContactShadows),
         RowDef::Heading("Effects & Particles"),
         graphics(G::EffectsQuality),
         graphics(G::ParticleQuality),
-        graphics(G::SpellEffectsQuality),
+        RowDef::Unavailable("Spell Effects Quality"),
         graphics(G::ParticleDensity),
     ]
 };
@@ -608,13 +608,13 @@ const GRAPHICS_ADVANCED_ROWS: [RowDef; 24] = {
         graphics(G::ObjectDetail),
         graphics(G::VegetationDensity),
         RowDef::Heading("Reflections & Water"),
-        graphics(G::ReflectionQuality),
-        graphics(G::WaterQuality),
-        graphics(G::WaterReflections),
+        RowDef::Unavailable("Reflection Quality"),
+        RowDef::Unavailable("Water Quality"),
+        RowDef::Unavailable("Water Reflections"),
         RowDef::Heading("Atmosphere"),
         graphics(G::FogQuality),
-        graphics(G::VolumetricFog),
-        graphics(G::LightShafts),
+        RowDef::Unavailable("Volumetric Fog"),
+        RowDef::Unavailable("Light Shafts"),
         graphics(G::WeatherEffectsQuality),
         RowDef::Heading("Post Processing"),
         graphics(G::PostProcessingQuality),
@@ -1212,6 +1212,8 @@ impl SettingsScreen {
     /// Settings were changed outside this screen (e.g. the F11 display-mode toggle).
     pub fn set_applied(&mut self, applied: Settings) {
         self.settings.applied = applied;
+        // Nothing here changes it, so nothing the player has not applied yet is lost.
+        self.settings.draft.gameplay = applied.gameplay;
         let (draft, applied) = (&mut self.settings.draft.display, applied.display);
         draft.mode = applied.mode;
         draft.monitor = applied.monitor;

@@ -323,8 +323,8 @@ pub struct FlatButton {
     press: Tween,
 }
 
-/// Default size of a [`FlatButton`] (reference pixels) and of its label, as on the main
-/// menu's Update button and the Credits screen's Back button. A button can be given its
+/// Default size of a [`FlatButton`] (reference pixels) and of its label, as on the
+/// Credits screen's Back button. A button can be given its
 /// own through its `size` / `text_size` fields.
 pub const FLAT_BUTTON_SIZE: [f32; 2] = [220.0, 38.0];
 pub const FLAT_BUTTON_TEXT_SIZE: f32 = 17.0;
@@ -360,10 +360,6 @@ impl FlatButton {
 
     pub fn set_text(&self, renderer: &mut UiRenderer, text: &str) {
         renderer.set_label_text(self.label, text);
-    }
-
-    pub fn is_interactive(&self) -> bool {
-        self.enabled
     }
 
     pub fn hit_target(&self, id: usize) -> HitTarget<'static> {
@@ -1058,6 +1054,10 @@ pub struct Dialog<const N: usize = 2> {
     title_rect: Rect,
     divider: Rect,
     message_rect: Rect,
+    /// Height left between the message and the buttons for what the owner draws there
+    /// (reference pixels; the panel grows by it), and where that is.
+    pub room: f32,
+    room_rect: Rect,
     scale: f32,
     viewport: [f32; 2],
     opening: Opening,
@@ -1080,6 +1080,8 @@ impl<const N: usize> Dialog<N> {
             title_rect: empty,
             divider: empty,
             message_rect: empty,
+            room: 0.0,
+            room_rect: empty,
             scale: 1.0,
             viewport: [0.0; 2],
             opening: Opening::done(),
@@ -1098,11 +1100,12 @@ impl<const N: usize> Dialog<N> {
         let rows = N.div_ceil(2).max(1);
         let row_height = STONE_BUTTON_SIZE[1] + DIALOG_ROW_GAP;
         let grown = row_height * (rows - 1) as f32;
-        let (y, h) = (y - grown / 2.0, h + grown);
+        let (y, h) = (y - (grown + self.room) / 2.0, h + grown + self.room);
         self.panel = at(x, y, w, h);
         self.title_rect = at(x, y + 34.0, w, 48.0);
         self.divider = at(x + w / 2.0 - 150.0, y + 88.0, 300.0, 22.0);
         self.message_rect = at(x, y + 122.0, w, 40.0);
+        self.room_rect = at(x, y + 162.0, w, self.room);
         let first_row = y + h - 36.0 - STONE_BUTTON_SIZE[1] - grown;
         for (row, pair) in self.buttons.chunks_mut(2).enumerate() {
             let widths: f32 = pair.iter().map(|button| button.size[0]).sum();
@@ -1122,6 +1125,31 @@ impl<const N: usize> Dialog<N> {
         if let Some(button) = self.buttons.get_mut(index) {
             button.enabled = enabled;
         }
+    }
+
+    pub fn is_enabled(&self, index: usize) -> bool {
+        (self.buttons.get(index)).is_some_and(|button| button.enabled)
+    }
+
+    /// Button `index` says `text` (English: the translation key) from now on.
+    pub fn set_button(
+        &mut self,
+        renderer: &mut UiRenderer,
+        index: usize,
+        text: &'static str,
+        language: Language,
+    ) {
+        if let Some(button) = self.buttons.get_mut(index)
+            && button.text != text
+        {
+            button.text = text;
+            button.relabel(renderer, language);
+        }
+    }
+
+    /// Where [`Self::room`] is (physical pixels).
+    pub fn room_rect(&self) -> Rect {
+        self.room_rect
     }
 
     /// Opens the dialog.

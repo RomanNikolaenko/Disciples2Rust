@@ -26,7 +26,7 @@ squad = [
 # beating it takes what is left.
 [[figures]]
 kind = "ironbound_warlord"
-at = [17, 27]
+at = [14, 27]
 cell = "front middle"
 squad = [
     { kind = "stonebound_sentinel", cell = "front top" },

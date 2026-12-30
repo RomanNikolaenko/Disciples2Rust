@@ -207,6 +207,9 @@ const SNOW_LUMPS: f32 = 22.0;
 const SNOW_HOLDS: vec2<f32> = vec2<f32>(1.05, 0.45);
 const SNOW_UNEVEN: vec2<f32> = vec2<f32>(0.3, 0.8);
 const SNOW_CRUMBS: f32 = 0.12;
+// Whether the crumbs of the snow and of the ground are there at all: without them, for
+// weaker graphics cards, their edges are smooth.
+override CRUMBS: bool = true;
 const SNOW_EDGE: f32 = 0.05;
 const SNOW_THIN: f32 = 0.16;
 // How far under the snow's edge the surface is dark, and how dark.
@@ -437,7 +440,10 @@ struct SnowCover {
 /// points up by `up` (-1..1); `uneven`: see SNOW_UNEVEN.
 fn snow_cover(at: vec3<f32>, up: f32, amount: f32, uneven: f32) -> SnowCover {
     let lumps = smoothstep(0.2, 0.8, noise3(at * SNOW_LUMPS, 53u)) - 0.5;
-    let crumbs = noise3(at * SNOW_LUMPS * 4.3, 59u) - 0.5;
+    var crumbs = 0.0;
+    if (CRUMBS) {
+        crumbs = noise3(at * SNOW_LUMPS * 4.3, 59u) - 0.5;
+    }
     let holds = mix(SNOW_HOLDS.x, SNOW_HOLDS.y, amount);
     let depth = up + lumps * uneven + crumbs * SNOW_CRUMBS - holds;
     return SnowCover(
@@ -513,7 +519,10 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
     let pixel = max(fwidth(input.dug.y), 1e-6);
     if (input.dug.w > 0.0) {
         let lumps = smoothstep(0.15, 0.85, noise3(input.dug.xyz * DUG_LUMPS, 61u));
-        let crumbs = noise3(input.dug.xyz * DUG_CRUMB, 67u);
+        var crumbs = 0.5;
+        if (CRUMBS) {
+            crumbs = noise3(input.dug.xyz * DUG_CRUMB, 67u);
+        }
         let most = min(DUG_MOST / (input.dug.w * (DUG_UNEVEN + DUG_CRUMBS)), 1.0);
         let climbs = most * (DUG_UNEVEN * lumps + DUG_CRUMBS * crumbs * crumbs);
         let above = input.dug.y - climbs;

@@ -61,7 +61,7 @@ const FLAKE_COVER: f32 = 0.92;
 // The waves of thicker snow: tiles along the wind and across it.
 const WAVE: vec2<f32> = vec2<f32>(2.6, 1.1);
 // Veils: how many, their half length and half width (tiles), and how much they cover.
-const VEILS: u32 = 28u;
+override VEILS: u32 = 28u;
 const VEIL: vec2<f32> = vec2<f32>(1.5, 0.34);
 const VEIL_COLOR: vec3<f32> = vec3<f32>(0.80, 0.87, 0.95);
 const VEIL_COVER: f32 = 0.42;

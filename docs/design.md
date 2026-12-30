@@ -6,7 +6,9 @@ tune, and the names are working names that may change. Points marked *default* w
 not asked about: they are small reversible choices to confirm when the feature lands.
 
 The factions are this game's own. They are not the races of Disciples II, and no art,
-name or text is copied from that game.
+name or text is copied from that game; only the title on the main menu names it, "Disciples
+II: Reborn", by the owner's wish and after their sketch (2026-12-30). Its letters are drawn
+for this game (`tools/ui/title.py`).
 
 ## Data files
 
@@ -77,12 +79,14 @@ yet; what they will write and read is:
   - the **Abyssal Harvester** (Жнець безодні), a fighter with a scythe, in melee too: 110
     health, 28–38 damage, initiative 60, for hire at 120 gold;
   - the **Dracolich** (Драколіч), a large creature whose breath reaches the whole enemy
-    squad: 260 health, 20–30 damage, initiative 35, for hire at 300 gold.
+    squad: 260 health, 20–30 damage, initiative 35, for hire at 300 gold;
+  - five **spies** (2026-12-30), alike but for their looks: see "Spies".
 - The first units' models are deleted, with every other one but the ground's plants
   (2026-12-28). There is no building that opens a branch.
 - `maps/plain` is its ground, flat (see The ground), and on it two archliches in the middle
-  of the map, the player's with a dracolich and a neutral one with a harvester to fight
-  (*default*): no capital, mines, cities or any other place, and no bush.
+  of the map, the player's with a dracolich and a neutral one with a harvester to fight,
+  and the player's five spies in a row beside the first (*default*): no capital, mines,
+  cities or any other place, and no bush. Nor is there a rival, so nothing wins it.
 - *Default:* the rules below stay in the code and wait for the new units. Where they name
   a Paladin, an Aegis Knight, the Ironbound Warlord and the others, or say what stands on
   `maps/plain`, they tell of the first units and the map as it was. The tests still play
@@ -191,8 +195,8 @@ be tuned without code changes.
 ### What units may do
 
 All of it is there for new units to use (the commented example in `assets/data/units.toml` tells how);
-the three units there are have none of it yet but accuracy: the archlich 85, the harvester 80, the
-dracolich 75 (*default*).
+the units there are have none of it yet but accuracy: the archlich 85, the harvester and the spies 80,
+the dracolich 75 (*default*).
 
 | | What it does |
 | --- | --- |
@@ -302,7 +306,7 @@ Leadership still grows by 1 a level as before.
 | Might (Міць) | the hero | its blows and healing +15% |
 | Swiftness (Стрімкість) | the squad in battle | everyone's initiative +10% |
 | Shield Wall (Стіна щитів) | the squad in battle | everyone takes 10% less damage from blows |
-| Pathfinder (Слідопит) | the map | +2 straight steps of movement each turn (100 points instead of 80) |
+| Pathfinder (Слідопит) | the map | +2 steps of movement each turn (26 points instead of 22) |
 | Respite (Перепочинок) | the map | the hero and its squad regain 10% of their whole health as each of its side's turns begins |
 | Mentor (Наставник) | experience and gold | the squad's fighters gain 20% more experience |
 | Plunder (Здобич) | experience and gold | victories bring 25% more gold |
@@ -404,7 +408,7 @@ Decided by the project owner on 2026-12-15 (StepTree step 6.5):
 `assets/data/units.toml`):
 
 - The Order of Dawn hires the **Aegis Knight for 80 gold**, the **Paladin for 200
-  gold** and the **Spy for 150 gold** (see "Spies", step 9.4).
+  gold** and the **Spy of the Order for 150 gold** (see "Spies", step 9.4).
 - A click on an empty place of the capital's garrison, or of the squad of the hero
   standing there, opens the hiring window for that place; a click on the empty hero's
   card opens it for a hero. Each kind shows on a card: its portrait, name, health and
@@ -446,7 +450,7 @@ and equipment):
   | Dawnsteel Blade | weapon | damage and healing +30% |
   | Riveted Hauberk | armor | health +15% |
   | Bastion Plate | armor | armor +15% (blows take 15% less) |
-  | Wayfarer's Charm | amulet | movement +20 points (two straight steps) |
+  | Wayfarer's Charm | amulet | movement +4 points (two steps) |
   | Quickening Locket | amulet | initiative +15% |
   | Seal of Command | amulet | leadership +1 |
   | Warding Stone | amulet | armor +10% |
@@ -987,8 +991,8 @@ own turns on the map.
 - **Choosing a goal.** A hero goes for what it reaches in the fewest turns; of those the
   worthiest (the capital 100, a hero 60, a city 50, a mine or source 40, ruins 30, a
   treasure 20, a neutral guard 10); then the nearest. It attacks from the next tile
-  (the attack costs a step, as the player's does). Once there it picks again while its
-  points last; a goal too far for this turn is walked toward.
+  (the attack takes half a turn's points, as the player's does). Once there it picks again
+  while its points last; a goal too far for this turn is walked toward.
 - **Stronger.** The hero fights three trial battles by the rules against what it would
   attack, unseen and changing nothing; it attacks if it wins more than half. Trials and
   real battles are the same rules: its hero uses its potions and scrolls, the defenders'
@@ -1002,8 +1006,8 @@ own turns on the map.
 - **The capital.** Its garrison fights with the armor of a level-5 city (25). The rival
   beating it, or walking into it with nobody in its garrison, takes the capital: the
   game is lost ("Вашу столицю захоплено.").
-- **Victory** comes once no figure of the rival's is left; neutral guards need not be
-  beaten. **Defeat**: the capital lost, or no figure of the player's left and no
+- **Victory** comes as the rival's last figure falls; neutral guards need not be beaten,
+  and a map without a rival is not won. **Defeat**: the capital lost, or no figure of the player's left and no
   capital.
 - **Its treasury.** The rival's mines, sources and cities pay it as its turn begins, and
   its heroes keep the gold and mana of the treasures and ruins they take, and wear or
@@ -1109,12 +1113,17 @@ Decided by the project owner on 2026-12-19 (StepTree step 9.4):
 *Default* rules and numbers, to confirm or change (`src/game/world/spy.rs`,
 `src/game/world/hire.rs`):
 
-- The Order of Dawn's capital hires it for **150 gold**. It has 60 health, a blow of
-  10-16 and initiative 60, and looks like the plain knight until it has a look of its
-  own.
+- There are **five**, the owner's own models (2026-12-30), told apart by looks and size
+  only: the **Spy of the Order** (Шпигун Ордену), hooded, in a blue cloak; the
+  **Mountain Spy** (Гірський шпигун), a red-bearded dwarf, the smallest; the **Horned
+  Spy** (Рогатий шпигун), with burning eyes; the **Bone Spy** (Кістяний шпигун), a
+  skeleton in rags; the **Forest Spy** (Лісовий шпигун), in a cloak of leaves.
+- Each has 60 health, a blow of 10-16 and initiative 60. The Order of Dawn's capital hires
+  its own for **150 gold**; the other four wait for factions of their own, and a map may
+  place any of them.
 - A click on someone else's hero, city or capital sends the spy up to it; next to it a
   window offers the three deeds. The spy pays for the way there, and a deed takes the
-  rest of its turn; "Back" costs nothing more.
+  rest of its turn, as the way's last number tells; "Back" costs nothing more.
 - **Scouting** always works, against anyone: the fog lifts 8 tiles round the mark and
   its squad or garrison shows, only to look at.
 - **Stealing** takes a fifth of the side's gold, **poison** a quarter of each fighter's
@@ -1332,10 +1341,21 @@ frame, not the card itself, lights up as its fighter's cell does (the owner); th
 of one that fell or left goes gray.
 
 **A window tells of a fighter** (the owner, 2026-12-29), opened from its picture or its
-model: its face, health and experience, damage, accuracy, initiative, armor, what its blow
-reaches and is made of, then what it inflicts, drains, how it helps, what it is warded
-against and what lasts on it now, all with what the battle has changed. *Defaults:*
+model. It is a parchment scroll hanging from a rod, as the owner showed it (2026-12-30): on
+the left the face in a frame of twisted branches, under it the name and a few words about the
+fighter; on the right two blocks of rows in dark ink, every number as the battle has changed
+it. First what it is: level, experience (what it has, what the next step takes, and in
+brackets what the victors get for it), health, armor, what never harms it, what does not the
+first time. Then how it strikes: with what, accuracy, damage, what the blow is made of,
+initiative, whom it reaches, how many it falls on. What an affliction adds stands after a
+slash ("Fangs / Poison", "80% / 90%", "65 / 15"). *Defaults:*
 
+- Under the rows, only when there is any: what it inflicts and for how long, drains, how it
+  helps, and in red what lasts on it now. Under the name: that it is a hero, a large
+  creature, that it fell or left.
+- What a unit strikes with and the words about it are its `strike` and `about` in
+  `units.toml`, in both languages; those of the first eight units are a first try. A unit
+  without a `strike` shows what its blows are made of.
 - **Only the right button** opens it (the owner, 2026-12-29), on anyone: a card, a face in the
   corner, a figure or its cell, one that fell too. On another fighter it goes over to that
   one. The left button strikes and helps, and does nothing where there is neither to do.
@@ -1344,11 +1364,12 @@ against and what lasts on it now, all with what the battle has changed. *Default
 **Death** goes as in Gallean (the owner, 2026-12-29): the blow's own pose, the sight of a death
 over the body, and what is left of it in its cell to the battle's end. *Defaults:*
 
-- A kind with a clip of its own falling plays that and lies there. The others (all three for
-  now) reel from the blow and freeze, then crumble away raggedly from the top down in about a
+- A kind with a clip of its own falling plays that and lies there. The others (all of them
+  for now) reel from the blow and freeze, then crumble away raggedly from the top down in about a
   second and a half, the edges glowing; the battle waits for it.
 - What leaves the body is its kind's (`death_effect` in `units.toml`): **embers** and black smoke (the
-  harvester), or pale **souls** and cold mist (the archlich, the dracolich).
+  harvester, the horned spy), or pale **souls** and cold mist (the archlich, the dracolich,
+  the other spies).
 - Under it a small heap of **bones** comes to lie, the dead land's own models, larger for a
   large creature; no two heaps lie alike.
 - One raised again is put together the other way round, and its bones are gone.
@@ -1364,6 +1385,11 @@ the ring's take the amulets. A **double click on the player's hero** on the map 
 squad (the owner, 2026-12-29), as "Squad" and P do; at a merchant's or another place it goes
 before that place's window (*default*). Behind the window the map goes on, darkened by a plain
 black backdrop of opacity 0.6 (the owner, 2026-12-29).
+
+**The hero there can be turned round** (the owner, 2026-12-30): held with the left button and
+dragged aside, it turns with the pointer, once round over the chamber's width, to be looked at
+from every side. *Defaults:* it stays as it was left until the window opens again; the pointer
+over it is the closing gauntlet; a hero a spy looks at turns too.
 
 **A hero may be given a name** (the owner, 2026-12-29), only a hero, never the fighters it
 leads. *Defaults:*
@@ -1390,7 +1416,7 @@ what each stands for is Gallean's:
 | --- | --- |
 | a dagger | anywhere else: walking, buttons, windows |
 | an open gauntlet | over a hero of the player's to select; over whoever would take the potion or scroll dragged there |
-| a gauntlet closing on an amber stone | something to pick up on the way's end |
+| a gauntlet closing on an amber stone | something to pick up on the way's end; the hero in its window, to turn it round |
 | a raised finger in violet fire | an enemy to attack, on the map or in battle; where the aimed spell works |
 | a dark fist | an enemy the one acting cannot strike; where the aimed spell does nothing |
 | the dagger with a blue stone, pale where nobody can be helped | one of the squad's own, for a healer or whoever strengthens |
@@ -1411,6 +1437,53 @@ Gallean's place for dismissing a unit is not taken: there is no such rule here.
 A unit without a portrait shows a hooded guardian's. The capital's and the cities' screens
 have the new cards in their old places (*default*).
 
+## Graphics options
+
+The options on the Settings screen's Graphics pages change the 3D picture (the owner's
+request, 2026-12-30: "make the graphics settings take effect"; until then they were only
+stored). What each comes to, in numbers, is in one place: `src/game/settings/quality.rs`.
+All of the below are *defaults*.
+
+- **Ultra is the game as it is made to look.** Lower levels only take work away.
+- They take effect when a game is opened from the menu; the Settings screen cannot be opened
+  during one.
+- **Overall Quality** sets everything that is about quality. What changes the look
+  (Image Sharpening, Bloom, Depth of Field, Motion Blur, Color Grading, Vignette, Film Grain,
+  Chromatic Aberration) is not a part of it and is off until the player switches it on.
+  Settings saved before (version 2 and older) had some of it switched on although nothing was
+  drawn, so it is switched off once when they are read.
+- The windows, the texts and the battle's figures' cards stay whole and sharp whatever the
+  options: only the 3D layer's picture is drawn smaller or finished.
+
+| Option | What it changes |
+| --- | --- |
+| View Distance | how near the simple models take the place of the whole ones |
+| Resolution Scale | the size of the 3D layer's picture, 50–100 % of the screen |
+| Dynamic Resolution, its target | shrinks that picture (down to 50 %) while frames take longer than the target, and grows it back; it never asks for more frames than V-Sync and the frame limits let through |
+| Anti-Aliasing | off, FXAA (the finished picture's edges are smoothed) or MSAA 4×; FXAA where the graphics card has no MSAA |
+| Image Sharpening | sharpens the 3D layer's picture |
+| Texture Quality | the largest pictures on models and ground: 256, 512, 1024, whole |
+| Texture Filtering | how pictures seen at a slant are read, up to 16 samples |
+| Material Quality | the ground's fine grain close up, and the crumbling edges of snow and soil |
+| Shadow Quality | the ground's own shadows, and how fine the soft shadows under things are |
+| Shadow Distance | from what zoom on the ground has its own shadows |
+| Contact Shadows | the soft shadows under things |
+| Effects Quality | the lava's motions; the battlefield's mist and dancing fires |
+| Particle Quality | the glow of embers and souls, and smoke |
+| Particle Density | how many embers, souls and snowflakes there are |
+| Terrain Quality | how finely the ground's depth is followed; on Low it is flat |
+| Foliage Quality | how near plants become simple |
+| Geometry Quality | how near stones and other things become simple |
+| Object Detail | the share of stones, leaves, branches and bones |
+| Vegetation Density | the share of plants; the lawn is always whole |
+| Fog Quality | the mist on the ground |
+| Weather Effects Quality | the powder on the wind and the veils of a snowstorm |
+| Post Processing Quality | how smooth Bloom, Depth of Field and Motion Blur are |
+
+What there is nothing of in the game yet is listed as not available: Global Illumination,
+Ambient Occlusion, Spell Effects Quality, Reflection Quality, Water Quality, Water
+Reflections, Volumetric Fog, Light Shafts, and an upscaler (FSR, DLSS…).
+
 ## Map handling
 
 Asked for by the project owner on 2026-12-27: the map is handled as in
@@ -1426,16 +1499,22 @@ flat since, so it has none for now.)
 *Default* rules, to confirm or change (`src/game/world/path.rs`,
 `src/game/world/turns.rs`, `src/game/world/screen.rs`):
 
-- **Ground.** A straight step costs 10 points over plains, fields and villages, 5 on a
-  road or a bridge, 20 through woods and hills; a diagonal one 1.4 times as much. Water
-  and mountains are not walked.
+- **Points** (the owner, 2026-12-30). A hero has 22 movement points a turn, skills and items
+  adding to them. A step costs 2, straight or across a corner.
+- **An attack** (the owner, 2026-12-30) takes half of all the points the hero has a turn, 11 of
+  22, not half of those left; it takes the place of the step onto the foe's tile. With fewer
+  left, but some, the hero attacks still and has none after (*default*, as in Gallean). So a
+  rested hero can attack twice a turn.
+- **Ground.** On a road or a bridge a step costs 1, through woods and hills 4, as in Gallean
+  (*default*; the present map has none of them). Water and mountains are not walked.
 - **Mountains** are where the relief rises: a tile standing 0.7 of a tile high on average,
   or rising 0.6 from its lowest point to its highest (`src/game/world/relief.rs`), and
   any ground they shut in. Lower foothills are walked as the plain around them, and a
   road over a mountain would be a pass.
 - **The last step** begins while any points are left, whatever it costs. So that this
-  does not give the rival the player's capital on the first day, its warlord starts a
-  tile further west on `maps/plain`.
+  does not give the rival the player's capital on the first day, no hero of its may start
+  within eleven steps of it (the present map has no rival; a test checks the full map in
+  `tests/data`).
 - **Marks** (the owner, 2026-12-29: as in Gallean). A runic circle turns under the selected
   hero, and light glows about its figure: blue, grey once it has no points left, red for a
   foe's. A pale gold circle lies on what the pointer is over: a figure, a place, or with a
@@ -1459,6 +1538,10 @@ flat since, so it has none for now.)
 - **View.** It glides to where it is sent: by WASD or the arrows, a screen edge, a drag
   with the right button, the minimap, or to a hero selected by key. Q and E turn it, R and
   F tilt it, and a drag with the middle button does both; Home brings back the usual view.
+- **The view goes along with whoever walks** (the owner, 2026-12-30): a hero sent off is kept
+  in the middle until it stops, and so is the rival's hero while the player sees it.
+  *Defaults:* the player moving the view by hand (keys, a screen edge, a drag, the minimap)
+  is left alone until the next walk; turning, tilting and zooming go on together with it.
 - **Zoom.** The farthest view shows some twenty tiles across the screen, as the owner set it
   (2026-12-29), whatever the window's size; a new game starts at it (*default*). The minimap
   shows the rest.
@@ -1468,12 +1551,37 @@ flat since, so it has none for now.)
 - **Keys.** Tab or N the next hero with something to do (with Shift the previous one),
   F1-F4 a hero by number, M walk on, G or Enter done with this hero, Ctrl+Enter end the
   turn, C the capital, B the spells, P the squad, Space held walks twice as fast.
+- **+ and -** make the animations faster and slower, on the map and in a battle alike (the
+  owner, 2026-12-30): how fast squads walk, the rival's too, and how fast blows, deaths and
+  the pauses between turns pass. From half to four times as fast, by a tenth at a press (the
+  owner); a key held goes on and on (*default*). A note tells which it is now, and the speed
+  is kept in the settings file for the games to come. The windows, the wind and how those who
+  merely stand breathe stay as they are, and what shows over the fighters passes at most twice
+  as fast, to be read.
 - **"End turn"** lights up once no hero has anything left to do.
 - **Minimap**, top left: the lands and the fog as the player knows them, turning with the
   view. Gold marks are the player's, red the rival's, grey nobody's; diamonds are the
   capital, cities, mines and sources, triangles ruins, squares places to trade or train,
   dots heroes and finds. The frame is what the screen shows; a click or a drag moves the
   view.
+
+## Updates
+
+They work as in Gallean (the owner's wish, 2026-12-30: "make the updates as they are done in
+Gallean"); before, a small button in the main menu's corner told of them.
+
+- The game asks GitHub for the latest release as it starts. If that is newer, a window opens
+  by itself over the main menu: which version there is and which one is played, a link to
+  what is new (the release's page), **Update** and **Later**. Later means at the next start.
+- The window shows the download with a bar, and Cancel (or Escape) stops it. While the files
+  are replaced it cannot be closed. Then the game restarts by itself.
+- What cannot be installed automatically (and any version, for a game run from its sources)
+  is offered as **Download**, which opens the release's page.
+- An update that was interrupted while the files were replaced is finished at the next start.
+  What the player keeps in the game's folder and is not a part of the game stays.
+- The main menu's bottom-right corner shows the version played.
+- *Defaults*, unlike Gallean: a download is checked against its SHA-256 first; if a file
+  cannot be replaced, all the others are put back.
 
 ## First scenario
 
@@ -1497,5 +1605,5 @@ branches beyond the Aegis Knight's (and their
 buildings and the fighters they add to the hiring), the rival's hiring and spending, who carries armor (besides a hero's Shield Wall), the
 rival's goals and worths, more skills, the looks of the capital, mines, sources and cities, whether a
 hero enters a city it has just taken, whether the computer proposes treaties or declares
-war itself and how it weighs might, the spy's price, numbers and look and whether the
-computer uses spies, and the costs of the ground.
+war itself and how it weighs might, the spies' price and numbers and whose each of them
+is, whether the computer uses spies, and the costs of the ground.

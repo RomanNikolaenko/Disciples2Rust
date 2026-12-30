@@ -63,6 +63,8 @@
 //!   the news a side is yet to learn. An older save loads at war, nothing under way.
 //! - 22: a figure's own `name`, given by the player. In an older save everyone goes by its
 //!   kind's.
+//! - 23: movement points (`moves`) are counted by 2 a step instead of 10, 22 a turn instead
+//!   of 80. An older save's are read as the same share of a turn.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -72,7 +74,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Current format version, written on save.
-pub const SAVE_VERSION: u32 = 22;
+pub const SAVE_VERSION: u32 = 23;
 const AUTOSAVE: &str = "autosave.toml";
 const PREFIX: &str = "save-";
 const EXTENSION: &str = "toml";
@@ -414,13 +416,21 @@ pub fn now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// Reads a save, refusing one from a newer format or naming a map outside the assets.
+/// Movement points `moves` of a save from before format 23, in today's: 22 for 80, a figure
+/// that had any left keeping some.
+fn moves_from_80(moves: u32) -> u32 {
+    let today = (u64::from(moves) * 22).div_ceil(80);
+    u32::try_from(today).unwrap_or(u32::MAX)
+}
+
+/// Reads a save, refusing one from a newer format or naming a map outside the assets. Its
+/// movement points are today's, whatever its format.
 pub fn read(path: &Path) -> Result<SaveGame, SaveError> {
     let text = std::fs::read_to_string(path).map_err(|source| SaveError::Read {
         path: path.to_owned(),
         source,
     })?;
-    let save: SaveGame = toml::from_str(&text).map_err(|source| SaveError::Parse {
+    let mut save: SaveGame = toml::from_str(&text).map_err(|source| SaveError::Parse {
         path: path.to_owned(),
         source,
     })?;
@@ -441,6 +451,11 @@ pub fn read(path: &Path) -> Result<SaveGame, SaveError> {
             path: path.to_owned(),
             map: save.map,
         });
+    }
+    if save.version < 23 {
+        for figure in &mut save.figures {
+            figure.moves = moves_from_80(figure.moves);
+        }
     }
     Ok(save)
 }
@@ -660,7 +675,7 @@ mod tests {
                     health: 72,
                     level: 2,
                     experience: 15,
-                    moves: 34,
+                    moves: 14,
                     leader_cell: Some("front middle".into()),
                     skills: vec!["might".into(), "pathfinder".into()],
                     skill_picks: 1,
@@ -694,7 +709,7 @@ mod tests {
                     health: 100,
                     level: 1,
                     experience: 0,
-                    moves: 80,
+                    moves: 22,
                     leader_cell: None,
                     units: Vec::new(),
                     skills: Vec::new(),
@@ -764,6 +779,7 @@ moves = 80
         assert_eq!(save.figures[0].leader_cell, None);
         assert!(save.figures[0].units.is_empty());
         assert_eq!((save.figures[0].level, save.figures[0].experience), (1, 0));
+        assert_eq!(save.figures[0].moves, 22, "all of a turn's points still");
         assert_eq!(save.gold, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -843,6 +859,23 @@ health = 40
         // Nothing built writes nothing new.
         let written = toml::to_string(&capital).expect("write");
         assert!(!written.contains("buildings") && !written.contains("built_this_turn"));
+    }
+
+    #[test]
+    fn older_movement_points_are_read_as_the_same_share_of_a_turn() {
+        let dir = temp_dir("format-22");
+        for (saved, today) in [(80, 22), (40, 11), (10, 3), (1, 1), (0, 0)] {
+            let mut save = sample(1, 1);
+            save.figures[0].moves = saved;
+            save.version = 22;
+            let path = write_autosave(&dir, &save).expect("written");
+            assert_eq!(read(&path).expect("read").figures[0].moves, today);
+            // One saved today is read as it is.
+            save.version = SAVE_VERSION;
+            let path = write_autosave(&dir, &save).expect("written");
+            assert_eq!(read(&path).expect("read").figures[0].moves, saved);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

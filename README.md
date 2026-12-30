@@ -39,6 +39,7 @@ and the stones follow.
 | Ctrl+Enter | end the turn |
 | C, B, P | capital, spells, squad |
 | Space (held) | walk twice as fast |
+| + and - (or held) | animations faster and slower, in battles too |
 
 In a battle:
 
@@ -47,6 +48,7 @@ In a battle:
 | Left click on a lit enemy, or on one of your own lit green | strike it, or help it |
 | Right click on anyone | learn of it |
 | Drag a potion or a scroll | use it on whom it is dropped |
+| + and - (or held) | the battle goes faster and slower |
 
 In a hero's window, the capital and the cities:
 

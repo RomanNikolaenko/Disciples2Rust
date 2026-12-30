@@ -101,6 +101,10 @@ pub fn choose(
             continue;
         };
         let costs = path::step_costs(map, &tiles);
+        let costs = match goal.errand {
+            Errand::Take => costs,
+            Errand::Fight => turns::with_attack(costs, moves, per_turn),
+        };
         let turns = turns::turns_of_steps(&costs, moves, per_turn);
         let Some(&last) = turns.last() else {
             continue;
@@ -136,8 +140,8 @@ pub fn choose(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::world::path::{DIAGONAL, STRAIGHT};
-    use crate::game::world::turns::MOVE_POINTS;
+    use crate::game::world::path::STEP;
+    use crate::game::world::turns::{MOVE_POINTS, attack_cost};
 
     fn open() -> TerrainMap {
         TerrainMap::from_rows(&[
@@ -171,14 +175,14 @@ mod tests {
 
     #[test]
     fn the_nearest_goal_wins_and_is_taken_by_stepping_on_it() {
-        let goals = [take((10, 2), WORTH_CAPITAL), take((4, 2), WORTH_TREASURE)];
+        let goals = [take((14, 2), WORTH_CAPITAL), take((4, 2), WORTH_TREASURE)];
         let chosen = choose(&open(), (0, 2), MOVE_POINTS, MOVE_POINTS, &goals, &nothing).unwrap();
         assert_eq!(chosen.goal, 1);
         assert_eq!(chosen.tiles.first(), Some(&(0, 2)));
         assert_eq!(chosen.tiles.last(), Some(&(4, 2)));
         assert!(chosen.arrives);
         assert_eq!(chosen.steps, 4, "onto the treasure");
-        assert_eq!(chosen.cost, 4 * STRAIGHT);
+        assert_eq!(chosen.cost, 4 * STEP);
     }
 
     #[test]
@@ -204,11 +208,17 @@ mod tests {
         let chosen = choose(&open(), (0, 2), MOVE_POINTS, MOVE_POINTS, &goals, &foe).unwrap();
         assert!(chosen.arrives);
         assert_eq!(chosen.steps, 4, "up to the foe, not onto it");
-        assert_eq!(chosen.cost, 5 * STRAIGHT, "the attack costs a step");
+        let attack = attack_cost(MOVE_POINTS);
+        assert_eq!(chosen.cost, 4 * STEP + attack);
         // Standing next to it: it attacks without walking.
         let chosen = choose(&open(), (4, 1), MOVE_POINTS, MOVE_POINTS, &goals, &foe).unwrap();
         assert!(chosen.arrives);
-        assert_eq!((chosen.steps, chosen.cost), (0, DIAGONAL));
+        assert_eq!((chosen.steps, chosen.cost), (0, attack));
+        // With a point left after the way it attacks still; with none it waits beside it.
+        let chosen = choose(&open(), (0, 2), 4 * STEP + 1, MOVE_POINTS, &goals, &foe).unwrap();
+        assert_eq!((chosen.arrives, chosen.cost), (true, 4 * STEP + 1));
+        let chosen = choose(&open(), (0, 2), 4 * STEP, MOVE_POINTS, &goals, &foe).unwrap();
+        assert_eq!((chosen.arrives, chosen.steps), (false, 4));
     }
 
     #[test]
@@ -217,10 +227,10 @@ mod tests {
         let foe = |tile| tile == (15, 2);
         let chosen = choose(&open(), (0, 2), MOVE_POINTS, MOVE_POINTS, &goals, &foe).unwrap();
         assert!(!chosen.arrives);
-        assert_eq!(chosen.steps, 8);
+        assert_eq!(chosen.steps, 11);
         assert_eq!(chosen.cost, MOVE_POINTS);
         // Points spent already: fewer steps.
-        let chosen = choose(&open(), (0, 2), 3 * STRAIGHT, MOVE_POINTS, &goals, &foe).unwrap();
+        let chosen = choose(&open(), (0, 2), 3 * STEP, MOVE_POINTS, &goals, &foe).unwrap();
         assert_eq!(chosen.steps, 3);
         // None left: nothing to do this turn.
         assert_eq!(choose(&open(), (0, 2), 0, MOVE_POINTS, &goals, &foe), None);

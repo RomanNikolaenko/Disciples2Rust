@@ -21,10 +21,12 @@ draws the mouse pointers and writes each as a row of frames, lossless WebP, for
 `src/game/menus/pointer.rs`.
 
 `forge.py` holds the shapes, the metals, the light and the camera; `guardian.py` the
-hooded knight that stands for a unit without a portrait.
+hooded knight that stands for a unit without a portrait; `scroll.py` the parchment, the rod
+and the branches of the window that tells of a fighter (its full size takes some minutes); `title.py` the main menu's title, its letters told as
+outlines.
 
 Where things lie on a piece (the window a portrait shows through, a medal's seat) is told
-again in `src/game/menus/gothic.rs`, `src/game/world/hero_window.rs` and `bag.rs`, and the
+again in `src/game/menus/gothic.rs`, `src/game/world/hero_window.rs`, `fighter_window.rs` and `bag.rs`, and the
 chamber's camera in `src/game/world/arena.rs`: change both.
 
 The windows as the game draws them, with fighters and items dragged about, can be put into

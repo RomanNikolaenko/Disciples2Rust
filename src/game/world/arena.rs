@@ -23,6 +23,7 @@ use crate::engine::scene::stage_camera::{Stage, StageCamera};
 use crate::engine::ui::geometry::Rect;
 use crate::game::menus::gothic::{self, GothicArt};
 use crate::game::menus::widgets::FULL_UV;
+use crate::game::settings::quality::EffectsDetail;
 
 /// The battlefield's picture. (One for every land yet.)
 pub const PICTURE: &str = "battle/neutral.webp";
@@ -233,9 +234,14 @@ pub(super) fn chance(seed: u32) -> f32 {
 
 /// The mist that drifts over the far edge of the battlefield, whose picture lies at
 /// `picture`, `time` seconds in.
-pub fn push_mist(sprites: &mut Vec<Sprite>, art: &GothicArt, picture: Rect, time: f32) {
-    const BANKS: u32 = 5;
-    for bank in 0..BANKS {
+pub fn push_mist(
+    sprites: &mut Vec<Sprite>,
+    art: &GothicArt,
+    picture: Rect,
+    time: f32,
+    effects: &EffectsDetail,
+) {
+    for bank in 0..effects.mist_banks {
         let of = |salt: u32| chance(bank * 7 + salt);
         let period = 70.0 + 50.0 * of(0);
         let way = if bank % 2 == 0 { 1.0 } else { -1.0 };
@@ -257,7 +263,14 @@ pub fn push_mist(sprites: &mut Vec<Sprite>, art: &GothicArt, picture: Rect, time
 
 /// The light of the fires on the battlefield's picture, which lies at `picture`: it dances,
 /// each fire's its own way.
-pub fn push_fires(sprites: &mut Vec<Sprite>, art: &GothicArt, picture: Rect, time: f32) {
+pub fn push_fires(
+    sprites: &mut Vec<Sprite>,
+    art: &GothicArt,
+    picture: Rect,
+    time: f32,
+    effects: &EffectsDetail,
+) {
+    let time = if effects.fires_dance { time } else { 0.0 };
     for (index, [x, y, wide]) in FIRES.into_iter().enumerate() {
         let phase = index as f32 * 2.1;
         let dance = (time * 7.3 + phase).sin() * (time * 3.1 + 2.0 * phase).sin();
@@ -301,7 +314,8 @@ fn ember(index: u32, time: f32) -> Ember {
     }
 }
 
-/// `count` embers over `rect`, `scale` pixels to a reference one.
+/// `count` embers over `rect` (as many as `effects` leave), `scale` pixels to a reference
+/// one.
 pub fn push_embers(
     sprites: &mut Vec<Sprite>,
     art: &GothicArt,
@@ -309,8 +323,9 @@ pub fn push_embers(
     scale: f32,
     count: u32,
     time: f32,
+    effects: &EffectsDetail,
 ) {
-    for index in 0..count {
+    for index in 0..effects.particles_of(count) {
         let Ember { at, bright, size } = ember(index, time);
         let (x, y) = (rect.x + at.x * rect.w, rect.y + at.y * rect.h);
         let mut glow = |side: f32, [r, g, b]: [u8; 3], alpha: f32| {
@@ -319,7 +334,9 @@ pub fn push_embers(
             let color = [r, g, b, (alpha * bright).round() as u8];
             gothic::push_spot(sprites, art, place, color);
         };
-        glow(34.0, [220, 70, 16], 70.0);
+        if effects.glows {
+            glow(34.0, [220, 70, 16], 70.0);
+        }
         glow(9.0, [255, 176, 84], 255.0);
     }
 }

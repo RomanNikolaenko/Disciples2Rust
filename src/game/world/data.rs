@@ -28,7 +28,7 @@ use super::items::{Boost, Item, Slot, Use};
 use super::landscape::{LandsFile, Landscape, PropsFile};
 use super::skills::{Skill, SkillEffect};
 use super::spells::{Spell, SpellEffect, TOP_LEVEL};
-use super::{buildings_view, hire_view, spells_view};
+use super::{buildings_view, fighter_window, hire_view, spells_view};
 
 /// The files, in the order their texts go through this module.
 const FILES: [&str; 7] = [ITEMS, SPELLS, SKILLS, UNITS, BUILDINGS, LANDS, PROPS];
@@ -342,6 +342,10 @@ struct UnitEntry {
     spy: bool,
     affliction: Option<Affliction>,
     aid: Option<Aid>,
+    strike: Option<String>,
+    strike_uk: Option<String>,
+    about: Option<String>,
+    about_uk: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -546,6 +550,7 @@ impl GameData {
         let file: UnitsFile = read(UNITS, text)?;
         let mut taken = Vec::new();
         let mut names = Vec::with_capacity(file.unit.len());
+        let mut tales = Vec::with_capacity(file.unit.len());
         for entry in &file.unit {
             let wrong = |problem: &str| Err(wrong(UNITS, &entry.key, problem));
             if entry.health == 0 || entry.height <= 0.0 {
@@ -563,7 +568,33 @@ impl GameData {
             if entry.attack.is_some() != entry.blow_at.is_some() {
                 return wrong("`attack` and `blow_at` go together");
             }
+            if entry.strike.is_some() != entry.strike_uk.is_some()
+                || entry.about.is_some() != entry.about_uk.is_some()
+            {
+                return wrong(
+                    "`strike` and `about` need their Ukrainian too (`strike_uk`, `about_uk`)",
+                );
+            }
+            let long = |text: &Option<String>| {
+                let letters = text.as_deref().map_or(0, |text| text.chars().count());
+                letters > fighter_window::MOST_LETTERS
+            };
+            if long(&entry.about) || long(&entry.about_uk) {
+                let most = fighter_window::MOST_LETTERS;
+                return wrong(&format!(
+                    "the window that shows `about` has room for {most} letters"
+                ));
+            }
             names.push(self.name(UNITS, &mut taken, [&entry.key, &entry.name, &entry.uk])?);
+            let mut told = |text: &Option<String>, uk: &Option<String>| {
+                let both = text.as_deref().zip(uk.as_deref());
+                both.map(|(text, uk)| self.translate(UNITS, &entry.key, text, uk))
+                    .transpose()
+            };
+            tales.push((
+                told(&entry.strike, &entry.strike_uk)?,
+                told(&entry.about, &entry.about_uk)?,
+            ));
         }
         let named = |name: &Option<String>| name.as_deref().map(keep);
         self.units = linked(
@@ -605,6 +636,8 @@ impl GameData {
                     affliction: entry.affliction,
                     aid: entry.aid,
                     spy: entry.spy,
+                    strike: tales[index].0,
+                    about: tales[index].1,
                 }
             },
         )?;
@@ -776,6 +809,34 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/data");
         let texts = read_files(&dir).expect("the shipped files");
         parse(texts.each_ref().map(String::as_str)).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[test]
+    fn what_is_told_of_a_unit_comes_in_both_languages_or_not_at_all() {
+        let more = "strike = \"Fists\"\nstrike_uk = \"Кулаки\"\nabout = \"Strong.\"\n\
+                    about_uk = \"Дужий.\"";
+        let data = parse(
+            FILES
+                .map(|name| {
+                    if name == UNITS {
+                        unit("a", more) + &unit("b", "")
+                    } else {
+                        String::new()
+                    }
+                })
+                .each_ref()
+                .map(String::as_str),
+        )
+        .expect("two units");
+        let told: Vec<_> = (data.units.iter())
+            .map(|kind| (kind.strike, kind.about))
+            .collect();
+        assert_eq!(told, [(Some("Fists"), Some("Strong.")), (None, None)]);
+        assert_eq!(data.ukrainian.get("Fists"), Some(&"Кулаки"));
+        assert!(mistake(UNITS, &unit("a", "about = \"Strong.\"")).contains("about_uk"));
+        let long = "о".repeat(fighter_window::MOST_LETTERS + 1);
+        let more = format!("about = \"Strong.\"\nabout_uk = \"{long}\"");
+        assert!(mistake(UNITS, &unit("a", &more)).contains("room"));
     }
 
     #[test]

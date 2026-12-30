@@ -13,20 +13,18 @@ use std::collections::BinaryHeap;
 
 use super::map::{Terrain, TerrainMap};
 
-/// Step costs over open ground: straight and diagonal (≈ 10·√2), in whole numbers so that
-/// equal paths tie exactly. They are also the movement points a step takes (see
+/// The movement points a step over open ground takes, across a corner as well (see
 /// [`super::turns`]).
-pub const STRAIGHT: u32 = 10;
-pub const DIAGONAL: u32 = 14;
+pub const STEP: u32 = 2;
 
-/// What a straight step onto `terrain` costs: half as much on a road or a bridge, twice
-/// as much in the woods and hills. `None` where nobody walks.
+/// What a step onto `terrain` costs: half as much on a road or a bridge, twice as much in
+/// the woods and hills. `None` where nobody walks.
 pub fn ground_cost(terrain: Terrain) -> Option<u32> {
     match terrain {
         Terrain::Water | Terrain::Mountains => None,
-        Terrain::Road | Terrain::Bridge => Some(STRAIGHT / 2),
-        Terrain::Plains | Terrain::Fields | Terrain::Village => Some(STRAIGHT),
-        Terrain::Forest | Terrain::Hills => Some(2 * STRAIGHT),
+        Terrain::Road | Terrain::Bridge => Some(STEP / 2),
+        Terrain::Plains | Terrain::Fields | Terrain::Village => Some(STEP),
+        Terrain::Forest | Terrain::Hills => Some(2 * STEP),
     }
 }
 
@@ -67,26 +65,14 @@ pub fn step_back(
     })
 }
 
-/// What a step from `from` onto its neighbour `to` costs on `map`: the ground there, by
-/// [`DIAGONAL`] / [`STRAIGHT`] more across a corner (ground nobody walks counts as open).
-pub fn step_cost(map: &TerrainMap, from: (usize, usize), to: (usize, usize)) -> u32 {
-    let ground = map
-        .get(to.0, to.1)
-        .and_then(ground_cost)
-        .unwrap_or(STRAIGHT);
-    if is_diagonal(from, to) {
-        ground * DIAGONAL / STRAIGHT
-    } else {
-        ground
-    }
+/// What a step onto the tile `to` costs on `map` (ground nobody walks counts as open).
+pub fn step_cost(map: &TerrainMap, to: (usize, usize)) -> u32 {
+    map.get(to.0, to.1).and_then(ground_cost).unwrap_or(STEP)
 }
 
 /// The cost of each step of `tiles` (a walk, its start first).
 pub fn step_costs(map: &TerrainMap, tiles: &[(usize, usize)]) -> Vec<u32> {
-    tiles
-        .windows(2)
-        .map(|pair| step_cost(map, pair[0], pair[1]))
-        .collect()
+    tiles.iter().skip(1).map(|&to| step_cost(map, to)).collect()
 }
 
 fn is_diagonal(from: (usize, usize), to: (usize, usize)) -> bool {
@@ -208,10 +194,7 @@ impl PathMap {
                 if diagonal && sides.iter().any(|&side| ground[side] != Passage::Open) {
                     continue;
                 }
-                let through = (
-                    spent + step_cost(map, tile, (x, y)),
-                    turned + u32::from(diagonal),
-                );
+                let through = (spent + step_cost(map, (x, y)), turned + u32::from(diagonal));
                 if through < (ways.cost[next], diagonals[next]) {
                     (ways.cost[next], diagonals[next]) = through;
                     ways.before[next] = index;
@@ -307,11 +290,14 @@ mod tests {
         let path = ways.to((5, 2)).unwrap();
         assert_eq!(path.first(), Some(&(0, 0)));
         assert_eq!(path.last(), Some(&(5, 2)));
-        // Two diagonal steps and three straight ones: six tiles.
+        // Two steps across corners and three straight ones, all costing the same: six tiles.
         assert_eq!(path.len(), 6);
         assert!(path.windows(2).all(|pair| adjacent(pair[0], pair[1])));
-        assert_eq!(ways.cost_to((5, 2)), Some(2 * DIAGONAL + 3 * STRAIGHT));
+        assert_eq!(ways.cost_to((5, 2)), Some(5 * STEP));
         assert_eq!(way(&map, (2, 1), (2, 1)), Some(vec![(2, 1)]));
+        // Of ways as cheap, the one that does not zigzag.
+        let line: Vec<(usize, usize)> = (0..6).map(|x| (x, 1)).collect();
+        assert_eq!(way(&map, (0, 1), (5, 1)), Some(line));
     }
 
     #[test]
@@ -377,11 +363,11 @@ mod tests {
         assert!(path.iter().all(|&(_, y)| y != 2), "{path:?}");
         assert!(path.iter().filter(|&&(_, y)| y == 0).count() >= 4);
         assert!(!path.contains(&(2, 1)), "{path:?}");
-        assert_eq!(step_cost(&map, (0, 0), (1, 0)), STRAIGHT / 2);
-        assert_eq!(step_cost(&map, (0, 0), (1, 1)), 2 * DIAGONAL);
+        assert_eq!(step_cost(&map, (1, 0)), STEP / 2);
+        assert_eq!(step_cost(&map, (1, 1)), 2 * STEP);
         assert_eq!(
             step_costs(&map, &[(0, 1), (0, 0), (1, 0), (2, 1)]),
-            [5, 5, 28]
+            [1, 1, 4]
         );
     }
 
@@ -389,8 +375,8 @@ mod tests {
     fn the_reach_is_what_this_turns_points_begin_a_step_to() {
         let map = TerrainMap::from_rows(&["......~."]);
         let ways = PathMap::new(&map, (0, 0), all_open);
-        // 25 points: two steps paid in full, and a third begun.
-        let reached: Vec<usize> = (0..8).filter(|&x| ways.within((x, 0), 25)).collect();
+        // 5 points: two steps paid in full, and a third begun.
+        let reached: Vec<usize> = (0..8).filter(|&x| ways.within((x, 0), 5)).collect();
         assert_eq!(reached, [1, 2, 3]);
         // None left: nowhere. Past the water: never.
         assert!((0..8).all(|x| !ways.within((x, 0), 0)));

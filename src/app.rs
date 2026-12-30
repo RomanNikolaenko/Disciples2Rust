@@ -28,9 +28,9 @@ use winit::monitor::{MonitorHandle, VideoModeHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::engine::assets::assets_dir;
-use crate::engine::render::scene_renderer::{
-    DEPTH_FORMAT, PREFERRED_SAMPLES, SceneFrame, SceneRenderer,
-};
+use crate::engine::render::scene_quality::{EDGE_SAMPLES, Edges, SceneQuality};
+use crate::engine::render::scene_renderer::{DEPTH_FORMAT, SceneFrame, SceneRenderer};
+use crate::engine::render::scene_scale::SceneScale;
 use crate::engine::render::ui_renderer::{
     LabelDraw, LabelId, TextAlign, TextStyle, TextureSetId, UiFrame, UiRenderer,
 };
@@ -45,8 +45,8 @@ use crate::game::menus::pointer::{Pointer, Pointers};
 use crate::game::menus::widgets::WINDOW_GONE;
 use crate::game::save;
 use crate::game::settings::{
-    AspectRatio, DisplayInfo, DisplayMode, DisplaySettings, MonitorInfo, Settings, VideoMode,
-    settings_path,
+    AspectRatio, DisplayInfo, DisplayMode, DisplaySettings, GraphicsSettings, MonitorInfo,
+    Settings, VideoMode, settings_path,
 };
 use crate::game::update::{self, Updater};
 use crate::game::world::screen::{MapKey, PanKey, TurnKey, WorldEvent, WorldScreen};
@@ -75,6 +75,8 @@ pub struct App {
     menu: Option<MainMenu>,
     /// The 3D layer, and the UI texture sets that show its images (see [`scene_views`]).
     scene: Option<(SceneRenderer, [TextureSetId; 2])>,
+    /// How large it is drawn while Dynamic Resolution sees to that.
+    scene_scale: SceneScale,
     renderer: Option<UiRenderer>,
     gpu: Option<GpuContext>,
     window: Option<Arc<Window>>,
@@ -114,14 +116,13 @@ impl App {
     pub fn new() -> Self {
         let settings_path = settings_path();
         let settings = Settings::load_or_default(settings_path.as_deref());
-        // The previous version has exited by now: its leftovers can go.
-        update::clean_up_previous_update();
         let updater = Updater::start();
         Self {
             world: None,
             pending_game: None,
             menu: None,
             scene: None,
+            scene_scale: SceneScale::default(),
             renderer: None,
             gpu: None,
             window: None,
@@ -247,7 +248,8 @@ impl App {
             .map(|font| assets_dir().join(font))
             .collect();
         let mut renderer = UiRenderer::new(gpu.device(), gpu.queue(), gpu.surface_format(), &fonts);
-        self.scene = Some(create_scene_layer(&gpu, &mut renderer));
+        let quality = scene_quality(&gpu, &self.settings.graphics);
+        self.scene = Some(create_scene_layer(&gpu, &mut renderer, quality));
         let size = window.inner_size();
         // An older settings file may keep an aspect ratio this monitor cannot display.
         snap_aspect_ratio(
@@ -284,6 +286,10 @@ impl App {
         self.scene_frame.clear();
         match self.world.as_mut() {
             Some(world) => {
+                if let Some(window) = &self.window {
+                    let size = window.inner_size();
+                    world.set_picture_grid(scene.grid([size.width, size.height]));
+                }
                 world.upload(gpu.queue(), scene);
                 world.build_frame(renderer, &mut self.ui_frame, &mut self.scene_frame);
             }
@@ -365,6 +371,10 @@ impl App {
         }
         let dt = frame_time.unwrap_or_default().min(MAX_ANIMATION_STEP);
 
+        if let Some(frame_time) = frame_time {
+            self.follow_frame_rate(frame_time);
+        }
+
         if let Some(pending) = self.pending_game.take_if(|pending| pending.shown) {
             self.start_game(pending.save.as_deref(), pending.hotseat);
         }
@@ -435,14 +445,16 @@ impl App {
                 event_loop.exit();
                 return true;
             }
-            Some(MenuEvent::Restart) => match update::restart() {
-                Ok(()) => {
-                    tracing::info!("restarting into the updated game");
-                    event_loop.exit();
-                    return true;
+            Some(MenuEvent::Restart) => {
+                // The files are the new version's already: if it does not start by itself,
+                // the player starts it.
+                match update::restart() {
+                    Ok(()) => tracing::info!("restarting into the updated game"),
+                    Err(error) => tracing::error!("{error:#}"),
                 }
-                Err(error) => tracing::error!("{error:#}"),
-            },
+                event_loop.exit();
+                return true;
+            }
             Some(MenuEvent::SettingsApplied { settings, save }) => {
                 self.apply_settings(settings, save);
             }
@@ -488,6 +500,19 @@ impl App {
         ) else {
             return;
         };
+        // The graphics options take effect here: the 3D layer is made anew if it was made with
+        // others, and its picture shown from the first frame on (see `Self::draw`).
+        let graphics = &self.settings.graphics;
+        let quality = scene_quality(gpu, graphics);
+        if *scene.quality() != quality {
+            *scene = SceneRenderer::new(gpu.device(), gpu.queue(), gpu.surface_format(), quality);
+        }
+        self.scene_scale = SceneScale::default();
+        scene.set_scale(if graphics.dynamic_resolution {
+            self.scene_scale.share()
+        } else {
+            graphics.resolution_scale.share()
+        });
         let size = window.inner_size();
         match WorldScreen::new(
             gpu.gpu(),
@@ -498,11 +523,15 @@ impl App {
             &assets_dir(),
             [size.width, size.height],
             self.settings.display,
+            graphics,
             save::saves_dir(),
             save.as_ref(),
             hotseat,
         ) {
-            Ok(world) => self.world = Some(world),
+            Ok(mut world) => {
+                world.set_speed(self.settings.gameplay.animation_speed);
+                self.world = Some(world);
+            }
             Err(error) => {
                 tracing::error!("cannot start a new game: {error}");
                 menu.resume();
@@ -510,9 +539,31 @@ impl App {
         }
     }
 
+    /// Lets Dynamic Resolution follow how long the frames of a game take, the last one
+    /// `frame_time`.
+    fn follow_frame_rate(&mut self, frame_time: Duration) {
+        let graphics = &self.settings.graphics;
+        if !graphics.dynamic_resolution || self.world.is_none() || !self.focused {
+            return;
+        }
+        // No faster than frames come at all.
+        let display = &self.settings.display;
+        let refresh = self.refresh_millihertz.filter(|_| display.vsync);
+        let spacing = frame_spacing(display.frame_limit(true), refresh).unwrap_or_default();
+        let wanted = graphics.dynamic_resolution_target.frame_time().max(spacing);
+        if self.scene_scale.record(frame_time, wanted)
+            && let Some((scene, _)) = &mut self.scene
+        {
+            let share = self.scene_scale.share();
+            tracing::info!(share, "the 3D layer's size follows the frame rate");
+            scene.set_scale(share);
+        }
+    }
+
     /// Makes `settings` current: applies display changes and, when `save`, writes them
-    /// to disk. Audio and graphics values are only stored (there is no audio playback
-    /// yet, and the 3D layer does not read the graphics settings yet).
+    /// to disk. The graphics options take effect as a game is opened ([`Self::start_game`];
+    /// they are changed only between games), and audio values are only stored (there is no
+    /// audio playback yet).
     fn apply_settings(&mut self, mut settings: Settings, save: bool) {
         // A value the monitor cannot display (e.g. loaded from an older file) falls
         // back to Auto before anything sees it.
@@ -607,6 +658,26 @@ impl App {
         self.refresh_window_frame();
         if let Some(menu) = self.menu.as_mut() {
             menu.set_applied_settings(settings);
+        }
+    }
+
+    /// The keys + and - during a game: its animations go faster or slower, in the games to
+    /// come too. Held, a key changes the speed on and on; as it goes up the speed is saved.
+    fn change_speed(&mut self, change: SpeedKey, pressed: bool) {
+        if !pressed {
+            self.save_settings();
+            return;
+        }
+        let speed = &mut self.settings.gameplay.animation_speed;
+        *speed = match change {
+            SpeedKey::Faster => speed.faster(),
+            SpeedKey::Slower => speed.slower(),
+        };
+        if let Some(world) = self.world.as_mut() {
+            world.change_speed(*speed);
+        }
+        if let Some(menu) = self.menu.as_mut() {
+            menu.set_applied_settings(self.settings);
         }
     }
 
@@ -857,6 +928,12 @@ impl ApplicationHandler for App {
                     && let Some(world) = self.world.as_mut()
                     && world.hurry(event.state == ElementState::Pressed)
                 {
+                    return;
+                }
+                if self.world.is_some()
+                    && let Some(change) = speed_key(&event.logical_key)
+                {
+                    self.change_speed(change, event.state == ElementState::Pressed);
                     return;
                 }
                 if event.state != ElementState::Pressed || event.repeat {
@@ -1272,21 +1349,25 @@ fn menu_key(key: PhysicalKey, shift: bool) -> Option<MenuKey> {
     })
 }
 
-/// The 3D layer with multisampling where the adapter supports it, and the UI texture
-/// sets that show its images (repointed whenever the layer's target is resized; see
-/// [`scene_views`]).
+/// What the 3D layer is made with for `graphics` on this graphics card.
+fn scene_quality(gpu: &GpuContext, graphics: &GraphicsSettings) -> SceneQuality {
+    let formats = [gpu.surface_format(), DEPTH_FORMAT];
+    let multisampling = gpu.supports_multisampling(&formats, EDGE_SAMPLES);
+    let quality = graphics.scene_quality(multisampling);
+    if !multisampling && graphics.scene_quality(true).edges == Edges::Sampled {
+        tracing::warn!("no {EDGE_SAMPLES}x multisampling here: edges are smoothed afterwards");
+    }
+    quality
+}
+
+/// The 3D layer, and the UI texture sets that show its images (repointed whenever the
+/// layer's target is resized; see [`scene_views`]).
 fn create_scene_layer(
     gpu: &GpuContext,
     renderer: &mut UiRenderer,
+    quality: SceneQuality,
 ) -> (SceneRenderer, [TextureSetId; 2]) {
-    let format = gpu.surface_format();
-    let samples = if gpu.supports_multisampling(&[format, DEPTH_FORMAT], PREFERRED_SAMPLES) {
-        PREFERRED_SAMPLES
-    } else {
-        tracing::warn!("no {PREFERRED_SAMPLES}x multisampling for the 3D layer; edges will alias");
-        1
-    };
-    let scene = SceneRenderer::new(gpu.device(), gpu.queue(), format, samples);
+    let scene = SceneRenderer::new(gpu.device(), gpu.queue(), gpu.surface_format(), quality);
     let textures = scene_views(&scene)
         .map(|view| renderer.create_view_texture(gpu.device(), "3D layer", view));
     (scene, textures)
@@ -1340,7 +1421,23 @@ fn type_into(world: &mut WorldScreen, event: &KeyEvent, modifiers: ModifiersStat
     }
 }
 
-/// WASD (by position, so any keyboard layout) and the arrow keys pan the world map.
+/// A change of the animations' speed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpeedKey {
+    Faster,
+    Slower,
+}
+
+/// The keys + and - by what is typed, so on any keyboard layout and the numpad; + without Shift
+/// too, where it shares its key with =.
+fn speed_key(key: &Key) -> Option<SpeedKey> {
+    match key.as_ref() {
+        Key::Character("+" | "=") => Some(SpeedKey::Faster),
+        Key::Character("-" | "_") => Some(SpeedKey::Slower),
+        _ => None,
+    }
+}
+
 /// The land a digit key names on the world map: 1 the first, up to 9.
 fn land_key(key: PhysicalKey) -> Option<usize> {
     let PhysicalKey::Code(code) = key else {
@@ -1360,6 +1457,7 @@ fn land_key(key: PhysicalKey) -> Option<usize> {
     digits.iter().position(|keys| keys.contains(&code))
 }
 
+/// WASD (by position, so any keyboard layout) and the arrow keys pan the world map.
 fn pan_key(key: PhysicalKey) -> Option<PanKey> {
     let PhysicalKey::Code(code) = key else {
         return None;
@@ -1563,6 +1661,14 @@ mod tests {
         assert_eq!(land_key(key(KeyCode::Digit9)), Some(8));
         assert_eq!(land_key(key(KeyCode::Digit0)), None);
         assert_eq!(land_key(key(KeyCode::KeyW)), None);
+        for (typed, change) in [
+            ("+", Some(SpeedKey::Faster)),
+            ("=", Some(SpeedKey::Faster)),
+            ("-", Some(SpeedKey::Slower)),
+            ("0", None),
+        ] {
+            assert_eq!(speed_key(&Key::Character(typed.into())), change);
+        }
     }
 
     #[test]

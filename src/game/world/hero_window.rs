@@ -5,10 +5,13 @@
 //! them a parchment tells of it: its level, moves, leadership and sight, and always under
 //! them the abilities it has learned (the owner's word of 2026-12-29). On the right the
 //! hero itself stands in its chamber (see [`super::arena`]) between the places for what it
-//! wears, over its bag (see [`super::bag`]).
+//! wears, over its bag (see [`super::bag`]); dragging it aside turns it round, to be seen
+//! from every side (the owner's word of 2026-12-30).
 //!
 //! The window is one picture, `assets/ui/gothic/hero.webp` (drawn by `tools/ui`), clear
 //! where the chamber shows; positions are reference pixels of it.
+
+use std::f32::consts::TAU;
 
 use glam::{Vec2, Vec3};
 
@@ -25,6 +28,7 @@ use crate::engine::ui::text_field::TextField;
 use crate::game::locale::Language;
 use crate::game::menus::gothic::{self, Livery, Portrait, fitted};
 use crate::game::menus::widgets::{self, FULL_UV, UiKit, canvas_scaled, push_flat, push_image};
+use crate::game::settings::quality::EffectsDetail;
 
 /// Where its corner stands on the reference canvas: in the middle.
 pub const CORNER: [f32; 2] = [260.0, 20.0];
@@ -82,6 +86,8 @@ pub const BACKDROP: f32 = 0.6;
 const EMBERS: u32 = 9;
 /// How wide the hero's shadow is, a share of its height.
 const SHADOW_SHARE: f32 = 0.34;
+/// How far the hero is dragged aside to go once round (reference px): the stage's width.
+const ONCE_ROUND: f32 = gothic::HERO_STAGE.w;
 
 /// The lines over the header.
 const LINES: [&str; 4] = ["Level", "Moves", "Leadership", "Sight"];
@@ -111,6 +117,43 @@ pub struct Plate<'a> {
     /// Whether the player may change it, and whether the pointer is on it.
     pub open: bool,
     pub pointed: bool,
+}
+
+/// How the hero stands on its stage: turned about as far as it was dragged.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stance {
+    /// Radians to the viewer's right from how it stands at first.
+    turned: f32,
+    /// Where the pointer that turns it was last (physical px), while it does.
+    held: Option<f32>,
+}
+
+impl Stance {
+    /// The pointer went down on the hero at `x` px.
+    pub fn hold(&mut self, x: f32) {
+        self.held = Some(x);
+    }
+
+    /// The pointer moved to `x` px, `scale` px to a reference one: a held hero turns with
+    /// it, its near side going where the pointer goes.
+    pub fn moved(&mut self, x: f32, scale: f32) {
+        if let Some(last) = &mut self.held {
+            let turn = (x - *last) / scale.max(1e-3) * TAU / ONCE_ROUND;
+            if turn.is_finite() {
+                self.turned = (self.turned + turn).rem_euclid(TAU);
+                *last = x;
+            }
+        }
+    }
+
+    /// The pointer came up: the hero stays as it stands.
+    pub fn let_go(&mut self) {
+        self.held = None;
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
 }
 
 pub struct HeroWindow {
@@ -148,21 +191,23 @@ impl HeroWindow {
             .chain(self.skills.into_iter().flatten())
     }
 
-    /// What is under the window: the chamber, and in it `figure`, drawn into `scene` in
-    /// front of all the map (see [`SceneFrame::begin_front`]), which `front` shows through
-    /// `material`. `time` moves the embers.
+    /// What is under the window: the chamber, and in it `figure` as its `stance` tells, drawn
+    /// into `scene` in front of all the map (see [`SceneFrame::begin_front`]), which `front`
+    /// shows through `material`. `time` moves the embers.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_chamber(
         frame: &mut UiFrame,
         scene: &mut SceneFrame,
         kit: &UiKit,
         figure: &mut Figure,
+        stance: Stance,
         front: TextureSetId,
         material: SpriteMaterial,
         time: f32,
         scale: f32,
         origin: [f32; 2],
         viewport: [f32; 2],
+        effects: &EffectsDetail,
     ) {
         let art = &kit.gothic;
         let size = Vec2::from(viewport);
@@ -175,12 +220,13 @@ impl HeroWindow {
         arena::push_shadow(sprites, art, &camera, Vec3::ZERO, SHADOW_SHARE, 1.0);
         scene.begin_front(arena::chamber_light());
         // As high as the chamber was drawn for, whatever its height on the map, and
-        // turned a little aside from the viewer.
+        // turned a little aside from the viewer until it is turned by hand.
         let tall = 1.0 / figure.kind().height_tiles.max(1e-3);
         let facing = facing_towards(Vec2::ZERO, Vec2::new(-0.25, 1.0)).unwrap_or(0.0);
+        let facing = facing + stance.turned;
         figure.draw_on_stage(&camera, Vec3::ZERO, facing, tall, scene);
         push_image(sprites, front, window, FULL_UV, material);
-        arena::push_embers(sprites, art, chamber, scale, EMBERS, time);
+        arena::push_embers(sprites, art, chamber, scale, EMBERS, time, effects);
     }
 
     /// Draws the window for `figure` at `scale` with the reference canvas's corner at
@@ -387,6 +433,32 @@ mod tests {
     use super::*;
     use crate::game::world::skills;
     use crate::game::world::squad::LANES;
+
+    #[test]
+    fn the_hero_turns_as_far_as_it_is_dragged() {
+        let mut stance = Stance::default();
+        // Nothing turns it while it is not held.
+        stance.moved(500.0, 1.0);
+        assert_eq!(stance.turned, 0.0);
+        stance.hold(500.0);
+        stance.moved(500.0 + ONCE_ROUND / 8.0, 1.0);
+        stance.moved(500.0 + ONCE_ROUND / 4.0, 1.0);
+        assert!((stance.turned - TAU / 4.0).abs() < 1e-4);
+        // Let go it stays so, and goes on from there when it is held again.
+        stance.let_go();
+        stance.moved(0.0, 1.0);
+        assert!((stance.turned - TAU / 4.0).abs() < 1e-4);
+        stance.hold(0.0);
+        stance.moved(-ONCE_ROUND / 2.0, 1.0);
+        assert!((stance.turned - 3.0 * TAU / 4.0).abs() < 1e-4);
+        // Once round is the stage's width whatever the window's size.
+        let mut small = Stance::default();
+        small.hold(0.0);
+        small.moved(0.25 * ONCE_ROUND * 0.5, 0.5);
+        assert!((small.turned - TAU / 4.0).abs() < 1e-4);
+        small.moved(f32::NAN, 0.5);
+        assert!(small.turned.is_finite());
+    }
 
     #[test]
     fn the_window_s_texts_are_translated() {

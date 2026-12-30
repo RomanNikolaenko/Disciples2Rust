@@ -43,7 +43,7 @@ use super::economy::CAPITAL_GUARD;
 use super::experience::{self, Rank};
 use super::fighter_window::{About, FighterWindow};
 use super::figure::{Figure, FigureKind, NAME_LETTERS};
-use super::hero_window::{self, HeroWindow, Plate};
+use super::hero_window::{self, HeroWindow, Plate, Stance};
 use super::items;
 use super::skill_view::known_skills;
 #[cfg(doc)]
@@ -63,6 +63,7 @@ use crate::game::menus::gothic::{self, Face, Portrait, fitted};
 use crate::game::menus::widgets::{
     self, STONE_BUTTON_SIZE, StoneButton, UiKit, canvas_origin, canvas_scaled, palette, push_flat,
 };
+use crate::game::settings::quality::EffectsDetail;
 
 /// Places in a grid. Pointer ids from `base`: the squad's places (in [`Cell::all`]
 /// order), the garrison's, then "Close", "Upgrade", "Buildings", the empty hero's card,
@@ -223,10 +224,13 @@ pub struct SquadView {
     base: usize,
     language: Language,
     hero_window: HeroWindow,
+    /// How the hero stands in it.
+    stance: Stance,
     bag: Bag,
     /// What of a row the wheel has turned so far.
     wheel: f32,
     fighter_window: FighterWindow,
+    effects: EffectsDetail,
     /// The seconds the embers round the hero's window have flown.
     time: f32,
     capital_title: LabelId,
@@ -261,7 +265,12 @@ pub struct SquadView {
 
 impl SquadView {
     /// Pointer ids run from `base` (see [`Self::hit_test`]).
-    pub fn new(renderer: &mut UiRenderer, language: Language, base: usize) -> Self {
+    pub fn new(
+        renderer: &mut UiRenderer,
+        language: Language,
+        base: usize,
+        effects: EffectsDetail,
+    ) -> Self {
         let centered = TextStyle::CENTERED;
         let bold = TextStyle {
             bold: true,
@@ -291,7 +300,9 @@ impl SquadView {
             watching: false,
             base,
             language,
+            effects,
             hero_window: HeroWindow::new(renderer, language),
+            stance: Stance::default(),
             bag: Bag::new(renderer, language),
             wheel: 0.0,
             fighter_window: FighterWindow::new(renderer, language),
@@ -338,6 +349,7 @@ impl SquadView {
         self.figure = figure;
         self.set_keep(keep);
         self.settle();
+        self.stance = Stance::default();
         self.bag.open();
         self.close.reset_animation();
         self.upgrade.reset_animation();
@@ -549,12 +561,14 @@ impl SquadView {
             scene,
             kit,
             figure,
+            self.stance,
             front,
             material,
             self.time,
             self.scale,
             self.origin,
             self.viewport,
+            &self.effects,
         );
     }
 
@@ -576,28 +590,46 @@ impl SquadView {
         match self.bag.landing(x, y) {
             Some(Spot::Worn(place)) => Some(Onto::Worn(place)),
             Some(Spot::Bag(index)) => Some(Onto::Bag(index)),
-            _ => {
-                let Rect {
-                    x: left,
-                    y: top,
-                    w,
-                    h,
-                } = gothic::HERO_STAGE;
-                let [across, down] = hero_window::CORNER;
-                let stage = self.at(across + left, down + top, w, h);
-                stage.contains(x, y).then_some(Onto::Hero)
-            }
+            _ => self.on_stage(x, y).then_some(Onto::Hero),
         }
     }
 
+    /// Whether the screen position (`x`, `y`) is where the hero stands in its window.
+    fn on_stage(&self, x: f32, y: f32) -> bool {
+        let Rect {
+            x: left,
+            y: top,
+            w,
+            h,
+        } = gothic::HERO_STAGE;
+        let [across, down] = hero_window::CORNER;
+        self.in_hero_window() && self.at(across + left, down + top, w, h).contains(x, y)
+    }
+
+    /// Whether the hero can be taken there to turn it round, or is being turned: beside
+    /// the places for what it wears, even one a spy saw.
+    pub fn turns_hero(&self, [x, y]: [f32; 2]) -> bool {
+        if self.stance.is_held() {
+            return true;
+        }
+        self.told_of.is_none()
+            && self.drag.dragged().is_none()
+            && self.on_stage(x, y)
+            && (self.bag.landing(x, y)).is_none_or(|spot| !matches!(spot, Spot::Worn(_)))
+    }
+
     /// The pointer went down at (`x`, `y`): it holds the fighter or the item there, if
-    /// any, to drag it.
+    /// any, to drag it, or the hero in its window, to turn it round.
     pub fn press(
         &mut self,
         [x, y]: [f32; 2],
         figure: Option<&Figure>,
         garrison: Option<&Garrison>,
     ) {
+        if self.turns_hero([x, y]) {
+            self.stance.hold(x);
+            return;
+        }
         if self.watching || self.told_of.is_some() {
             return;
         }
@@ -622,6 +654,7 @@ impl SquadView {
         figure: Option<&Figure>,
         garrison: Option<&Garrison>,
     ) -> bool {
+        self.stance.moved(at[0], self.scale);
         let Some(held) = self.drag.moved(at, DRAG_FROM * self.scale) else {
             return false;
         };
@@ -650,6 +683,7 @@ impl SquadView {
         figure: Option<&mut Figure>,
         garrison: Option<&mut Garrison>,
     ) -> bool {
+        self.stance.let_go();
         self.open_to.clear();
         let Some(held) = self.drag.release() else {
             return false;
@@ -663,6 +697,7 @@ impl SquadView {
 
     /// What is held or dragged goes back to its place; whether anything was dragged.
     pub fn put_back(&mut self) -> bool {
+        self.stance.let_go();
         self.open_to.clear();
         self.drag.release().is_some()
     }
@@ -719,6 +754,7 @@ impl SquadView {
                 return None;
             }
             self.hero_open = true;
+            self.stance = Stance::default();
             self.bag.open();
             return Some(SquadEvent::Turned);
         }
@@ -849,6 +885,9 @@ impl SquadView {
     /// What the pointer is on: what a drop would go to while something is dragged, what
     /// it would click otherwise.
     fn pointed(&self, hovered: Option<usize>, pointer: Option<[f32; 2]>) -> Option<Onto> {
+        if self.stance.is_held() {
+            return None;
+        }
         if self.drag.dragged().is_some() {
             return pointer.and_then(|[x, y]| self.onto_at(x, y));
         }

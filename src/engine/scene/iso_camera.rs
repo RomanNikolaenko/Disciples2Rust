@@ -16,12 +16,13 @@
 //! world unit across the view; the center (a map point) is kept on the map.
 //!
 //! The picture snaps to whole pixels (see [`IsoCamera::view`]): panning moves it by whole
-//! pixels, and the center shows up to half a pixel off the screen's middle.
+//! pixels, and the center shows up to half a pixel off the screen's middle. A picture drawn
+//! smaller than the screen has larger ones (see [`IsoCamera::set_grid`]).
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use glam::camera::rh::proj::directx;
-use glam::{Mat2, Mat3, Mat4, Vec2, Vec3, Vec4Swizzles as _};
+use glam::{Affine2, Mat2, Mat3, Mat4, Vec2, Vec3, Vec4, Vec4Swizzles as _};
 
 /// Turn about +Y of the direction the camera looks from, as it starts: from the map's
 /// south-east.
@@ -56,6 +57,9 @@ pub struct IsoCamera {
     /// Angle between the ground and the direction it looks along, [`LOWEST_PITCH`] to a
     /// right angle (straight down).
     pitch: f32,
+    /// Pixels of the picture drawn by it per screen pixel, across and down (see
+    /// [`Self::set_grid`]).
+    grid: Vec2,
 }
 
 impl IsoCamera {
@@ -71,6 +75,7 @@ impl IsoCamera {
             max_zoom: max_zoom.max(min_zoom),
             yaw: START_YAW,
             pitch: PITCH,
+            grid: Vec2::ONE,
         };
         camera.zoom = camera.clamp_zoom_value(zoom);
         camera
@@ -115,6 +120,14 @@ impl IsoCamera {
         self.viewport
     }
 
+    /// The picture is drawn with `grid` pixels per screen pixel, across and down, and laid
+    /// over the screen: the view snaps to those (see [`Self::view`]).
+    pub fn set_grid(&mut self, grid: Vec2) {
+        if grid.is_finite() && grid.min_element() > 0.0 {
+            self.grid = grid;
+        }
+    }
+
     /// Clamps `zoom` to the allowed range.
     pub fn clamp_zoom_value(&self, zoom: f32) -> f32 {
         if zoom.is_finite() {
@@ -147,10 +160,10 @@ impl IsoCamera {
         // The eye in view terms: the center turned, stood back towards the viewer (+Z).
         let target = Vec3::new(self.center.x, 0.0, self.center.y);
         let mut eye = rotation.transform_vector3(target) + Vec3::Z * EYE_DISTANCE;
-        // Across the view one world unit is `zoom` pixels (see `clip_from_world`).
-        let pixel = self.zoom.max(1e-3);
-        eye.x = (eye.x * pixel).round() / pixel;
-        eye.y = (eye.y * pixel).round() / pixel;
+        // Across the view one world unit is `zoom` screen pixels (see `clip_from_world`).
+        let pixels = self.grid * self.zoom.max(1e-3);
+        eye.x = (eye.x * pixels.x).round() / pixels.x;
+        eye.y = (eye.y * pixels.y).round() / pixels.y;
         let mut view = rotation;
         view.w_axis = (-eye).extend(1.0);
         view
@@ -175,6 +188,29 @@ impl IsoCamera {
         let half = self.viewport.max(Vec2::ONE) / (2.0 * self.zoom);
         // wgpu's clip space is Direct3D's: depth 0..1, y up.
         directx::orthographic(-half.x, half.x, -half.y, half.y, NEAR, FAR) * self.view()
+    }
+
+    /// Where on the screen of `before` (0..1 across and down) the ground was that this camera
+    /// shows at a place of its own screen (likewise), told at the ground's height 0: under
+    /// an orthographic camera the same for all of it. `None` where the ground is seen too
+    /// much from beside to tell.
+    pub fn ground_since(&self, before: &Self) -> Option<Affine2> {
+        // From the ground's (x, z) to the screen.
+        let laid = |camera: &Self| {
+            let m = camera.clip_from_world();
+            let place = |v: Vec4| Vec2::new(v.x, -v.y) * 0.5;
+            Affine2::from_cols(
+                place(m.x_axis),
+                place(m.z_axis),
+                place(m.w_axis) + Vec2::splat(0.5),
+            )
+        };
+        let now = laid(self);
+        if now.matrix2.determinant().abs() < 1e-9 {
+            return None;
+        }
+        let since = laid(before) * now.inverse();
+        since.is_finite().then_some(since)
     }
 
     /// Screen position of world point `world`.
@@ -503,5 +539,41 @@ mod tests {
         // Nonsense keeps the turn.
         camera.set_yaw(f32::NAN);
         assert_eq!(camera.yaw(), 1.3);
+    }
+
+    #[test]
+    fn a_smaller_picture_snaps_to_its_own_pixels() {
+        let mut camera = camera();
+        let grid = Vec2::new(0.5, 0.6);
+        camera.set_grid(grid);
+        let at = |camera: &IsoCamera| {
+            let clip = camera.clip_from_world() * Vec4::new(1.0, 0.0, 1.0, 1.0);
+            clip.xy() * camera.viewport() * grid / 2.0
+        };
+        let before = at(&camera);
+        for step in 1..20 {
+            camera.pan_screen(Vec2::new(0.37, 0.53) * step as f32);
+            let moved = at(&camera) - before;
+            assert!(
+                (moved - moved.round()).abs().max_element() < 0.01,
+                "{moved}"
+            );
+        }
+    }
+
+    #[test]
+    fn it_tells_where_the_ground_was_on_the_screen_before() {
+        let before = camera();
+        let mut now = before;
+        now.set_yaw(before.yaw() + 0.3);
+        now.zoom_at(Vec2::new(200.0, 100.0), before.zoom() * 1.4);
+        let since = now.ground_since(&before).unwrap();
+        for point in [Vec3::new(3.0, 0.0, 4.0), Vec3::new(7.5, 0.0, 1.0)] {
+            let share = |camera: &IsoCamera| camera.point_to_screen(point) / camera.viewport();
+            let told = since.transform_point2(share(&now));
+            assert!(told.abs_diff_eq(share(&before), 1e-3), "{told}");
+        }
+        let still = before.ground_since(&before).unwrap();
+        assert!(still.abs_diff_eq(Affine2::IDENTITY, 1e-4));
     }
 }

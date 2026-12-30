@@ -13,6 +13,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import forge as f  # noqa: E402
 import guardian  # noqa: E402
+import scroll  # noqa: E402
+import title  # noqa: E402
 
 U = 0.01
 
@@ -1061,6 +1063,8 @@ PIECES = {
     "panel": (panel, 420, 420, 2.0),
     "crest": (crest, 260, 130, 2.0),
     "nobody": (nobody, 210, 240, 2.0),
+    "scroll": (scroll.scroll, *scroll.SIZE, 1.25),
+    "title": (title.title, *title.SIZE, 2.0),
 }
 
 

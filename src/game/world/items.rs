@@ -71,7 +71,7 @@ pub enum Boost {
     Armor(u32),
     /// The hero's initiative, percent more.
     Initiative(u32),
-    /// Straight steps over open ground more each turn.
+    /// Steps over open ground more each turn.
     Steps(u32),
     /// The squad's leadership, more.
     Leadership(u32),
@@ -339,7 +339,7 @@ impl Gear {
     /// In movement points.
     pub fn moves(&self) -> u32 {
         self.sum(|boost| match boost {
-            Boost::Steps(steps) => Some(steps * path::STRAIGHT),
+            Boost::Steps(steps) => Some(steps * path::STEP),
             _ => None,
         })
     }
@@ -440,7 +440,7 @@ mod tests {
             gear.bag(),
             [item("dawnsteel_blade"), item("seal_of_command")]
         );
-        assert_eq!(gear.moves(), 2 * path::STRAIGHT);
+        assert_eq!(gear.moves(), 2 * path::STEP);
         assert_eq!(gear.armor(), 10);
         assert_eq!(gear.strength(), 15);
         assert_eq!(gear.leadership(), 0, "a carried item gives nothing");

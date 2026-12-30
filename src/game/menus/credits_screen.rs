@@ -1,5 +1,5 @@
 //! Credits screen: a centered title, credit sections, and a plain Back to Menu button
-//! like the main menu's Update button (the mockup shows no way back; the button sits
+//! (the mockup shows no way back; the button sits
 //! where Settings has its own).
 
 use super::widgets::{self, FULL_UV, FlatButton, UiKit, canvas_origin, canvas_scaled, palette};

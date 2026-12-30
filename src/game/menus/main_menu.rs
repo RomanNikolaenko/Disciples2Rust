@@ -14,12 +14,17 @@
 //!   crystals, which light up on hover. The light stays inside them (no halo).
 //!
 //! The background is the painting `menu_background.webp`, animated by [`MenuBackground`].
+//! Over the Main screen's buttons stands the game's title, `gothic/title.webp` (drawn by
+//! `tools/ui/title.py`); it fades with them.
 //! The panel shade, slider knob, ornaments and brush underline are placeholders from
 //! `examples/generate_placeholder_assets.rs`.
 //!
 //! Screens switch through [`ScreenFlow`]: the whole group fades out, the screen changes,
 //! then it fades back in. Load, Settings and Credits darken the background with an
 //! overlay that fades with the group. "Load game" is enabled while there are saves.
+//!
+//! The Main screen shows the game's version in its bottom-right corner, and a window about a
+//! newer one opens over it by itself (see [`UpdatePrompt`]).
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -30,14 +35,14 @@ use super::credits_screen::CreditsScreen;
 use super::load_screen::{LoadChoice, LoadScreen};
 use super::screen_flow::{FlowEvent, ScreenFlow, Transition};
 use super::settings_screen::{SettingsEvent, SettingsScreen, WHEEL_LINE};
+use super::update_prompt::UpdatePrompt;
 use super::widgets::{
-    self, DIALOG_CANCEL, DIALOG_CONFIRM, Dialog, FULL_UV, FlatButton, REFERENCE_SIZE,
-    STONE_BUTTON_GAP, STONE_BUTTON_SIZE, StoneButton, UiKit, game_image_material, palette, scaled,
-    ui_scale,
+    self, DIALOG_CANCEL, DIALOG_CONFIRM, Dialog, FULL_UV, REFERENCE_SIZE, STONE_BUTTON_GAP,
+    STONE_BUTTON_SIZE, StoneButton, UiKit, game_image_material, palette, scaled, ui_scale,
 };
 use crate::engine::render::Gpu;
 use crate::engine::render::ui_renderer::{
-    LabelId, SpriteMaterial, TextStyle, TextureSetId, UiFrame, UiRenderer,
+    LabelId, SpriteMaterial, TextAlign, TextStyle, TextureSetId, UiFrame, UiRenderer,
 };
 use crate::engine::ui::geometry::Rect;
 use crate::engine::ui::hit::{Hit, topmost_hit};
@@ -45,10 +50,11 @@ use crate::engine::ui::pointer::{PointerPosition, PointerRouter};
 use crate::game::locale::Language;
 use crate::game::save;
 use crate::game::settings::{DisplayInfo, Settings};
-use crate::game::update::{UpdateState, Updater};
+use crate::game::update::{UpdateState, Updater, Version};
 use crate::game::world::data;
 
-const MENU_LEFT: f32 = 110.0;
+/// Left edge of the main column, so that it stands under the middle of the title.
+const MENU_LEFT: f32 = TITLE.x + (TITLE.w - BUTTON_SIZE[0]) / 2.0;
 /// Top of the main column, so that the column is centered vertically.
 const MENU_TOP: f32 = (REFERENCE_SIZE[1] - column_height()) / 2.0;
 /// The main buttons have the stone button's default size and gap.
@@ -57,6 +63,9 @@ const BUTTON_PITCH: f32 = BUTTON_SIZE[1] + STONE_BUTTON_GAP;
 /// Extra space before buttons that start a new section (e.g. Exit).
 const SECTION_GAP: f32 = 28.0;
 const PANEL_WIDTH: f32 = 780.0;
+/// The title over the main column: its picture, a little smoke and some twigs wider than
+/// its letters, which stand in its middle (reference pixels).
+const TITLE: Rect = Rect::new(50.0, 24.0, 760.0, 300.0);
 /// Shown while a game opens (a few seconds the window cannot answer), on the middle of
 /// the screen: its height and text size (reference pixels).
 const LOADING: &str = "Loading…";
@@ -73,9 +82,11 @@ const DATA_PROBLEM_MARGIN: f32 = 24.0;
 const DATA_PROBLEM_PLATE: [f32; 2] = [72.0, 124.0];
 const DATA_PROBLEM_LINES: [[f32; 3]; 3] =
     [[14.0, 32.0, 22.0], [50.0, 30.0, 20.0], [84.0, 26.0, 16.0]];
-/// The Update button's gap to the screen's bottom edge and to its right edge (the
-/// same), reference pixels.
-const UPDATE_MARGIN: f32 = 16.0;
+/// The version's gap to the screen's bottom edge and to its right edge (the same), its
+/// width, height and text size (reference pixels).
+const VERSION_MARGIN: f32 = 16.0;
+const VERSION_SIZE: [f32; 2] = [220.0, 24.0];
+const VERSION_TEXT_SIZE: f32 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -160,10 +171,8 @@ pub enum MenuEvent {
 /// [`DIALOG_CONFIRM`](super::widgets::DIALOG_CONFIRM) / `DIALOG_CANCEL`. Main buttons use
 /// ids 0..4, so this stays clear of them.
 const EXIT_DIALOG_ID: usize = 100;
-/// Hit id of the Update button (right after the main buttons).
-const UPDATE_ID: usize = MAIN_BUTTONS.len();
-/// Hit id base of the update confirmation's buttons.
-const UPDATE_DIALOG_ID: usize = 110;
+/// Hit id base of the window about a newer version.
+const UPDATE_PROMPT_ID: usize = 110;
 /// Hit id base of the new game's choice: against the computer, or two players.
 const NEW_GAME_DIALOG_ID: usize = 120;
 
@@ -172,6 +181,7 @@ pub struct MainMenu {
     kit: Rc<UiKit>,
     background: MenuBackground,
     panel: TextureSetId,
+    title: TextureSetId,
     /// Same order as [`MAIN_BUTTONS`].
     main_buttons: Vec<StoneButton>,
     settings: SettingsScreen,
@@ -187,11 +197,10 @@ pub struct MainMenu {
     updater: Updater,
     /// The updater's state as of this frame.
     update_state: UpdateState,
-    /// Bottom-right: lights up when a newer release can be installed.
-    update_button: FlatButton,
-    /// "Install the update?" confirmation.
-    update_dialog: Dialog,
-    update_dialog_open: bool,
+    /// Opens by itself when there is a newer version.
+    update_prompt: UpdatePrompt,
+    /// Bottom-right: the game's version.
+    version_label: LabelId,
     /// "New game" asks who plays the rival: the computer or a second player.
     new_game_dialog: Dialog,
     new_game_dialog_open: bool,
@@ -243,6 +252,10 @@ impl MainMenu {
         let panel =
             renderer.create_texture_set(device, queue, "menu panel shade", &panel_image, None);
 
+        // (Without its file nothing is shown.)
+        let title_image = widgets::load_color(&ui_dir.join("gothic/title.webp"), [1, 1], [0; 4]);
+        let title = renderer.create_texture_set(device, queue, "menu title", &title_image, None);
+
         let main_buttons = MAIN_BUTTONS
             .iter()
             .map(|spec| StoneButton::new(renderer, spec.label, spec.enabled))
@@ -251,8 +264,12 @@ impl MainMenu {
         let credits = CreditsScreen::new(renderer);
         let load = LoadScreen::new(renderer);
         let exit_dialog = Dialog::new(renderer, "Exit the game?", ["Exit", "Cancel"]);
-        let update_button = FlatButton::new(renderer);
-        let update_dialog = Dialog::new(renderer, "Install the update?", ["Update", "Cancel"]);
+        let update_prompt = UpdatePrompt::new(renderer);
+        let version_style = TextStyle {
+            bold: false,
+            align: TextAlign::Right,
+        };
+        let version_label = renderer.create_label(&Version::current().to_string(), version_style);
         let new_game_dialog = Dialog::new(
             renderer,
             "New game",
@@ -270,6 +287,7 @@ impl MainMenu {
             kit,
             background,
             panel,
+            title,
             main_buttons,
             settings,
             credits,
@@ -280,9 +298,8 @@ impl MainMenu {
             exit_dialog_open: false,
             updater,
             update_state,
-            update_button,
-            update_dialog,
-            update_dialog_open: false,
+            update_prompt,
+            version_label,
             new_game_dialog,
             new_game_dialog_open: false,
             hotseat: false,
@@ -337,12 +354,7 @@ impl MainMenu {
         self.load.layout(self.scale, self.viewport);
         self.exit_dialog
             .layout(self.scale, self.viewport, &self.kit);
-        self.update_button.place(update_button_rect(
-            self.update_button.size,
-            self.scale,
-            self.viewport,
-        ));
-        self.update_dialog
+        self.update_prompt
             .layout(self.scale, self.viewport, &self.kit);
         self.new_game_dialog
             .layout(self.scale, self.viewport, &self.kit);
@@ -449,19 +461,10 @@ impl MainMenu {
                         }
                         _ => {}
                     }
-                } else if self.update_dialog_open {
-                    match id.checked_sub(UPDATE_DIALOG_ID) {
-                        Some(DIALOG_CONFIRM) => {
-                            self.update_dialog_open = false;
-                            self.focus = None;
-                            tracing::info!("update confirmed");
-                            self.updater.install();
-                        }
-                        Some(DIALOG_CANCEL) => {
-                            self.update_dialog_open = false;
-                            self.focus = None;
-                        }
-                        _ => {}
+                } else if self.update_prompt.is_open() {
+                    if let Some(part) = id.checked_sub(UPDATE_PROMPT_ID) {
+                        self.update_prompt.click(part, &self.updater);
+                        self.follow_updater();
                     }
                 } else if self.new_game_dialog_open {
                     // Either button starts the game: against the computer, or for two.
@@ -476,13 +479,6 @@ impl MainMenu {
                     self.starting_game = true;
                     tracing::info!(hotseat, "new game chosen");
                     self.flow.request(Transition::Exit);
-                } else if id == UPDATE_ID {
-                    // Installing asks first; its buttons take the focus.
-                    if update_button_text(&self.update_state, Language::English).1 {
-                        self.update_dialog_open = true;
-                        self.update_dialog.show();
-                        self.focus = Some(UPDATE_DIALOG_ID + DIALOG_CONFIRM);
-                    }
                 } else {
                     match MAIN_BUTTONS.get(id).map(|spec| spec.command) {
                         Some(Command::OpenSettings) => {
@@ -580,11 +576,8 @@ impl MainMenu {
                         EXIT_DIALOG_ID + DIALOG_CANCEL,
                     ];
                 }
-                if self.update_dialog_open {
-                    return vec![
-                        UPDATE_DIALOG_ID + DIALOG_CONFIRM,
-                        UPDATE_DIALOG_ID + DIALOG_CANCEL,
-                    ];
+                if self.update_prompt.is_open() {
+                    return self.update_prompt.focus_stops(UPDATE_PROMPT_ID);
                 }
                 if self.new_game_dialog_open {
                     return vec![
@@ -592,13 +585,9 @@ impl MainMenu {
                         NEW_GAME_DIALOG_ID + DIALOG_CANCEL,
                     ];
                 }
-                let mut stops: Vec<usize> = (0..MAIN_BUTTONS.len())
+                (0..MAIN_BUTTONS.len())
                     .filter(|&index| self.main_buttons[index].is_interactive())
-                    .collect();
-                if self.update_button.is_interactive() {
-                    stops.push(UPDATE_ID);
-                }
-                stops
+                    .collect()
             }
             Screen::Settings => self.settings.focus_stops(),
             Screen::Credits => self.credits.focus_stops(),
@@ -642,7 +631,6 @@ impl MainMenu {
         self.main_buttons
             .iter_mut()
             .for_each(StoneButton::reset_animation);
-        self.update_button.reset_animation();
         self.router.reset();
         self.focus = None;
         self.refresh_hover();
@@ -658,11 +646,14 @@ impl MainMenu {
             return;
         }
         match self.flow.current() {
-            // The exit dialog closes on Escape; the main screen has nothing to leave.
+            // Its dialogs close on Escape; the main screen has nothing to leave.
             Screen::Main => {
-                if self.exit_dialog_open || self.update_dialog_open || self.new_game_dialog_open {
+                if self.update_prompt.is_open() {
+                    // (As its "Later" and "Cancel" do.)
+                    self.updater.dismiss();
+                    self.follow_updater();
+                } else if self.exit_dialog_open || self.new_game_dialog_open {
                     self.exit_dialog_open = false;
-                    self.update_dialog_open = false;
                     self.new_game_dialog_open = false;
                     self.focus = None;
                     self.router.reset();
@@ -716,7 +707,6 @@ impl MainMenu {
                         self.main_buttons
                             .iter_mut()
                             .for_each(StoneButton::reset_animation);
-                        self.update_button.reset_animation();
                     }
                     Screen::Settings => self.settings.open(),
                     Screen::Credits => self.credits.open(),
@@ -748,8 +738,7 @@ impl MainMenu {
             }
         }
 
-        self.update_state = self.updater.state();
-        self.update_button.enabled = update_button_text(&self.update_state, Language::English).1;
+        self.follow_updater();
         if matches!(self.update_state, UpdateState::Installed { .. }) && !self.restart_requested {
             self.restart_requested = true;
             return Some(MenuEvent::Restart);
@@ -760,8 +749,9 @@ impl MainMenu {
         let pressed = self.router.pressed_visual();
         match self.flow.current() {
             Screen::Main => {
-                let modal =
-                    self.exit_dialog_open || self.update_dialog_open || self.new_game_dialog_open;
+                let modal = self.exit_dialog_open
+                    || self.update_prompt.is_open()
+                    || self.new_game_dialog_open;
                 for (index, button) in self.main_buttons.iter_mut().enumerate() {
                     button.animate(
                         !modal && hovered == Some(index),
@@ -769,18 +759,13 @@ impl MainMenu {
                         dt,
                     );
                 }
-                self.update_button.animate(
-                    !modal && hovered == Some(UPDATE_ID),
-                    !modal && pressed == Some(UPDATE_ID),
-                    dt,
-                );
                 if self.exit_dialog_open {
                     self.exit_dialog
                         .animate(hovered, pressed, EXIT_DIALOG_ID, dt);
                 }
-                if self.update_dialog_open {
-                    self.update_dialog
-                        .animate(hovered, pressed, UPDATE_DIALOG_ID, dt);
+                if self.update_prompt.is_open() {
+                    self.update_prompt
+                        .animate(hovered, pressed, UPDATE_PROMPT_ID, dt);
                 }
                 if self.new_game_dialog_open {
                     self.new_game_dialog
@@ -795,6 +780,31 @@ impl MainMenu {
             Screen::Load => self.load.animate(hovered, pressed, dt),
         }
         self.pending.take()
+    }
+
+    /// Takes what the updater has come to: the window about a newer version opens as soon as
+    /// the main screen shows with nothing else over it, and closes when there is nothing
+    /// more to tell.
+    fn follow_updater(&mut self) {
+        self.update_state = self.updater.state();
+        let free = self.flow.is_interactive()
+            && self.flow.current() == Screen::Main
+            && !self.exit_dialog_open
+            && !self.new_game_dialog_open;
+        let changed = self.update_prompt.follow(&self.update_state, free);
+        let open = self.update_prompt.is_open();
+        // The focus goes to its button; and on, if that cannot be pressed any more.
+        let stops = self.update_prompt.focus_stops(UPDATE_PROMPT_ID);
+        let lost = open && self.focus.is_some_and(|id| !stops.contains(&id));
+        if changed || lost {
+            self.focus = (self.update_prompt)
+                .first_focus(UPDATE_PROMPT_ID)
+                .filter(|_| open);
+        }
+        if changed {
+            self.router.reset();
+            self.refresh_hover();
+        }
     }
 
     /// Appends this frame's sprites and labels. Updates label text that changed (e.g.
@@ -824,12 +834,24 @@ impl MainMenu {
         frame.group_opacity = self.flow.opacity();
         match self.flow.current() {
             Screen::Main => {
+                widgets::push_image(
+                    &mut frame.group_sprites,
+                    self.title,
+                    scaled(self.scale, TITLE.x, TITLE.y, TITLE.w, TITLE.h),
+                    FULL_UV,
+                    SpriteMaterial::PLAIN,
+                );
                 for button in &self.main_buttons {
                     button.draw(frame, &self.kit.button, self.scale);
                 }
-                let (text, _) = update_button_text(&self.update_state, language);
-                self.update_button.set_text(renderer, &text);
-                self.update_button.draw(frame, &self.kit, self.scale);
+                widgets::push_label(
+                    frame,
+                    self.version_label,
+                    version_rect(self.scale, self.viewport),
+                    (VERSION_TEXT_SIZE * self.scale).round(),
+                    palette::TEXT,
+                    true,
+                );
                 if let Some((_, labels)) = self.data_problem {
                     let margin = (DATA_PROBLEM_MARGIN * self.scale).round();
                     let left = (PANEL_WIDTH * self.scale).round() + margin;
@@ -852,12 +874,14 @@ impl MainMenu {
                 if self.exit_dialog_open {
                     self.exit_dialog.draw(frame, &self.kit);
                 }
-                if self.update_dialog_open {
-                    if let Some(version) = update_version(&self.update_state) {
-                        let message = language.update_message(&version);
-                        self.update_dialog.set_message(renderer, &message);
-                    }
-                    self.update_dialog.draw(frame, &self.kit);
+                if self.update_prompt.is_open() {
+                    self.update_prompt.draw(
+                        frame,
+                        renderer,
+                        &self.kit,
+                        &self.update_state,
+                        language,
+                    );
                 }
                 if self.new_game_dialog_open {
                     self.new_game_dialog
@@ -908,7 +932,7 @@ impl MainMenu {
         self.credits.relabel(renderer, language);
         self.load.relabel(renderer, language);
         self.exit_dialog.relabel(renderer, language);
-        self.update_dialog.relabel(renderer, language);
+        self.update_prompt.relabel(renderer, language);
         self.new_game_dialog.relabel(renderer, language);
         renderer.set_label_text(self.loading_label, language.tr(LOADING));
         if let Some((problem, [title, place, what])) = self.data_problem {
@@ -928,23 +952,21 @@ impl MainMenu {
                 if self.exit_dialog_open {
                     return self.exit_dialog.hit_test(x, y, &self.kit, EXIT_DIALOG_ID);
                 }
-                if self.update_dialog_open {
+                if self.update_prompt.is_open() {
                     return self
-                        .update_dialog
-                        .hit_test(x, y, &self.kit, UPDATE_DIALOG_ID);
+                        .update_prompt
+                        .hit_test(x, y, &self.kit, UPDATE_PROMPT_ID);
                 }
                 if self.new_game_dialog_open {
                     return self
                         .new_game_dialog
                         .hit_test(x, y, &self.kit, NEW_GAME_DIALOG_ID);
                 }
-                let update = self.update_button.hit_target(UPDATE_ID);
                 topmost_hit(
                     self.main_buttons
                         .iter()
                         .enumerate()
-                        .map(|(index, button)| button.hit_target(index, &self.kit.button))
-                        .chain([update]),
+                        .map(|(index, button)| button.hit_target(index, &self.kit.button)),
                     x,
                     y,
                 )
@@ -981,48 +1003,13 @@ fn next_focus(stops: &[usize], current: Option<usize>, backwards: bool) -> Optio
     Some(stops[index])
 }
 
-/// The Update button's text in `language`, and whether it can be pressed (to install,
-/// or to retry a failed install).
-fn update_button_text(state: &UpdateState, language: Language) -> (String, bool) {
-    let fixed = |english| (language.tr(english).to_owned(), false);
-    match state {
-        UpdateState::Checking => fixed("Checking…"),
-        UpdateState::UpToDate => fixed("Up to date"),
-        UpdateState::CheckFailed => fixed("Updates"),
-        UpdateState::Available {
-            release,
-            installable: true,
-        } => (language.update_to(&release.version.to_string()), true),
-        UpdateState::Available { release, .. } => (
-            language.update_available(&release.version.to_string()),
-            false,
-        ),
-        UpdateState::Downloading { progress, .. } => {
-            let percent = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
-            (language.downloading(percent), false)
-        }
-        UpdateState::Installed { .. } => fixed("Restarting…"),
-        UpdateState::Failed { .. } => (language.tr("Retry update").to_owned(), true),
-    }
-}
-
-/// The version being offered, for the confirmation's message.
-fn update_version(state: &UpdateState) -> Option<String> {
-    match state {
-        UpdateState::Available { release, .. } | UpdateState::Failed { release } => {
-            Some(release.version.to_string())
-        }
-        _ => None,
-    }
-}
-
-/// The update button (of `size` reference pixels): in the screen's bottom-right corner
-/// with the same gap below and to the right. Anchored to the viewport rather than the
-/// 1920x1080 reference, which stops short of the corner on screens wider or taller than
-/// 16:9. Whole pixels (the viewport is in whole physical pixels).
-fn update_button_rect(size: [f32; 2], scale: f32, viewport: [f32; 2]) -> Rect {
-    let margin = (UPDATE_MARGIN * scale).round();
-    let [w, h] = size.map(|side| (side * scale).round());
+/// Where the version stands: in the screen's bottom-right corner with the same gap below and
+/// to the right. Anchored to the viewport rather than the 1920x1080 reference, which stops
+/// short of the corner on screens wider or taller than 16:9. Whole pixels (the viewport is
+/// in whole physical pixels).
+fn version_rect(scale: f32, viewport: [f32; 2]) -> Rect {
+    let margin = (VERSION_MARGIN * scale).round();
+    let [w, h] = VERSION_SIZE.map(|side| (side * scale).round());
     Rect::new(viewport[0] - margin - w, viewport[1] - margin - h, w, h)
 }
 
@@ -1058,7 +1045,6 @@ fn layout_column(section_starts: impl Iterator<Item = bool>, scale: f32) -> Vec<
 
 #[cfg(test)]
 mod tests {
-    use super::super::widgets::FLAT_BUTTON_SIZE;
     use super::*;
     use crate::game::settings::DisplaySettings;
 
@@ -1072,6 +1058,27 @@ mod tests {
     }
 
     #[test]
+    fn the_title_stands_over_the_buttons_in_its_own_proportions() {
+        const {
+            assert!(TITLE.x >= 0.0 && TITLE.y >= 0.0);
+            // Clear of the first button.
+            assert!(TITLE.y + TITLE.h <= MENU_TOP);
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ui/gothic/title.webp");
+        let picture = crate::engine::assets::load_rgba(&path).unwrap();
+        let [w, h] = [picture.width, picture.height].map(|side| side as f32);
+        assert_eq!([w / TITLE.w, h / TITLE.h], [2.0; 2]);
+        // Nothing of it is cut off at its edges.
+        let clear = |x: u32, y: u32| picture.pixels[((y * picture.width + x) * 4 + 3) as usize];
+        for x in 0..picture.width {
+            assert!(clear(x, 0) <= 8 && clear(x, picture.height - 1) <= 8, "{x}");
+        }
+        for y in 0..picture.height {
+            assert!(clear(0, y) <= 8 && clear(picture.width - 1, y) <= 8, "{y}");
+        }
+    }
+
+    #[test]
     fn column_applies_pitch_and_section_gap() {
         let rects = layout_column(MAIN_BUTTONS.iter().map(|spec| spec.starts_section), 1.0);
         let ys: Vec<f32> = rects.iter().map(|r| r.y).collect();
@@ -1079,8 +1086,10 @@ mod tests {
         assert!(
             rects
                 .iter()
-                .all(|r| r.x == 110.0 && r.w == 336.0 && r.h == 64.0)
+                .all(|r| r.x == 262.0 && r.w == 336.0 && r.h == 64.0)
         );
+        // Under the title's middle.
+        assert_eq!(rects[0].x + rects[0].w / 2.0, TITLE.x + TITLE.w / 2.0);
         assert!(rects[4].y + rects[4].h <= 1080.0, "Exit stays on screen");
         // Centered vertically: equal space above and below.
         let below = REFERENCE_SIZE[1] - (rects[4].y + rects[4].h);
@@ -1090,7 +1099,7 @@ mod tests {
     #[test]
     fn column_scales() {
         let rects = layout_column([false].into_iter(), 0.5);
-        assert_eq!(rects[0], Rect::new(55.0, 165.0, 168.0, 32.0));
+        assert_eq!(rects[0], Rect::new(131.0, 165.0, 168.0, 32.0));
     }
 
     #[test]
@@ -1145,16 +1154,16 @@ mod tests {
     #[test]
     fn exit_dialog_ids_stay_clear_of_the_main_buttons() {
         assert!(EXIT_DIALOG_ID >= MAIN_BUTTONS.len());
-        const { assert!(UPDATE_ID < EXIT_DIALOG_ID) };
-        const { assert!(UPDATE_DIALOG_ID >= EXIT_DIALOG_ID + 2) };
-        const { assert!(NEW_GAME_DIALOG_ID >= UPDATE_DIALOG_ID + 2) };
+        const { assert!(UPDATE_PROMPT_ID >= EXIT_DIALOG_ID + 2) };
+        // (Two buttons and a link.)
+        const { assert!(NEW_GAME_DIALOG_ID >= UPDATE_PROMPT_ID + 3) };
     }
 
     #[test]
-    fn update_button_sits_in_the_bottom_right_corner() {
+    fn the_version_stands_in_the_bottom_right_corner() {
         assert_eq!(
-            update_button_rect(FLAT_BUTTON_SIZE, 1.0, REFERENCE_SIZE),
-            Rect::new(1684.0, 1026.0, 220.0, 38.0)
+            version_rect(1.0, REFERENCE_SIZE),
+            Rect::new(1684.0, 1040.0, 220.0, 24.0)
         );
         for viewport in [
             [1920.0, 1080.0],
@@ -1164,62 +1173,16 @@ mod tests {
             [3840.0, 2160.0],
         ] {
             let scale = ui_scale(viewport);
-            let rect = update_button_rect(FLAT_BUTTON_SIZE, scale, viewport);
+            let rect = version_rect(scale, viewport);
             let right_gap = viewport[0] - (rect.x + rect.w);
             let bottom_gap = viewport[1] - (rect.y + rect.h);
             assert_eq!(
                 right_gap, bottom_gap,
                 "{viewport:?}: same gap right and below"
             );
-            assert_eq!(right_gap, (UPDATE_MARGIN * scale).round());
+            assert_eq!(right_gap, (VERSION_MARGIN * scale).round());
             assert_eq!([rect.x, rect.y], [rect.x.round(), rect.y.round()]);
-            let column_right = ((MENU_LEFT + BUTTON_SIZE[0]) * scale).round();
-            assert!(
-                rect.x > column_right,
-                "{viewport:?}: clear of the main column"
-            );
         }
-    }
-
-    #[test]
-    fn update_button_is_active_only_with_something_to_install() {
-        use crate::game::update::Version;
-        let uk = Language::Ukrainian;
-        assert_eq!(
-            update_button_text(&UpdateState::Checking, uk),
-            ("Перевірка…".to_owned(), false)
-        );
-        assert!(!update_button_text(&UpdateState::UpToDate, uk).1);
-        assert!(!update_button_text(&UpdateState::CheckFailed, uk).1);
-        let version = Version::parse("v0.2.0").unwrap();
-        let downloading = UpdateState::Downloading {
-            version,
-            progress: 0.426,
-        };
-        assert_eq!(
-            update_button_text(&downloading, uk),
-            ("Завантаження 43%".to_owned(), false)
-        );
-        assert_eq!(
-            update_button_text(&UpdateState::Installed { version }, Language::English).0,
-            "Restarting…"
-        );
-    }
-
-    #[test]
-    fn update_texts_are_translated() {
-        for text in [
-            "Checking…",
-            "Up to date",
-            "Updates",
-            "Restarting…",
-            "Retry update",
-            "Install the update?",
-            "Update",
-        ] {
-            assert!(crate::game::locale::is_translated(text), "{text}");
-        }
-        assert_eq!(Language::Ukrainian.update_to("v0.2.0"), "Оновити до v0.2.0");
     }
 
     #[test]

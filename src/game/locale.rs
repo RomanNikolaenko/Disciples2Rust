@@ -9,7 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::settings::OptionValue;
+use super::settings::{AnimationSpeed, OptionValue};
+use super::update::Version;
 use super::world::battle::{Affliction, Aid, Drain, Effect, Ill, Reach};
 use super::world::data;
 use super::world::economy::{Mana, Treasury};
@@ -57,35 +58,40 @@ impl Language {
         }
     }
 
-    /// Update button: an installable newer version.
-    pub fn update_to(self, version: &str) -> String {
+    /// The update window: a newer version than the one played.
+    pub fn new_version(self, version: Version) -> String {
         match self {
-            Self::English => format!("Update to {version}"),
-            Self::Ukrainian => format!("Оновити до {version}"),
+            Self::English => format!("New version {version} is available."),
+            Self::Ukrainian => format!("Доступна нова версія {version}."),
         }
     }
 
-    /// Update button: a newer version this build cannot install (development run).
-    pub fn update_available(self, version: &str) -> String {
+    /// The update window's second line: the version played.
+    pub fn playing_version(self, version: Version) -> String {
         match self {
-            Self::English => format!("{version} available"),
-            Self::Ukrainian => format!("Доступна {version}"),
+            Self::English => format!("You are playing version {version}."),
+            Self::Ukrainian => format!("Ви граєте у версію {version}."),
         }
     }
 
-    /// Update button while downloading.
-    pub fn downloading(self, percent: u32) -> String {
+    pub fn downloading_version(self, version: Version, percent: u32) -> String {
         match self {
-            Self::English => format!("Downloading {percent}%"),
-            Self::Ukrainian => format!("Завантаження {percent}%"),
+            Self::English => format!("Downloading version {version}: {percent}%"),
+            Self::Ukrainian => format!("Завантаження версії {version}: {percent}%"),
         }
     }
 
-    /// The update confirmation's message.
-    pub fn update_message(self, version: &str) -> String {
+    pub fn installing_version(self, version: Version) -> String {
         match self {
-            Self::English => format!("{version} will be downloaded and the game will restart."),
-            Self::Ukrainian => format!("{version} буде завантажено, і гра перезапуститься."),
+            Self::English => format!("Installing version {version}…"),
+            Self::Ukrainian => format!("Встановлення версії {version}…"),
+        }
+    }
+
+    pub fn update_failed(self, version: Version) -> String {
+        match self {
+            Self::English => format!("Version {version} could not be installed automatically."),
+            Self::Ukrainian => format!("Версію {version} не вдалося встановити автоматично."),
         }
     }
 
@@ -101,6 +107,15 @@ impl Language {
     /// is: "Day 3 · The Ash Forge".
     pub fn day_of(self, number: u32, side: &str) -> String {
         format!("{} · {side}", self.day(number))
+    }
+
+    /// How fast the animations go now: "Speed ×1.5".
+    pub fn animation_speed(self, speed: AnimationSpeed) -> String {
+        let factor = speed.factor();
+        match self {
+            Self::English => format!("Speed ×{factor}"),
+            Self::Ukrainian => format!("Швидкість ×{factor}").replace('.', ","),
+        }
     }
 
     /// How the two sides stand, from `stance` ("Peace with the Ash Forge", already in
@@ -637,9 +652,9 @@ impl Language {
             Boost::Initiative(percent) if english => format!("Initiative +{percent}%"),
             Boost::Initiative(percent) => format!("Ініціатива +{percent}%"),
             Boost::Steps(steps) if english => {
-                format!("Movement points +{}", steps * path::STRAIGHT)
+                format!("Movement points +{}", steps * path::STEP)
             }
-            Boost::Steps(steps) => format!("Очки руху +{}", steps * path::STRAIGHT),
+            Boost::Steps(steps) => format!("Очки руху +{}", steps * path::STEP),
             Boost::Leadership(more) if english => format!("Leadership +{more}"),
             Boost::Leadership(more) => format!("Лідерство +{more}"),
         }
@@ -822,12 +837,15 @@ impl Language {
         format!("{} {left} / {whole}", self.tr("Health"))
     }
 
-    /// Like [`Self::reach`], in a word or two.
+    /// Whom an attack may strike.
     pub fn reach_short(self, reach: Reach) -> &'static str {
         match (self, reach) {
-            (Self::English, Reach::Magic) => "Magic",
-            (Self::Ukrainian, Reach::Magic) => "Магія",
-            _ => self.reach(reach),
+            (Self::English, Reach::Melee) => "The nearest foes",
+            (Self::English, Reach::Ranged) => "Any foe",
+            (Self::English, Reach::Magic) => "All foes",
+            (Self::Ukrainian, Reach::Melee) => "Найближчі вороги",
+            (Self::Ukrainian, Reach::Ranged) => "Будь-який ворог",
+            (Self::Ukrainian, Reach::Magic) => "Усі вороги",
         }
     }
 
@@ -1071,7 +1089,12 @@ fn ukrainian(english: &str) -> Option<&'static str> {
         "Large creature" => "Велика істота",
         "Fallen" => "Загинув",
         "Left the battle" => "Покинув бій",
-        "Made of" => "Стихія",
+        "Source" => "Джерело",
+        "Reach" => "Дальність",
+        "Targets" => "Цілей",
+        "Immunities" => "Імунітет",
+        "Wards" => "Захист",
+        "None" => "Немає",
         "Mind" => "Розум",
         "Life" => "Життя",
         "Death" => "Смерть",
@@ -1086,10 +1109,7 @@ fn ukrainian(english: &str) -> Option<&'static str> {
         "Afflicts" => "Насилає",
         "Drains" => "Висмоктує",
         "Helps" => "Допомагає",
-        "Immune to" => "Невразливий",
-        "Withstands once" => "Раз витримає",
         "Now" => "Зараз",
-        "Click anywhere to close" => "Клацніть будь-де, щоб закрити",
         // The capital and its garrison.
         "CAPITAL" => "СТОЛИЦЯ",
         "Capital" => "Столиця",
@@ -1250,12 +1270,11 @@ fn ukrainian(english: &str) -> Option<&'static str> {
         "Choose a skill to learn" => "Оберіть уміння, яке герой опанує",
         "Skills" => "Уміння",
         // Updates.
-        "Checking…" => "Перевірка…",
-        "Up to date" => "Актуальна версія",
-        "Updates" => "Оновлення",
-        "Restarting…" => "Перезапуск…",
-        "Retry update" => "Повторити",
-        "Install the update?" => "Встановити оновлення?",
+        "Update available" => "Доступне оновлення",
+        "Changelog" => "Що нового",
+        "Later" => "Пізніше",
+        "Download" => "Завантажити",
+        "Download it from the game's page." => "Завантажте її зі сторінки гри.",
         "Update" => "Оновити",
         "Restore defaults?" => "Відновити типові налаштування?",
         "Restore" => "Відновити",
